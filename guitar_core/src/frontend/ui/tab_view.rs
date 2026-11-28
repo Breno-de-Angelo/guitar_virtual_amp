@@ -1,5 +1,7 @@
 //! Tablature renderer: lays bars out in wrapped rows and paints them with
-//! `egui::Painter`, with a playback cursor and click-to-seek.
+//! `egui::Painter`, with a playback cursor and click-to-seek. Standard
+//! notation (`ui::notation`) can be drawn instead of the tab or above it,
+//! sharing the same bars and beat positions.
 
 use eframe::egui::{
     self, Align, Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, Ui, pos2, vec2,
@@ -7,19 +9,40 @@ use eframe::egui::{
 
 use std::collections::HashMap;
 
+use super::music_glyphs::{self, flag_count};
+use super::notation::{self, Notation, TieState, STAFF_HEIGHT};
 use crate::frontend::lib::practice::NoteKey;
-use crate::shared::tab::model::{Score, ScoreTrack, TabBeat, TabNote, TICKS_PER_QUARTER};
+use crate::shared::settings::StaffView;
+use crate::shared::tab::chords;
+use crate::shared::tab::model::{MasterBar, Score, ScoreTrack, TabBeat, TabNote, TrackBar, TICKS_PER_QUARTER};
 
 const LINE_SPACING: f32 = 13.0;
 /// Space above the top string for bar numbers, markers and P.M. labels.
 const ROW_TOP: f32 = 38.0;
-/// Space below the bottom string for rhythm stems.
-const ROW_BOTTOM: f32 = 30.0;
+/// Space below the bottom string for rhythm stems, beams and tuplets.
+const ROW_BOTTOM: f32 = 40.0;
 const ROW_GAP: f32 = 10.0;
 const BAR_PAD_LEFT: f32 = 12.0;
 const BAR_PAD_RIGHT: f32 = 8.0;
 const EMPTY_BAR_WIDTH: f32 = 70.0;
 const MARGIN_X: f32 = 8.0;
+/// Between the notation staff's bottom room and the tab (P.M. labels).
+const STAFF_GAP: f32 = 14.0;
+/// Below the last staff when the tab has no rhythm stems.
+const BOTTOM_PAD: f32 = 8.0;
+/// Height of the chord-name line, when the track has chords.
+const CHORD_ROW: f32 = 20.0;
+
+/// Rhythm under the tab (tab view only), Guitar Pro style: stems point
+/// down from below the bottom string, quarters get a full stem, halves a
+/// short one, wholes none, and eighths or shorter are beamed per beat.
+/// Staff space of the rhythm glyphs (beams are half a space thick with a
+/// quarter-space gap, like engraved music).
+const RHYTHM_SPACE: f32 = 5.5;
+/// Gap between the bottom string and the top of the stems.
+const RHYTHM_TOP: f32 = 8.0;
+const RHYTHM_STEM: f32 = 19.0;
+const RHYTHM_HALF_STEM: f32 = 10.0;
 
 /// Width given to a beat, growing sub-linearly with its duration so short
 /// notes stay readable without whole notes taking half a row.
@@ -38,6 +61,8 @@ pub struct BarLayout {
     /// `(tick, x relative to bar start)` for each main-voice beat.
     pub beats: Vec<(i64, f32)>,
     pub length_ticks: i64,
+    /// Room at the start for the clef, key and time signature (notation).
+    pub lead: f32,
 }
 
 impl BarLayout {
@@ -47,7 +72,8 @@ impl BarLayout {
         let end_x = self.width - BAR_PAD_RIGHT;
         if self.beats.is_empty() {
             let t = (tick / self.length_ticks.max(1) as f64).clamp(0.0, 1.0) as f32;
-            return BAR_PAD_LEFT + (end_x - BAR_PAD_LEFT) * t;
+            let start = self.lead + BAR_PAD_LEFT;
+            return start + (end_x - start) * t;
         }
         let idx = self.beats.partition_point(|(t, _)| (*t as f64) <= tick);
         if idx == 0 {
@@ -68,13 +94,44 @@ pub struct TabLayout {
     pub rows: Vec<std::ops::Range<usize>>,
     pub row_height: f32,
     pub width: f32,
+    pub view: StaffView,
+    /// Standard notation, when `view` shows it.
+    pub notation: Option<Notation>,
+    /// Top line of the notation staff, from the row's top.
+    notation_top: f32,
+    /// First string of the tab, from the row's top.
+    tab_top: f32,
+    /// Chord names per bar: `(main-voice beat, symbol)`, written where the
+    /// chord changes and at the start of each row.
+    chords: Vec<Vec<(usize, String)>>,
+    /// Height of the chord-name line (0 when the track has no chords).
+    chord_room: f32,
 }
 
 impl TabLayout {
-    pub fn build(score: &Score, track: &ScoreTrack, width: f32) -> Self {
+    pub fn build(score: &Score, track: &ScoreTrack, width: f32, view: StaffView) -> Self {
         let strings = track.string_count();
-        let row_height = ROW_TOP + (strings.saturating_sub(1)) as f32 * LINE_SPACING + ROW_BOTTOM;
+        let strings_height = (strings.saturating_sub(1)) as f32 * LINE_SPACING;
         let usable = (width - 2.0 * MARGIN_X).max(200.0);
+        let notation = view.notation().then(|| notation::prepare(score, track));
+        let beat_chords = track_chords(score, track);
+        let chord_room = if beat_chords.iter().flatten().any(Option::is_some) { CHORD_ROW } else { 0.0 };
+        let top = ROW_TOP + chord_room;
+        let (notation_top, tab_top, row_height) = match &notation {
+            None => (0.0, top, top + strings_height + ROW_BOTTOM),
+            Some(n) => {
+                // Chord names go above the reach of up stems, not just the notes.
+                let above = if chord_room > 0.0 { n.room_above().max(n.stem_room_above()) } else { n.room_above() };
+                let notation_top = top + above;
+                let notation_bottom = notation_top + STAFF_HEIGHT + n.room_below();
+                if view.tab() {
+                    let tab_top = notation_bottom + STAFF_GAP;
+                    (notation_top, tab_top, tab_top + strings_height + BOTTOM_PAD)
+                } else {
+                    (notation_top, 0.0, notation_bottom + BOTTOM_PAD)
+                }
+            }
+        };
 
         // Natural (unstretched) layout of each bar.
         let mut bars: Vec<BarLayout> = score
@@ -85,7 +142,10 @@ impl TabLayout {
                 let main_voice = track.bars.get(i).and_then(|b| b.voices.first());
                 let mut x = BAR_PAD_LEFT;
                 let mut beats = Vec::new();
-                for beat in main_voice.into_iter().flatten() {
+                for (b, beat) in main_voice.into_iter().flatten().enumerate() {
+                    if let Some(n) = &notation {
+                        x += n.beat_left_room(i, b);
+                    }
                     beats.push((beat.start, x + 6.0));
                     x += beat_width(beat.duration);
                 }
@@ -97,42 +157,69 @@ impl TabLayout {
                     width: width.min(usable),
                     beats,
                     length_ticks: master.length_ticks(),
+                    lead: 0.0,
                 }
             })
             .collect();
+        // Clef, key and time signature room; a bar starting a row repeats
+        // the clef and key.
+        let lead = |bar: usize, row_start: bool| notation.as_ref().map_or(0.0, |n| n.lead(bar, row_start));
 
         // Greedy line breaking, then stretch every full row to the width.
         let mut rows = Vec::new();
         let mut start = 0;
         let mut row_width = 0.0;
         for (i, bar) in bars.iter().enumerate() {
-            if i > start && row_width + bar.width > usable {
+            if i > start && row_width + bar.width + lead(i, false) > usable {
                 rows.push(start..i);
                 start = i;
                 row_width = 0.0;
             }
-            row_width += bar.width;
+            row_width += bar.width + lead(i, i == start);
         }
         if start < bars.len() {
             rows.push(start..bars.len());
         }
         let row_count = rows.len();
         for (row_index, range) in rows.iter().enumerate() {
+            let leads: Vec<f32> = range.clone().map(|i| lead(i, i == range.start)).collect();
+            let lead_total: f32 = leads.iter().sum();
             let natural: f32 = bars[range.clone()].iter().map(|b| b.width).sum();
             let is_last = row_index + 1 == row_count;
-            let stretch = if is_last && natural < usable * 0.75 { 1.0 } else { usable / natural };
+            // Only the notes stretch; leads keep their width.
+            let stretch = if is_last && natural + lead_total < usable * 0.75 {
+                1.0
+            } else {
+                ((usable - lead_total) / natural).max(0.1)
+            };
             let mut x = 0.0;
-            for bar in &mut bars[range.clone()] {
+            for (bar, lead) in bars[range.clone()].iter_mut().zip(leads) {
                 bar.row = row_index;
                 bar.x = x;
-                bar.width *= stretch;
+                bar.lead = lead;
+                bar.width = bar.width * stretch + lead;
                 for beat in &mut bar.beats {
-                    beat.1 *= stretch;
+                    beat.1 = beat.1 * stretch + lead;
                 }
                 x += bar.width;
             }
         }
-        TabLayout { bars, rows, row_height, width }
+        // Chord names where the chord changes, and again at each row start.
+        let mut chords = vec![Vec::new(); bars.len()];
+        for range in &rows {
+            let mut last: Option<&String> = None;
+            for bar in range.clone() {
+                for (beat, symbol) in beat_chords.get(bar).into_iter().flatten().enumerate() {
+                    if let Some(symbol) = symbol
+                        && last != Some(symbol)
+                    {
+                        chords[bar].push((beat, symbol.clone()));
+                        last = Some(symbol);
+                    }
+                }
+            }
+        }
+        TabLayout { bars, rows, row_height, width, view, notation, notation_top, tab_top, chords, chord_room }
     }
 
     fn row_top(&self, row: usize) -> f32 {
@@ -142,6 +229,34 @@ impl TabLayout {
     pub fn total_height(&self) -> f32 {
         self.row_top(self.rows.len()) + ROW_GAP
     }
+
+    /// Top and bottom of the row's staves, from the row's top.
+    fn staves_span(&self, strings_height: f32) -> (f32, f32) {
+        let top = if self.notation.is_some() { self.notation_top } else { self.tab_top };
+        let bottom = if self.view.tab() || self.notation.is_none() {
+            self.tab_top + strings_height
+        } else {
+            self.notation_top + STAFF_HEIGHT
+        };
+        (top, bottom)
+    }
+}
+
+/// The chord symbol of every main-voice beat, per bar (`None` for single
+/// notes, rests and note sets with no chord name).
+fn track_chords(score: &Score, track: &ScoreTrack) -> Vec<Vec<Option<String>>> {
+    score
+        .bars
+        .iter()
+        .enumerate()
+        .map(|(i, master)| {
+            let main = track.bars.get(i).and_then(|b| b.voices.first());
+            main.into_iter()
+                .flatten()
+                .map(|beat| chords::beat_chord(track, beat).map(|c| c.symbol(master.key_fifths)))
+                .collect()
+        })
+        .collect()
 }
 
 /// Where the playback cursor is: a bar and a (fractional) tick inside it.
@@ -156,16 +271,16 @@ pub struct TabViewResponse {
     pub clicked_bar: Option<usize>,
 }
 
-struct Palette {
-    line: Color32,
-    text: Color32,
-    dim: Color32,
+pub(super) struct Palette {
+    pub(super) line: Color32,
+    pub(super) text: Color32,
+    pub(super) dim: Color32,
     accent: Color32,
     cursor: Color32,
     bar_highlight: Color32,
     note_bg: Color32,
-    hit: Color32,
-    miss: Color32,
+    pub(super) hit: Color32,
+    pub(super) miss: Color32,
 }
 
 impl Palette {
@@ -244,8 +359,11 @@ fn heat_color(accuracy: f32, dark: bool) -> Color32 {
 
 /// Draws the whole tab for `track` inside a vertical scroll area.
 /// `follow_row` scrolls the row containing the cursor into view.
+/// `scroll_id` keeps each tab's scroll position apart.
+#[allow(clippy::too_many_arguments)]
 pub fn tab_view(
     ui: &mut Ui,
+    scroll_id: &str,
     score: &Score,
     track: &ScoreTrack,
     layout: &TabLayout,
@@ -258,7 +376,7 @@ pub fn tab_view(
     let mut clicked_bar = None;
     egui::ScrollArea::vertical()
         .auto_shrink([false, false])
-        .id_salt("tab_scroll")
+        .id_salt(("tab_scroll", scroll_id))
         .show_viewport(ui, |ui, viewport| {
             let (rect, response) = ui.allocate_exact_size(
                 vec2(layout.width.max(ui.available_width()), layout.total_height()),
@@ -268,6 +386,8 @@ pub fn tab_view(
             let painter = ui.painter_at(rect);
             let strings = track.string_count();
             let staff_height = (strings.saturating_sub(1)) as f32 * LINE_SPACING;
+            let (span_top, span_bottom) = layout.staves_span(staff_height);
+            let show_tab = layout.view.tab() || layout.notation.is_none();
 
             let cursor_bar = cursor.and_then(|c| layout.bars.get(c.bar).map(|b| (c, b)));
             if follow_row && let Some((_, bar)) = cursor_bar {
@@ -286,7 +406,10 @@ pub fn tab_view(
                 if row_top + ROW_GAP < visible_top || row_top > viewport.max.y {
                     continue;
                 }
-                let staff_top = origin.y + row_top + ROW_TOP;
+                let row_y = origin.y + row_top;
+                // Bar numbers, markers and endings sit above this line.
+                let header_y = row_y + ROW_TOP;
+                let (system_top, system_bottom) = (row_y + span_top, row_y + span_bottom);
                 let row_bars = &layout.bars[range.clone()];
                 let x_start = origin.x + row_bars.first().map(|b| b.x).unwrap_or(0.0);
                 let x_end = origin.x + row_bars.last().map(|b| b.x + b.width).unwrap_or(0.0);
@@ -294,8 +417,8 @@ pub fn tab_view(
                 for bar_layout in row_bars {
                     let bar_x = origin.x + bar_layout.x;
                     let bar_rect = Rect::from_min_max(
-                        pos2(bar_x, staff_top - 8.0),
-                        pos2(bar_x + bar_layout.width, staff_top + staff_height + 8.0),
+                        pos2(bar_x, system_top - 8.0),
+                        pos2(bar_x + bar_layout.width, system_bottom + 8.0),
                     );
                     if let Some(accuracy) = overlay.bar_heat.and_then(|h| h.get(&bar_layout.bar)) {
                         painter.rect_filled(bar_rect, 2.0, heat_color(*accuracy, ui.visuals().dark_mode));
@@ -304,13 +427,13 @@ pub fn tab_view(
                         && (first..=last).contains(&bar_layout.bar)
                     {
                         let band = Rect::from_min_max(
-                            pos2(bar_x, staff_top - 34.0),
-                            pos2(bar_x + bar_layout.width, staff_top - 30.0),
+                            pos2(bar_x, header_y - 34.0),
+                            pos2(bar_x + bar_layout.width, header_y - 30.0),
                         );
                         painter.rect_filled(band, 1.0, palette.accent);
                         if bar_layout.bar == first {
                             painter.text(
-                                pos2(bar_x + 2.0, staff_top - 36.0),
+                                pos2(bar_x + 2.0, header_y - 36.0),
                                 Align2::LEFT_BOTTOM,
                                 "loop",
                                 FontId::proportional(9.0),
@@ -321,46 +444,115 @@ pub fn tab_view(
                     if let Some((_, cb)) = cursor_bar
                         && cb.bar == bar_layout.bar
                     {
-                        painter.rect_filled(
-                            Rect::from_min_max(
-                                pos2(bar_x, staff_top - 8.0),
-                                pos2(bar_x + bar_layout.width, staff_top + staff_height + 8.0),
-                            ),
-                            2.0,
-                            palette.bar_highlight,
-                        );
+                        painter.rect_filled(bar_rect, 2.0, palette.bar_highlight);
                     }
                 }
 
-                for s in 0..strings {
-                    let y = staff_top + s as f32 * LINE_SPACING;
-                    painter.line_segment([pos2(x_start, y), pos2(x_end, y)], Stroke::new(1.0_f32, palette.line));
-                }
-
-                for bar_layout in row_bars {
-                    paint_bar(
-                        &painter,
-                        &palette,
-                        score,
-                        track,
-                        bar_layout,
-                        pos2(origin.x + bar_layout.x, staff_top),
-                        staff_height,
-                        marks,
+                if let Some(notation) = &layout.notation {
+                    let top = row_y + layout.notation_top;
+                    for line in 0..5 {
+                        let y = top + line as f32 * notation::SPACE;
+                        painter.line_segment([pos2(x_start, y), pos2(x_end, y)], Stroke::new(1.0_f32, palette.line));
+                    }
+                    let mut ties = TieState::new();
+                    for bar_layout in row_bars {
+                        let paint = notation::BarPaint {
+                            painter: &painter,
+                            palette: &palette,
+                            notation,
+                            layout: bar_layout,
+                            master: &score.bars[bar_layout.bar],
+                            track_bar: track.bars.get(bar_layout.bar),
+                            x: origin.x + bar_layout.x,
+                            top,
+                            row_start: bar_layout.bar == range.start,
+                            marks,
+                        };
+                        notation::paint_bar(&paint, &mut ties);
+                    }
+                    painter.line_segment(
+                        [pos2(x_end, top), pos2(x_end, top + STAFF_HEIGHT)],
+                        Stroke::new(1.0_f32, palette.line),
                     );
                 }
-                // Closing line of the row.
-                painter.line_segment(
-                    [pos2(x_end, staff_top), pos2(x_end, staff_top + staff_height)],
-                    Stroke::new(1.0_f32, palette.line),
-                );
+
+                let tab_top = row_y + layout.tab_top;
+                if show_tab {
+                    for s in 0..strings {
+                        let y = tab_top + s as f32 * LINE_SPACING;
+                        painter.line_segment([pos2(x_start, y), pos2(x_end, y)], Stroke::new(1.0_f32, palette.line));
+                    }
+                    for bar_layout in row_bars {
+                        let staff = TabStaff {
+                            painter: &painter,
+                            palette: &palette,
+                            master: &score.bars[bar_layout.bar],
+                            track,
+                            layout: bar_layout,
+                            origin: pos2(origin.x + bar_layout.x, tab_top),
+                            staff_height,
+                            marks,
+                            // The notation shows the rhythm when both are on.
+                            rhythm: layout.notation.is_none(),
+                            tab_clef: layout.notation.is_some() && bar_layout.bar == range.start,
+                        };
+                        paint_tab_bar(&staff);
+                    }
+                    // Closing line of the row.
+                    painter.line_segment(
+                        [pos2(x_end, tab_top), pos2(x_end, tab_top + staff_height)],
+                        Stroke::new(1.0_f32, palette.line),
+                    );
+                }
+
+                // P.M. / L.R. go just above the tab, or above the notation.
+                let labels_y = if show_tab { tab_top - 3.0 } else { header_y - 3.0 };
+                // Chord names sit on their own line under the bar numbers;
+                // in the tab view that line is also where P.M. labels go,
+                // so the names move up above the row's tallest label stack.
+                let mut chord_y = header_y + layout.chord_room - 2.0;
+                if labels_y > header_y && labels_y <= chord_y + 1.0 {
+                    let stack = row_bars
+                        .iter()
+                        .filter_map(|b| track.bars.get(b.bar).and_then(|t| t.voices.first()))
+                        .flatten()
+                        .map(|beat| beat.palm_mute as u8 + beat.let_ring as u8)
+                        .max()
+                        .unwrap_or(0);
+                    // Clear of the top fret numbers too.
+                    chord_y = chord_y.min(labels_y - 10.0 * stack as f32 - 6.0);
+                }
+                // A name that would run into the one before moves right.
+                let mut chord_end = f32::MIN;
+                for bar_layout in row_bars {
+                    let bar_x = origin.x + bar_layout.x;
+                    let main = track.bars.get(bar_layout.bar).and_then(|b| b.voices.first());
+                    for (beat, symbol) in &layout.chords[bar_layout.bar] {
+                        let Some(beat) = main.and_then(|m| m.get(*beat)) else { continue };
+                        let galley = painter.layout_no_wrap(symbol.clone(), FontId::proportional(12.5), palette.text);
+                        let bx = bar_x + bar_layout.tick_x(beat.start as f64);
+                        let left = (bx - galley.size().x / 2.0).max(chord_end + 6.0);
+                        chord_end = left + galley.size().x;
+                        painter.galley(pos2(left, chord_y - galley.size().y), galley, palette.text);
+                    }
+                }
+                for bar_layout in row_bars {
+                    let bar_x = origin.x + bar_layout.x;
+                    paint_bar_header(&painter, &palette, &score.bars[bar_layout.bar], bar_layout, bar_x, header_y);
+                    if let Some(main) = track.bars.get(bar_layout.bar).and_then(|b| b.voices.first()) {
+                        for beat in main {
+                            let bx = bar_x + bar_layout.tick_x(beat.start as f64);
+                            paint_beat_labels(&painter, &palette, beat, bx, labels_y, header_y - 26.0);
+                        }
+                    }
+                }
             }
 
             if let Some((c, bar)) = cursor_bar {
                 let x = origin.x + bar.x + bar.tick_x(c.tick);
-                let top = origin.y + layout.row_top(bar.row) + ROW_TOP - 10.0;
+                let row_y = origin.y + layout.row_top(bar.row);
                 painter.line_segment(
-                    [pos2(x, top), pos2(x, top + staff_height + 20.0)],
+                    [pos2(x, row_y + span_top - 10.0), pos2(x, row_y + span_bottom + 10.0)],
                     Stroke::new(2.0_f32, palette.cursor),
                 );
             }
@@ -390,32 +582,21 @@ fn hit_test(layout: &TabLayout, local: Pos2) -> Option<usize> {
         .map(|b| b.bar)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn paint_bar(
+/// Bar number, marker, alternate endings and repeat count, above `header_y`.
+fn paint_bar_header(
     painter: &egui::Painter,
     palette: &Palette,
-    score: &Score,
-    track: &ScoreTrack,
+    master: &MasterBar,
     layout: &BarLayout,
-    staff_origin: Pos2,
-    staff_height: f32,
-    marks: Option<&NoteMarks>,
+    x: f32,
+    header_y: f32,
 ) {
-    let master = &score.bars[layout.bar];
-    let x = staff_origin.x;
-    let top = staff_origin.y;
-    let bottom = top + staff_height;
     let small = FontId::proportional(10.0);
-    let fret_font = FontId::monospace(11.0);
     let line = Stroke::new(1.0_f32, palette.line);
-
-    // Bar line + number.
-    painter.line_segment([pos2(x, top), pos2(x, bottom)], line);
-    painter.text(pos2(x + 2.0, top - 14.0), Align2::LEFT_BOTTOM, (layout.bar + 1).to_string(), small.clone(), palette.dim);
-
+    painter.text(pos2(x + 2.0, header_y - 14.0), Align2::LEFT_BOTTOM, (layout.bar + 1).to_string(), small.clone(), palette.dim);
     let mut header_x = x + 18.0;
     if let Some(marker) = &master.marker {
-        let r = painter.text(pos2(header_x, top - 14.0), Align2::LEFT_BOTTOM, marker, FontId::proportional(12.0), palette.accent);
+        let r = painter.text(pos2(header_x, header_y - 14.0), Align2::LEFT_BOTTOM, marker, FontId::proportional(12.0), palette.accent);
         header_x = r.right() + 8.0;
     }
     if master.alternatives != 0 {
@@ -423,8 +604,51 @@ fn paint_bar(
             .filter(|i| master.alternatives & (1 << i) != 0)
             .map(|i| format!("{}.", i + 1))
             .collect();
-        painter.text(pos2(header_x, top - 14.0), Align2::LEFT_BOTTOM, endings.join(" "), small.clone(), palette.text);
-        painter.line_segment([pos2(x + 2.0, top - 26.0), pos2(x + layout.width - 4.0, top - 26.0)], line);
+        painter.text(pos2(header_x, header_y - 14.0), Align2::LEFT_BOTTOM, endings.join(" "), small.clone(), palette.text);
+        painter.line_segment([pos2(x + 2.0, header_y - 26.0), pos2(x + layout.width - 4.0, header_y - 26.0)], line);
+    }
+    if master.repeat_jumps > 0 {
+        let rx = x + layout.width - 3.0;
+        painter.text(pos2(rx, header_y - 14.0), Align2::RIGHT_BOTTOM, format!("x{}", master.repeat_jumps + 1), small, palette.text);
+    }
+}
+
+/// One bar of the tab staff, ready to paint.
+struct TabStaff<'a> {
+    painter: &'a egui::Painter,
+    palette: &'a Palette,
+    master: &'a MasterBar,
+    track: &'a ScoreTrack,
+    layout: &'a BarLayout,
+    /// Bar start, first string.
+    origin: Pos2,
+    staff_height: f32,
+    marks: Option<&'a NoteMarks>,
+    /// Rhythm stems under the staff.
+    rhythm: bool,
+    /// "TAB" in the lead room (at a row start under notation).
+    tab_clef: bool,
+}
+
+fn paint_tab_bar(staff: &TabStaff) {
+    let TabStaff { painter, palette, master, track, layout, .. } = *staff;
+    let x = staff.origin.x;
+    let top = staff.origin.y;
+    let bottom = top + staff.staff_height;
+    let small = FontId::proportional(10.0);
+    let fret_font = FontId::monospace(11.0);
+    let line = Stroke::new(1.0_f32, palette.line);
+
+    painter.line_segment([pos2(x, top), pos2(x, bottom)], line);
+    if staff.tab_clef && layout.lead > 0.0 {
+        let font = FontId::proportional((staff.staff_height / 3.6).clamp(9.0, 15.0));
+        let cx = x + 1.8 * notation::SPACE;
+        let mid = (top + bottom) / 2.0;
+        let step = staff.staff_height / 3.4;
+        for (i, letter) in ["T", "A", "B"].into_iter().enumerate() {
+            let y = mid + (i as f32 - 1.0) * step;
+            painter.text(pos2(cx, y), Align2::CENTER_CENTER, letter, font.clone(), palette.text);
+        }
     }
     if master.repeat_open {
         painter.line_segment([pos2(x + 3.0, top), pos2(x + 3.0, bottom)], Stroke::new(3.0_f32, palette.text));
@@ -438,10 +662,9 @@ fn paint_bar(
         let mid = (top + bottom) / 2.0;
         painter.circle_filled(pos2(rx - 5.0, mid - 6.0), 1.8, palette.text);
         painter.circle_filled(pos2(rx - 5.0, mid + 6.0), 1.8, palette.text);
-        painter.text(pos2(rx, top - 14.0), Align2::RIGHT_BOTTOM, format!("x{}", master.repeat_jumps + 1), small.clone(), palette.text);
     }
 
-    let Some(track_bar) = track.bars.get(layout.bar) else { return };
+    let Some(track_bar): Option<&TrackBar> = track.bars.get(layout.bar) else { return };
     for (voice_index, voice) in track_bar.voices.iter().enumerate() {
         let voice_color = if voice_index == 0 { palette.text } else { palette.dim };
         for (beat_index, beat) in voice.iter().enumerate() {
@@ -453,7 +676,7 @@ fn paint_bar(
                     beat: beat_index as u16,
                     note: note_index as u8,
                 };
-                let mark = marks.and_then(|m| m.get(&key)).copied();
+                let mark = staff.marks.and_then(|m| m.get(&key)).copied();
                 let color = match mark {
                     Some(true) => palette.hit,
                     Some(false) => palette.miss,
@@ -474,23 +697,20 @@ fn paint_bar(
                     painter.text(pos2(rect.right() + 1.0, y), Align2::LEFT_CENTER, suffix, small.clone(), palette.dim);
                 }
             }
-            if voice_index == 0 {
-                paint_beat_annotations(painter, palette, beat, bx, top, bottom);
-            }
         }
+    }
+    if staff.rhythm
+        && let Some(main) = track_bar.voices.first()
+    {
+        let xs: Vec<f32> = main.iter().map(|b| x + layout.tick_x(b.start as f64)).collect();
+        paint_tab_rhythm(painter, palette, master, main, &xs, bottom);
     }
 }
 
-fn paint_beat_annotations(
-    painter: &egui::Painter,
-    palette: &Palette,
-    beat: &TabBeat,
-    x: f32,
-    top: f32,
-    bottom: f32,
-) {
+/// P.M. / L.R. (stacked up from `labels_y`) and the beat's text (at `text_y`).
+fn paint_beat_labels(painter: &egui::Painter, palette: &Palette, beat: &TabBeat, x: f32, labels_y: f32, text_y: f32) {
     let small = FontId::proportional(9.0);
-    let mut label_y = top - 3.0;
+    let mut label_y = labels_y;
     if beat.palm_mute {
         painter.text(pos2(x, label_y), Align2::CENTER_BOTTOM, "P.M.", small.clone(), palette.dim);
         label_y -= 10.0;
@@ -499,45 +719,140 @@ fn paint_beat_annotations(
         painter.text(pos2(x, label_y), Align2::CENTER_BOTTOM, "L.R.", small.clone(), palette.dim);
     }
     if !beat.text.is_empty() {
-        painter.text(pos2(x, top - 26.0), Align2::CENTER_BOTTOM, &beat.text, small.clone(), palette.accent);
+        painter.text(pos2(x, text_y), Align2::CENTER_BOTTOM, &beat.text, small, palette.accent);
+    }
+}
+
+/// Rhythm notation below the tab staff for the main voice: stems, beams,
+/// flags, rests, dots and tuplets. `xs` is each beat's x.
+fn paint_tab_rhythm(
+    painter: &egui::Painter,
+    palette: &Palette,
+    master: &MasterBar,
+    beats: &[TabBeat],
+    xs: &[f32],
+    bottom: f32,
+) {
+    let s = RHYTHM_SPACE;
+    let color = palette.text;
+    let stem = Stroke::new(1.1_f32, color);
+    let top = bottom + RHYTHM_TOP;
+    let full = top + RHYTHM_STEM;
+    // One beam level: half a space thick plus a quarter-space gap.
+    let (thickness, step) = (0.5 * s, 0.75 * s);
+    let groups = notation::beam_groups(beats, notation::beam_unit(master));
+    // Where each stem ends, and where its dot goes.
+    let mut ends: Vec<Option<f32>> = vec![None; beats.len()];
+    let mut dot_y: Vec<f32> = vec![top + 4.0; beats.len()];
+    let mut beamed = vec![false; beats.len()];
+
+    for range in &groups {
+        let levels: Vec<usize> = beats[range.clone()].iter().map(|b| flag_count(b.value)).collect();
+        let deepest = levels.iter().copied().max().unwrap_or(1);
+        // Stems grow so 32nds and shorter keep their beams off the staff.
+        let end = full + deepest.saturating_sub(2) as f32 * step;
+        for i in range.clone() {
+            painter.line_segment([pos2(xs[i], top), pos2(xs[i], end)], stem);
+            ends[i] = Some(end);
+            dot_y[i] = end - deepest as f32 * step - 1.5;
+            beamed[i] = true;
+        }
+        let beam = |x0: f32, x1: f32, level: usize| {
+            let y = end - level as f32 * step;
+            painter.rect_filled(Rect::from_min_max(pos2(x0, y - thickness), pos2(x1, y)), 0.0, color);
+        };
+        let item_x: Vec<f32> = range.clone().map(|i| xs[i]).collect();
+        beam(item_x[0] - 0.55, item_x[item_x.len() - 1] + 0.55, 0);
+        for level in 1..deepest {
+            for k in 0..levels.len() {
+                if levels[k] <= level {
+                    continue;
+                }
+                let next = (k + 1 < levels.len() && levels[k + 1] > level).then(|| item_x[k + 1]);
+                let prev_has = k > 0 && levels[k - 1] > level;
+                if let Some(next) = next {
+                    beam(item_x[k] - 0.55, next + 0.55, level);
+                } else if !prev_has {
+                    // A lone shorter note gets a stub pointing into the group.
+                    let stub = 1.4 * s;
+                    let (x0, x1) = if k + 1 == levels.len() {
+                        (item_x[k] - stub, item_x[k] + 0.55)
+                    } else {
+                        (item_x[k] - 0.55, item_x[k] + stub)
+                    };
+                    beam(x0, x1, level);
+                }
+            }
+        }
     }
 
-    // Rhythm notation below the staff: stems, flags, dots, tuplets.
-    let stem_top = bottom + 7.0;
-    let stem_bottom = bottom + 20.0;
-    let stroke = Stroke::new(1.0_f32, palette.dim);
-    if beat.is_rest() {
-        let w = if beat.value <= 2 { 6.0 } else { 3.0 };
-        painter.rect_filled(Rect::from_center_size(pos2(x, stem_top + 5.0), vec2(w, 3.0)), 0.0, palette.dim);
-    } else if beat.value >= 2 {
-        painter.line_segment([pos2(x, stem_top), pos2(x, stem_bottom)], stroke);
-        let flags = match beat.value {
-            8 => 1,
-            16 => 2,
-            32 => 3,
-            v if v >= 64 => 4,
-            _ => 0,
-        };
-        for f in 0..flags {
-            let y = stem_bottom - f as f32 * 3.0;
-            painter.line_segment([pos2(x, y), pos2(x + 6.0, y - 2.0)], stroke);
+    for (i, beat) in beats.iter().enumerate() {
+        if beamed[i] {
+            continue;
         }
-    } else {
-        // Whole note: no stem, a small hollow mark.
-        painter.circle_stroke(pos2(x, stem_top + 5.0), 2.5, stroke);
+        let x = xs[i];
+        if beat.is_rest() {
+            let center = pos2(x, top + RHYTHM_STEM / 2.0);
+            music_glyphs::paint_rest_ledger(painter, beat.value, center, s, palette.line);
+            music_glyphs::paint_rest(painter, beat.value, center, s, color);
+            dot_y[i] = center.y - 0.5 * s;
+            continue;
+        }
+        let flags = flag_count(beat.value);
+        let end = match beat.value {
+            0 | 1 => continue,
+            2 => top + RHYTHM_HALF_STEM,
+            _ => full + flags.saturating_sub(2) as f32 * step,
+        };
+        painter.line_segment([pos2(x, top), pos2(x, end)], stem);
+        if flags > 0 {
+            music_glyphs::paint_flags(painter, pos2(x + 0.55, end), flags, false, s, color);
+        }
+        ends[i] = Some(end);
+        dot_y[i] = end - 2.0;
     }
-    if beat.dotted {
-        painter.circle_filled(pos2(x + 4.0, stem_bottom - 1.0), 1.2, palette.dim);
+
+    for (i, beat) in beats.iter().enumerate() {
+        if beat.dotted {
+            let dx = if beat.is_rest() { 1.1 * s } else if flag_count(beat.value) > 0 && !beamed[i] { 1.3 * s } else { 3.5 };
+            painter.circle_filled(pos2(xs[i] + dx, dot_y[i]), 1.3, color);
+        }
     }
-    if let Some(n) = beat.tuplet {
-        painter.text(pos2(x, stem_bottom + 1.0), Align2::CENTER_TOP, n.to_string(), small, palette.dim);
+
+    // Tuplet numbers under their notes, with a bracket unless one beam
+    // already holds the whole group.
+    let font = FontId::proportional(9.5);
+    let mut i = 0;
+    while i < beats.len() {
+        let Some(n) = beats[i].tuplet.filter(|n| *n > 1) else {
+            i += 1;
+            continue;
+        };
+        let last = (i..beats.len())
+            .take(n as usize)
+            .take_while(|&k| beats[k].tuplet == Some(n))
+            .last()
+            .unwrap_or(i);
+        let y = ends[i..=last].iter().flatten().copied().fold(full, f32::max) + 1.5;
+        let (x0, x1) = (xs[i], xs[last]);
+        let cx = (x0 + x1) / 2.0;
+        let text = painter.text(pos2(cx, y), Align2::CENTER_TOP, n.to_string(), font.clone(), color);
+        let one_beam = groups.iter().any(|r| r.start == i && r.end == last + 1);
+        if !one_beam && last > i {
+            let by = text.center().y;
+            let thin = Stroke::new(0.9_f32, color);
+            painter.line_segment([pos2(x0, by - 3.0), pos2(x0, by)], thin);
+            painter.line_segment([pos2(x0, by), pos2(text.left() - 2.0, by)], thin);
+            painter.line_segment([pos2(text.right() + 2.0, by), pos2(x1, by)], thin);
+            painter.line_segment([pos2(x1, by), pos2(x1, by - 3.0)], thin);
+        }
+        i = last + 1;
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::shared::tab::model::{MasterBar, TrackBar};
 
     fn score_with(bar_beats: Vec<Vec<TabBeat>>) -> (Score, ScoreTrack) {
         let bars = bar_beats
@@ -561,7 +876,7 @@ mod tests {
     #[test]
     fn bars_wrap_into_rows_that_fill_the_width() {
         let (score, track) = score_with((0..20).map(|_| quarters()).collect());
-        let layout = TabLayout::build(&score, &track, 800.0);
+        let layout = TabLayout::build(&score, &track, 800.0, StaffView::Tab);
         assert!(layout.rows.len() > 1);
         let usable = 800.0 - 2.0 * MARGIN_X;
         for range in &layout.rows[..layout.rows.len() - 1] {
@@ -576,7 +891,7 @@ mod tests {
     #[test]
     fn tick_x_is_monotonic_inside_a_bar() {
         let (score, track) = score_with(vec![quarters()]);
-        let layout = TabLayout::build(&score, &track, 1000.0);
+        let layout = TabLayout::build(&score, &track, 1000.0, StaffView::Tab);
         let bar = &layout.bars[0];
         let mut last = f32::MIN;
         for tick in (0..3840).step_by(120) {
@@ -590,11 +905,43 @@ mod tests {
     #[test]
     fn hit_test_finds_clicked_bar() {
         let (score, track) = score_with((0..20).map(|_| quarters()).collect());
-        let layout = TabLayout::build(&score, &track, 800.0);
+        let layout = TabLayout::build(&score, &track, 800.0, StaffView::Tab);
         let second_row = &layout.bars[layout.rows[1].start];
         let y = layout.row_top(1) + 40.0;
         let hit = hit_test(&layout, pos2(second_row.x + 5.0, y));
         assert_eq!(hit, Some(second_row.bar));
+    }
+
+    #[test]
+    fn notation_rows_lead_with_the_clef_and_still_fill_the_width() {
+        let (score, track) = score_with((0..20).map(|_| quarters()).collect());
+        let tab = TabLayout::build(&score, &track, 800.0, StaffView::Tab);
+        let usable = 800.0 - 2.0 * MARGIN_X;
+        for view in [StaffView::Notation, StaffView::Both] {
+            let layout = TabLayout::build(&score, &track, 800.0, view);
+            assert!(layout.notation.is_some());
+            for (row, range) in layout.rows.iter().enumerate() {
+                let first = &layout.bars[range.start];
+                assert!(first.lead > 0.0, "row {row} starts with a clef");
+                assert!(first.beats[0].1 > first.lead, "notes come after the clef");
+                assert!(layout.bars[range.clone()].iter().skip(1).all(|b| b.lead == 0.0));
+                if row + 1 < layout.rows.len() {
+                    let w: f32 = layout.bars[range.clone()].iter().map(|b| b.width).sum();
+                    assert!((w - usable).abs() < 0.5, "row width {w}");
+                }
+            }
+            // The first bar also shows the time signature.
+            assert!(layout.bars[0].lead > layout.bars[layout.rows[1].start].lead);
+        }
+        let notation = TabLayout::build(&score, &track, 800.0, StaffView::Notation);
+        let both = TabLayout::build(&score, &track, 800.0, StaffView::Both);
+        assert!(both.row_height > notation.row_height);
+        assert!(both.row_height > tab.row_height);
+        assert!(both.tab_top > both.notation_top + STAFF_HEIGHT, "tab below the notation");
+        let strings = 5.0 * LINE_SPACING;
+        assert_eq!(tab.staves_span(strings), (ROW_TOP, ROW_TOP + strings));
+        assert_eq!(notation.staves_span(strings), (notation.notation_top, notation.notation_top + STAFF_HEIGHT));
+        assert_eq!(both.staves_span(strings), (both.notation_top, both.tab_top + strings));
     }
 
     #[test]

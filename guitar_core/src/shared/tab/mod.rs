@@ -1,6 +1,7 @@
 //! Tablature support: Guitar Pro import, a simplified score model, and the
 //! playback timeline shared by the tab view and the song player.
 
+pub mod chords;
 pub mod export;
 pub mod import;
 pub mod library;

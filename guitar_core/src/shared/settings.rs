@@ -27,8 +27,12 @@ pub enum PresetRef {
 /// Per-tab backing-track choice and manual sync, so reopening a tab brings
 /// its audio back already aligned.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct TabSyncSettings {
     pub audio_path: Option<PathBuf>,
+    /// The user removed the tab's audio: don't bring back the embedded or
+    /// transcribed recording either.
+    pub no_audio: bool,
     /// Backing-track time (seconds) at which bar 1 starts.
     pub offset_secs: f64,
     /// Recording tempo divided by the tab's notated tempo.
@@ -37,7 +41,7 @@ pub struct TabSyncSettings {
 
 impl Default for TabSyncSettings {
     fn default() -> Self {
-        Self { audio_path: None, offset_secs: 0.0, tempo_ratio: 1.0 }
+        Self { audio_path: None, no_audio: false, offset_secs: 0.0, tempo_ratio: 1.0 }
     }
 }
 
@@ -67,6 +71,27 @@ pub enum ThemePref {
     Light,
     /// Follow the operating system.
     System,
+}
+
+/// What the Tabs page draws for the selected track.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StaffView {
+    #[default]
+    Tab,
+    /// Standard notation only.
+    Notation,
+    /// Standard notation above the tab.
+    Both,
+}
+
+impl StaffView {
+    pub fn notation(self) -> bool {
+        matches!(self, StaffView::Notation | StaffView::Both)
+    }
+
+    pub fn tab(self) -> bool {
+        matches!(self, StaffView::Tab | StaffView::Both)
+    }
 }
 
 /// Look and feel, master levels, tuner, metronome and controller settings.
@@ -102,6 +127,8 @@ pub struct UiPrefs {
     /// program changes. Empty = every preset, user ones first.
     pub setlist: Vec<PresetRef>,
     pub midi: crate::shared::midi::MidiPrefs,
+    /// Tab, standard notation or both on the Tabs page.
+    pub staff_view: StaffView,
 }
 
 impl Default for UiPrefs {
@@ -123,6 +150,7 @@ impl Default for UiPrefs {
             last_page: None,
             setlist: Vec::new(),
             midi: Default::default(),
+            staff_view: StaffView::Tab,
         }
     }
 }
@@ -251,6 +279,7 @@ mod tests {
                 "/tabs/song.gp5".to_string(),
                 TabSyncSettings {
                     audio_path: Some(PathBuf::from("/music/song.mp3")),
+                    no_audio: false,
                     offset_secs: 1.25,
                     tempo_ratio: 1.01,
                 },
@@ -268,6 +297,7 @@ mod tests {
                 colour: crate::tone::GuitarColour { db: vec![1.5, -2.0], hz: vec![500.0, 2000.0] },
                 seconds: 62.0,
                 notes: 140,
+                level: Some(0.006),
             }),
         };
         let json = serde_json::to_string(&settings).expect("serialize");
@@ -288,6 +318,12 @@ mod tests {
         assert_eq!(restored.transcription_guitar_model, GuitarModel::Gaps);
         assert_eq!(restored.transcription_fingering, Fingering::Learned);
         assert!(!restored.transcription_tone);
+        // A tab_sync entry from before `no_audio` keeps the rest of the file.
+        let json = r#"{"input_device":"Mic","tab_sync":{"/t.gp5":{"audio_path":"/a.mp3","offset_secs":1.5,"tempo_ratio":1.0}}}"#;
+        let restored: AppSettings = serde_json::from_str(json).expect("deserialize");
+        assert_eq!(restored.input_device.as_deref(), Some("Mic"));
+        let sync = &restored.tab_sync["/t.gp5"];
+        assert_eq!((sync.offset_secs, sync.no_audio), (1.5, false));
     }
 
     #[test]

@@ -17,7 +17,7 @@ use egui_kittest::kittest::Queryable;
 use guitar_core::backend::capture::AudioSetup;
 use guitar_core::frontend::gui::{AudioApp, Page, VISUALIZER_CHANNEL_SAMPLES};
 use guitar_core::shared::i18n::{LanguagePref, tr};
-use guitar_core::shared::settings::{AppSettings, PresetRef, ThemePref};
+use guitar_core::shared::settings::{AppSettings, PresetRef, StaffView, ThemePref};
 
 const WIDE: egui::Vec2 = egui::vec2(1280.0, 820.0);
 /// A typical phone, in dp.
@@ -116,9 +116,10 @@ fn interaction_shots(dir: &Path) {
     save(&mut harness, dir, "shortcuts");
 }
 
-fn tab_shot(dir: &Path, tab: PathBuf, name: &str, size: egui::Vec2) {
+fn tab_shot(dir: &Path, tab: PathBuf, name: &str, size: egui::Vec2, view: StaffView) {
     let mut settings = AppSettings::default();
     settings.last_tab = Some(tab);
+    settings.ui.staff_view = view;
     let (mut harness, _tx) = harness(settings, size, Some(Page::Tabs));
     // The tab loads on a worker thread.
     for _ in 0..30 {
@@ -231,9 +232,15 @@ fn main() {
         calibration_shots(&dir);
     }
     if let Ok(tab) = std::env::var("GVA_SNAPSHOT_TAB") {
-        for (name, size) in [("tabs_loaded", WIDE), ("tabs_loaded_phone", PHONE)] {
+        for (name, size, view) in [
+            ("tabs_loaded", WIDE, StaffView::Tab),
+            ("tabs_loaded_phone", PHONE, StaffView::Tab),
+            ("tabs_loaded_notation", WIDE, StaffView::Notation),
+            ("tabs_loaded_both", WIDE, StaffView::Both),
+            ("tabs_loaded_both_phone", PHONE, StaffView::Both),
+        ] {
             if name.contains(&filter) {
-                tab_shot(&dir, PathBuf::from(&tab), name, size);
+                tab_shot(&dir, PathBuf::from(&tab), name, size, view);
             }
         }
     }

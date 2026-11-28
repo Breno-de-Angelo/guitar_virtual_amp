@@ -1,6 +1,8 @@
 pub mod analyzer;
 pub mod guitar_calibration;
 pub mod metronome;
+pub mod music_glyphs;
+pub mod notation;
 pub mod pedalboard;
 pub mod pedals;
 pub mod presets;

@@ -307,8 +307,22 @@ pub struct PracticeSession {
     marks: HashMap<NoteKey, bool>,
     stats: PracticeStats,
     pub settings: PracticeSettings,
+    /// No beat is judged from samples before this index (the jump back of
+    /// a loop wrap: earlier audio belongs to the end of the pass).
+    context_start: u64,
+    /// The end of the pass before a loop wrap, still being judged.
+    tail: Option<Tail>,
 }
 
+/// Beats played just before a jump back (a loop wrap). Their audio arrives
+/// after the jump, so they keep being judged against the guitar stream with
+/// the score time carried on past the jump.
+struct Tail {
+    anchors: VecDeque<(u64, f64)>,
+    next: usize,
+    /// One past the last beat played before the jump.
+    end: usize,
+}
 impl PracticeSession {
     pub fn new(beats: Vec<ExpectedBeat>, sample_rate: f64, settings: PracticeSettings) -> Self {
         let hann = (0..WINDOW)
@@ -325,6 +339,8 @@ impl PracticeSession {
             marks: HashMap::new(),
             stats: PracticeStats::default(),
             settings,
+            context_start: 0,
+            tail: None,
         }
     }
 
@@ -373,6 +389,13 @@ impl PracticeSession {
         self.samples.clear();
         self.anchors.clear();
         self.first_index = 0;
+        self.context_start = 0;
+        self.tail = None;
+    }
+
+    /// The end of a loop pass is still being judged after the wrap.
+    pub fn settling(&self) -> bool {
+        self.tail.is_some()
     }
 
     /// Skips beats that can no longer be judged from `score_secs` on.
@@ -396,10 +419,18 @@ impl PracticeSession {
         let batch_secs = samples.len() as f64 / self.sample_rate;
         match self.anchors.back() {
             None => self.reposition(score_secs - batch_secs),
-            Some(&(_, last)) => {
-                let jumped = score_secs < last - 0.05
-                    || score_secs > last + SEEK_JUMP_SECS + 2.0 * batch_secs;
-                if jumped {
+            Some(&(end, last)) => {
+                let back = score_secs < last - 0.05;
+                let forward = score_secs > last + SEEK_JUMP_SECS + 2.0 * batch_secs;
+                if back {
+                    // Keep the samples: the guitar didn't jump, and the beats
+                    // just before the jump are still to be judged from them.
+                    let played = self.beats.partition_point(|b| b.secs < last);
+                    let anchors = std::mem::take(&mut self.anchors);
+                    self.tail = (self.next < played).then_some(Tail { anchors, next: self.next, end: played });
+                    self.context_start = end;
+                    self.reposition(score_secs - batch_secs);
+                } else if forward {
                     self.clear_history();
                     self.reposition(score_secs - batch_secs);
                 }
@@ -421,29 +452,57 @@ impl PracticeSession {
         while self.anchors.len() > 2 && self.anchors[1].0 <= self.first_index {
             self.anchors.pop_front();
         }
-
+        if self.judge_tail(end, batch_secs) {
+            // Leave the new pass for the next batch, so a caller sees the
+            // finished pass on its own (see `settling`).
+            return;
+        }
         self.judge_ready_beats();
+    }
+
+    /// Judges what's ready of the tail. Returns whether it just finished.
+    fn judge_tail(&mut self, end: u64, batch_secs: f64) -> bool {
+        let Some(mut tail) = self.tail.take() else { return false };
+        let now = tail.anchors.back().map_or(0.0, |a| a.1) + batch_secs;
+        tail.anchors.push_back((end, now));
+        let settings = self.settings;
+        let performed_until = now - settings.latency_secs;
+        while tail.next < tail.end {
+            let beat = self.beats[tail.next].clone();
+            if beat.secs + settings.tolerance_secs + self.window_secs() > performed_until {
+                break;
+            }
+            tail.next += 1;
+            if let Some(results) = self.judge(&beat, &tail.anchors, self.first_index, end) {
+                self.record(&beat, &results);
+            }
+        }
+        if tail.next < tail.end {
+            self.tail = Some(tail);
+            false
+        } else {
+            true
+        }
     }
 
     /// Absolute sample index that was being fed at score time `secs`,
     /// interpolating between batch anchors (extrapolating at the ends).
-    fn index_at(&self, secs: f64) -> Option<f64> {
-        let last = *self.anchors.back()?;
-        let segment = if self.anchors.len() == 1 {
+    fn index_at(anchors: &VecDeque<(u64, f64)>, sample_rate: f64, secs: f64) -> Option<f64> {
+        let last = *anchors.back()?;
+        let segment = if anchors.len() == 1 {
             None
         } else {
-            let idx = self
-                .anchors
+            let idx = anchors
                 .partition_point(|a| a.1 <= secs)
-                .clamp(1, self.anchors.len() - 1);
-            Some((self.anchors[idx - 1], self.anchors[idx]))
+                .clamp(1, anchors.len() - 1);
+            Some((anchors[idx - 1], anchors[idx]))
         };
         match segment {
             Some(((i0, t0), (i1, t1))) if t1 - t0 > 1e-6 => {
                 let rate = (i1 as f64 - i0 as f64) / (t1 - t0);
                 Some(i0 as f64 + (secs - t0) * rate)
             }
-            _ => Some(last.0 as f64 + (secs - last.1) * self.sample_rate),
+            _ => Some(last.0 as f64 + (secs - last.1) * sample_rate),
         }
     }
 
@@ -460,7 +519,8 @@ impl PracticeSession {
             }
             let beat = beat.clone();
             self.next += 1;
-            if let Some(results) = self.judge(&beat, end_index) {
+            let min_index = self.first_index.max(self.context_start);
+            if let Some(results) = self.judge(&beat, &self.anchors, min_index, end_index) {
                 self.record(&beat, &results);
             }
         }
@@ -475,7 +535,13 @@ impl PracticeSession {
 
     /// Best match of `beat` over the allowed timing offsets, or `None` if
     /// the history doesn't cover it (e.g. right after pressing play).
-    fn judge(&self, beat: &ExpectedBeat, end_index: u64) -> Option<Vec<bool>> {
+    fn judge(
+        &self,
+        beat: &ExpectedBeat,
+        anchors: &VecDeque<(u64, f64)>,
+        min_index: u64,
+        end_index: u64,
+    ) -> Option<Vec<bool>> {
         let pitches: Vec<u8> = beat.notes.iter().map(|(_, p)| *p).collect();
         let tolerance = self.settings.tolerance_secs.max(0.0);
         let steps = (tolerance / OFFSET_STEP_SECS).round() as i64;
@@ -486,11 +552,11 @@ impl PracticeSession {
         for step in -steps..=steps {
             let start_secs =
                 beat.secs + self.settings.latency_secs + step as f64 * OFFSET_STEP_SECS;
-            let Some(start) = self.index_at(start_secs) else {
+            let Some(start) = Self::index_at(anchors, self.sample_rate, start_secs) else {
                 continue;
             };
             let start = start.round();
-            if start < self.first_index as f64 || start + WINDOW as f64 > end_index as f64 {
+            if start < min_index as f64 || start + WINDOW as f64 > end_index as f64 {
                 continue;
             }
             let offset = (start as u64 - self.first_index) as usize;
@@ -833,6 +899,38 @@ mod tests {
         audio.extend(tone(&[45], 0.7));
         play(&mut session, &audio, 0.0);
         assert_eq!(session.stats().notes_hit, 1, "{:?}", session.stats());
+    }
+
+    #[test]
+    fn a_loop_wrap_still_judges_the_end_of_the_pass() {
+        let beats = (0..4)
+            .map(|i| TabBeat { start: i * 960, duration: 960, value: 4, notes: vec![note(5, 0)], ..Default::default() })
+            .collect();
+        let (score, track) = one_bar_score(beats);
+        let timeline = Timeline::build(&score);
+        // High latency: the last beat (3 s) can only be judged after the
+        // loop has already jumped back to 0.
+        let settings = PracticeSettings { latency_secs: 1.2, ..Default::default() };
+        let mut session = PracticeSession::new(expected_beats(&track, &timeline), SR, settings);
+        // The note picked every second, reaching the app 1.2 s late.
+        let mut audio = vec![0.0f32; (1.2 * SR) as usize];
+        (0..5).for_each(|_| audio.extend(tone(&[45], 1.0)));
+        let batch = 800;
+        let mut fed = 0;
+        let mut settled_after_wrap = false;
+        for chunk in audio.chunks(batch) {
+            fed += chunk.len();
+            let secs = fed as f64 / SR;
+            session.feed(chunk, secs % 4.0, true);
+            if secs > 4.0 && secs < 4.1 {
+                settled_after_wrap |= session.settling();
+            }
+        }
+        assert!(settled_after_wrap, "the pass end was waited for");
+        assert!(!session.settling());
+        // Pass 1: all four beats; pass 2: the beat at 0 s.
+        assert_eq!(session.stats().beats_judged, 5, "{:?}", session.stats());
+        assert_eq!(session.stats().beats_hit, 5);
     }
 
     #[test]

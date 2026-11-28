@@ -37,7 +37,7 @@ use crate::trf;
 use crate::shared::factory_presets::factory_presets;
 use crate::shared::pedals::PedalInstance;
 use crate::shared::preset::{self, Preset};
-use crate::shared::settings::{save_settings, AppSettings, PracticePrefs, PresetRef, TabSyncSettings};
+use crate::shared::settings::{save_settings, AppSettings, PracticePrefs, PresetRef, StaffView, TabSyncSettings};
 use crate::shared::tab::tone::{ESTIMATED_TAG, guess_tone, preset_fits_song, preset_fits_track};
 use crate::shared::tab::import::{load_score_file, SUPPORTED_EXTENSIONS};
 use crate::shared::tab::repository;
@@ -47,6 +47,8 @@ use crate::shared::tab::timeline::{SyncMap, Timeline};
 /// How often to look for a SoundFont again while the Tabs page says
 /// there's none (a listing of a few folders, see `ui::soundfont`).
 const SOUNDFONT_RECHECK: Duration = Duration::from_secs(4);
+/// How long a message that isn't an error stays in the info row.
+const MESSAGE_SECS: Duration = Duration::from_secs(8);
 
 struct LoadedTab {
     path: PathBuf,
@@ -67,6 +69,17 @@ struct Backing {
 }
 
 pub(crate) type Pending<T> = Option<Receiver<Result<T, String>>>;
+
+type AudioResult = Result<Arc<DecodedAudio>, String>;
+
+/// Separating an open tab's tracks again (`transcribe::separate_tab_tracks`).
+struct SeparateJob {
+    tab: PathBuf,
+    result: Receiver<Result<repository::TabMetadata, String>>,
+    /// Thousandths done.
+    progress: Arc<std::sync::atomic::AtomicU32>,
+    cancel: Arc<std::sync::atomic::AtomicBool>,
+}
 
 pub(crate) fn spawn<T: Send + 'static>(job: impl FnOnce() -> Result<T, String> + Send + 'static) -> Receiver<Result<T, String>> {
     let (tx, rx) = bounded(1);
@@ -131,7 +144,7 @@ fn chip(ui: &mut Ui, text: impl Into<egui::WidgetText>) -> egui::Response {
     if ui.ctx().screen_rect().width() < style::NARROW_WIDTH { ui.button(text) } else { ui.small_button(text) }
 }
 
-/// A compact card for the Loop, Practice and Mixer panels.
+/// A compact card for the Loop, Practice and Tracks panels.
 fn panel_card<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
     let palette = Palette::of(ui.ctx());
     ui.add_space(style::space::S);
@@ -161,15 +174,39 @@ pub struct TabPlayerPanel {
     loading_soundfont: Pending<(PathBuf, Arc<SoundFont>)>,
     loading_backing: Pending<(BackingSource, Arc<DecodedAudio>)>,
     soundfont_name: Option<String>,
-    message: Option<(String, bool)>,
+    /// Text, whether it's an error, and when it was set (others fade out).
+    message: Option<(String, bool, Instant)>,
     selected_track: usize,
-    layout: Option<(usize, f32, TabLayout)>,
+    /// Built for `(track, width, view)`.
+    layout: Option<(usize, f32, StaffView, TabLayout)>,
+    /// Tab, standard notation or both (`UiPrefs::staff_view`).
+    staff_view: StaffView,
     follow_cursor: bool,
     speed: f32,
     synth_gain: f32,
     backing_gain: f32,
     muted: Vec<bool>,
     soloed: Vec<bool>,
+    /// Play the practiced track in the synth anyway (practice mode silences
+    /// it: a microphone would pick it up as the guitar).
+    hear_practiced: bool,
+    /// What the player was last told about each track: synth, recording.
+    sent_tracks: (Vec<bool>, Vec<bool>),
+    /// Each track's instrument isolated from the recording (transcribed
+    /// tabs, `TrackInfo::audio`).
+    track_files: Vec<Option<PathBuf>>,
+    /// Hear the isolated recording instead of the synth, per track.
+    use_track_audio: Vec<bool>,
+    /// Isolated recordings handed to the player, per track.
+    track_audio_ready: Vec<bool>,
+    loading_track_audio: Vec<(usize, Receiver<AudioResult>)>,
+    /// The tab is a transcription whose recording is still there (its
+    /// tracks can be separated again).
+    separable: bool,
+    /// "Separate the tracks" running: result, progress (0..1000), cancel.
+    separating: Option<SeparateJob>,
+    /// The transcription's bar sync, also when its recording is gone.
+    transcription_sync: Option<SyncMap>,
     backing: Option<Backing>,
     use_backing: bool,
     /// Manual sync (used for user-loaded audio files).
@@ -182,6 +219,8 @@ pub struct TabPlayerPanel {
     /// Built for `(tab path, track index)`; rebuilt when either changes.
     practice: Option<(PathBuf, usize, PracticeSession)>,
     practice_prefs: PracticePrefs,
+    /// `guess_tone` for `(track)` of the open tab.
+    tone_guess: Option<(usize, Option<crate::shared::tab::tone::ToneGuess>)>,
     /// User presets whose song/artist metadata names the open tab's song.
     song_presets: Vec<(Preset, PathBuf)>,
     loading_song_presets: Pending<Vec<(Preset, PathBuf)>>,
@@ -196,6 +235,8 @@ pub struct TabPlayerPanel {
     tuner_requested: bool,
     /// Playing state last frame, to notice the end of a run.
     was_playing: bool,
+    /// Practice `(notes judged, notes hit)` when this run started.
+    run_start: (u32, u32),
     /// What the page shows while no tab is open.
     start: TabStartPage,
     /// Looking for a SoundFont on a worker thread (`ui::soundfont`).
@@ -217,6 +258,8 @@ struct PracticeLoop {
     on: bool,
     /// First and last bar, 0-based, inclusive.
     bars: (usize, usize),
+    /// `bars` was set for this tab (kept when the loop is turned off and on).
+    chosen: bool,
     trainer: bool,
     /// Speed the trainer starts at, then raises by `step` after each good
     /// pass until `target`.
@@ -228,6 +271,8 @@ struct PracticeLoop {
     /// `PlayerStatus::loop_passes` already handled.
     passes_seen: u32,
     good_passes: u32,
+    /// When a finished pass started waiting for its last notes' results.
+    settle_since: Option<Instant>,
 }
 
 impl Default for PracticeLoop {
@@ -235,6 +280,7 @@ impl Default for PracticeLoop {
         Self {
             on: false,
             bars: (0, 0),
+            chosen: false,
             trainer: false,
             start_speed: 0.6,
             step: 0.05,
@@ -242,6 +288,7 @@ impl Default for PracticeLoop {
             pass_accuracy: 0.9,
             passes_seen: 0,
             good_passes: 0,
+            settle_since: None,
         }
     }
 }
@@ -295,12 +342,22 @@ impl TabPlayerPanel {
             message: None,
             selected_track: 0,
             layout: None,
+            staff_view: settings.ui.staff_view,
             follow_cursor: true,
             speed: 1.0,
             synth_gain: 1.0,
             backing_gain: 1.0,
             muted: Vec::new(),
             soloed: Vec::new(),
+            hear_practiced: false,
+            sent_tracks: (Vec::new(), Vec::new()),
+            track_files: Vec::new(),
+            use_track_audio: Vec::new(),
+            track_audio_ready: Vec::new(),
+            loading_track_audio: Vec::new(),
+            separable: false,
+            separating: None,
+            transcription_sync: None,
             backing: None,
             use_backing: true,
             sync_offset: 0.0,
@@ -311,6 +368,7 @@ impl TabPlayerPanel {
             practice: None,
             practice_prefs: settings.practice.clone(),
             song_presets: Vec::new(),
+            tone_guess: None,
             loading_song_presets: None,
             transcriber: TranscribePanel::new(player.clone()),
             sidecar_sync: None,
@@ -319,6 +377,7 @@ impl TabPlayerPanel {
             show_heatmap: true,
             tuner_requested: false,
             was_playing: false,
+            run_start: (0, 0),
             start: TabStartPage::default(),
             soundfont_search: None,
             last_soundfont_search: None,
@@ -339,7 +398,7 @@ impl TabPlayerPanel {
     }
 
     fn set_message(&mut self, text: impl Into<String>, is_error: bool) {
-        self.message = Some((text.into(), is_error));
+        self.message = Some((text.into(), is_error, Instant::now()));
     }
 
     /// Opens a tab file (e.g. one picked on the Spotify page).
@@ -385,6 +444,8 @@ impl TabPlayerPanel {
         self.practice_loop.on = true;
         self.practice_loop.bars = (first.min(last), first.max(last));
         self.practice_loop.passes_seen = self.player.status().loop_passes();
+        self.practice_loop.good_passes = 0;
+        self.practice_loop.chosen = true;
         self.apply_loop();
     }
 
@@ -398,7 +459,7 @@ impl TabPlayerPanel {
         };
         let numerator = tab.score.bars.get(occ.bar).map(|b| b.numerator.max(1) as f64).unwrap_or(4.0);
         let beat = (occ.end_secs - occ.start_secs) / numerator;
-        if self.use_backing && self.backing.is_some() {
+        if self.recording_clock() {
             let sync = self.active_sync();
             (sync.score_to_audio(occ.start_secs + beat) - sync.score_to_audio(occ.start_secs)).abs()
         } else {
@@ -419,6 +480,13 @@ impl TabPlayerPanel {
         if passes == self.practice_loop.passes_seen {
             return;
         }
+        // Wait (a little) for practice mode to judge the pass's last notes.
+        let settling = self.practice_on && self.practice.as_ref().is_some_and(|(_, _, s)| s.settling());
+        let waited = self.practice_loop.settle_since.get_or_insert_with(Instant::now).elapsed();
+        if settling && waited < Duration::from_secs(1) {
+            return;
+        }
+        self.practice_loop.settle_since = None;
         self.practice_loop.passes_seen = passes;
         let (first, last) = self.practice_loop.bars;
         // Accuracy of the pass that just ended, from practice mode.
@@ -429,7 +497,7 @@ impl TabPlayerPanel {
                 .fold((0, 0), |(h, j), (_, (bh, bj))| (h + bh, j + bj));
             (judged > 0).then(|| hit as f32 / judged as f32)
         });
-        let backing_on = self.use_backing && self.backing.is_some();
+        let backing_on = self.recording_clock();
         let good = accuracy.is_none_or(|a| a >= self.practice_loop.pass_accuracy);
         if good {
             self.practice_loop.good_passes += 1;
@@ -448,12 +516,24 @@ impl TabPlayerPanel {
         }
     }
 
-    /// Records a finished practice run in the history.
+    /// Practice `(notes judged, notes hit)` so far.
+    fn practice_counts(&self) -> (u32, u32) {
+        self.practice.as_ref().map_or((0, 0), |(_, _, s)| (s.stats().notes_judged, s.stats().notes_hit))
+    }
+
+    /// Records the run that just ended (since `run_start`) in the history.
     fn record_run(&mut self, settings: &mut AppSettings) {
+        let (judged_now, hit_now) = self.practice_counts();
+        // Counts went down: the session was reset or rebuilt during the run.
+        let (judged_before, hit_before) = if judged_now >= self.run_start.0 { self.run_start } else { (0, 0) };
+        self.run_start = (judged_now, hit_now);
+        let (judged, hit) = (judged_now - judged_before, hit_now.saturating_sub(hit_before));
+        if judged < 8 {
+            return;
+        }
+        let accuracy = hit as f64 / judged as f64;
         let Some(tab) = &self.tab else { return };
-        let Some((_, track_index, session)) = &self.practice else { return };
-        let stats = session.stats();
-        let Some(accuracy) = stats.note_accuracy().filter(|_| stats.notes_judged >= 8) else { return };
+        let Some((_, track_index, _)) = &self.practice else { return };
         let track_name = tab.score.tracks.get(*track_index).map(|t| t.name.clone()).unwrap_or_default();
         let record = settings.practice_log.entry(tab_key(&tab.path)).or_default();
         record.runs += 1;
@@ -544,8 +624,12 @@ impl TabPlayerPanel {
         self.player.stop();
         self.player.set_loop(None);
         self.player.set_backing(None, SyncMap::default());
+        if self.practice_on && self.was_playing {
+            self.record_run(settings);
+        }
         self.tab = None;
         self.loading_tab = None;
+        self.loading_backing = None;
         self.backing = None;
         self.practice = None;
         self.practice_loop = PracticeLoop::default();
@@ -572,17 +656,170 @@ impl TabPlayerPanel {
             (Some(Backing { source: BackingSource::File(path), .. }), _) => {
                 self.sidecar_sync_for(path).cloned().unwrap_or_else(|| self.manual_sync())
             }
+            // No recording loaded: the isolated tracks of a transcription
+            // still follow its bars.
+            (None, _) => self.transcription_sync.clone().unwrap_or_else(|| self.manual_sync()),
             _ => self.manual_sync(),
         }
     }
 
+    /// The track practice mode is checking, when it has notes to check.
+    fn practiced_track(&self) -> Option<usize> {
+        match &self.practice {
+            Some((_, track, session)) if self.practice_on && *track == self.selected_track && session.beat_count() > 0 => {
+                Some(*track)
+            }
+            _ => None,
+        }
+    }
+
+    /// Which tracks the synth plays: solo wins over mute, and practice mode
+    /// silences the practiced track unless `hear_practiced`.
     fn track_enabled(&self) -> Vec<bool> {
         let any_solo = self.soloed.iter().any(|s| *s);
+        let practiced = self.practiced_track().filter(|_| !self.hear_practiced);
         self.muted
             .iter()
             .zip(&self.soloed)
-            .map(|(&m, &s)| if any_solo { s } else { !m })
+            .enumerate()
+            .map(|(i, (&m, &s))| Some(i) != practiced && if any_solo { s } else { !m })
             .collect()
+    }
+
+    /// Track `i` is set to its isolated recording (and has one).
+    fn wants_track_audio(&self, i: usize) -> bool {
+        self.use_track_audio.get(i).copied().unwrap_or(false) && self.track_files.get(i).is_some_and(Option::is_some)
+    }
+
+    /// Tells the player about track changes (mixer, solo, practice, synth
+    /// or recording).
+    fn sync_tracks(&mut self) {
+        let enabled = self.track_enabled();
+        let synth: Vec<bool> = enabled.iter().enumerate().map(|(i, &on)| on && !self.wants_track_audio(i)).collect();
+        let audio: Vec<bool> = enabled
+            .iter()
+            .enumerate()
+            .map(|(i, &on)| on && self.wants_track_audio(i) && self.track_audio_ready.get(i).copied().unwrap_or(false))
+            .collect();
+        if synth != self.sent_tracks.0 {
+            self.player.set_track_enabled(synth.clone());
+            self.sent_tracks.0 = synth;
+        }
+        if audio != self.sent_tracks.1 {
+            // The isolated tracks follow the transcription's bar sync.
+            self.player.set_sync(self.active_sync());
+            self.player.set_track_audio_on(audio.clone());
+            self.sent_tracks.1 = audio;
+        }
+    }
+
+    /// Some of the recording plays (whole or isolated tracks): the clock is
+    /// the recording's, so the synth speed doesn't apply.
+    fn recording_clock(&self) -> bool {
+        (self.use_backing && self.backing.is_some()) || self.sent_tracks.1.iter().any(|on| *on)
+    }
+
+    /// Which tracks of `meta` have their isolated recording saved.
+    fn set_track_files(&mut self, tab_path: &Path, timeline: &Timeline, meta: Option<&repository::TabMetadata>, count: usize) {
+        self.track_files = (0..count)
+            .map(|i| meta.and_then(|m| m.tracks.get(i)).and_then(|t| repository::track_audio_path(tab_path, t)))
+            .collect();
+        self.transcription_sync = meta.and_then(|m| m.sync_map(timeline));
+    }
+
+    /// Decodes track `i`'s isolated recording (once) for the player.
+    fn load_track_audio(&mut self, i: usize) {
+        let loading = self.loading_track_audio.iter().any(|(t, _)| *t == i);
+        if self.track_audio_ready.get(i).copied().unwrap_or(true) || loading {
+            return;
+        }
+        let Some(Some(path)) = self.track_files.get(i).cloned() else { return };
+        self.loading_track_audio.push((i, spawn(move || audio_file::decode_file(&path).map(Arc::new))));
+    }
+
+    /// The isolated tracks can play with the loaded recording: none, or the
+    /// transcription's own (another file would need its own sync).
+    fn track_audio_fits_backing(&self) -> bool {
+        match &self.backing {
+            None => true,
+            Some(Backing { source: BackingSource::File(path), .. }) => self.sidecar_sync_for(path).is_some(),
+            Some(Backing { source: BackingSource::Embedded, .. }) => false,
+        }
+    }
+
+    fn start_separating(&mut self) {
+        let Some(tab) = &self.tab else { return };
+        let path = tab.path.clone();
+        let progress = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (p, c, job_path) = (progress.clone(), cancel.clone(), path.clone());
+        let result = spawn(move || {
+            crate::transcribe::separate_tab_tracks(
+                &job_path,
+                &mut |f| p.store((f.clamp(0.0, 1.0) * 1000.0) as u32, std::sync::atomic::Ordering::Relaxed),
+                &c,
+            )
+        });
+        self.separating = Some(SeparateJob { tab: path, result, progress, cancel });
+    }
+
+    fn poll_track_jobs(&mut self) {
+        let mut finished = Vec::new();
+        self.loading_track_audio.retain(|(i, rx)| match rx.try_recv() {
+            Ok(result) => {
+                finished.push((*i, result));
+                false
+            }
+            Err(crossbeam::channel::TryRecvError::Empty) => true,
+            Err(_) => false,
+        });
+        for (i, result) in finished {
+            match result {
+                Ok(audio) => {
+                    self.player.set_track_audio(i, Some(audio));
+                    if let Some(ready) = self.track_audio_ready.get_mut(i) {
+                        *ready = true;
+                    }
+                }
+                Err(e) => {
+                    if let Some(on) = self.use_track_audio.get_mut(i) {
+                        *on = false;
+                    }
+                    self.set_message(e, true);
+                }
+            }
+        }
+        let Some(job) = &self.separating else { return };
+        let result = match job.result.try_recv() {
+            Ok(result) => result,
+            Err(crossbeam::channel::TryRecvError::Empty) => return,
+            Err(_) => Err(tr("the separation stopped", "a separação parou").into()),
+        };
+        let tab = job.tab.clone();
+        self.separating = None;
+        match result {
+            Ok(meta) if self.tab.as_ref().is_some_and(|t| t.path == tab) => {
+                let count = self.use_track_audio.len();
+                let timeline = self.tab.as_ref().map(|t| t.timeline.clone()).unwrap_or_default();
+                self.set_track_files(&tab, &timeline, Some(&meta), count);
+                self.track_audio_ready.iter_mut().for_each(|r| *r = false);
+                let found = self.track_files.iter().filter(|f| f.is_some()).count();
+                if found == 0 {
+                    self.set_message(tr("The separation found no track to isolate.", "A separação não isolou nenhuma faixa."), true);
+                } else {
+                    self.set_message(
+                        tr(
+                            "Tracks isolated: choose \"original\" on a track to hear it from the recording.",
+                            "Faixas isoladas: escolha \"original\" numa faixa para ouvi-la da gravação.",
+                        ),
+                        false,
+                    );
+                }
+            }
+            Ok(_) => {}
+            Err(e) if e == "cancelado" => {}
+            Err(e) => self.set_message(e, true),
+        }
     }
 
     /// Saves the manual sync/audio choice for the current tab.
@@ -594,7 +831,12 @@ impl TabPlayerPanel {
         };
         settings.tab_sync.insert(
             tab_key(&tab.path),
-            TabSyncSettings { audio_path, offset_secs: self.sync_offset, tempo_ratio: self.tempo_ratio },
+            TabSyncSettings {
+                audio_path,
+                no_audio: self.backing.is_none() && self.loading_backing.is_none(),
+                offset_secs: self.sync_offset,
+                tempo_ratio: self.tempo_ratio,
+            },
         );
         save_settings(settings);
     }
@@ -603,13 +845,22 @@ impl TabPlayerPanel {
         let score = &tab.score;
         self.player.set_song(tab.timeline.clone(), tab.timeline.channel_setup(score), score.tracks.len());
         self.player.set_backing(None, SyncMap::default());
+        // A recording still decoding for the previous tab must not land here.
+        self.loading_backing = None;
+        self.use_backing = true;
         self.selected_track = score.tracks.iter().position(|t| !t.percussion).unwrap_or(0);
         self.muted = vec![false; score.tracks.len()];
         self.soloed = vec![false; score.tracks.len()];
+        self.hear_practiced = false;
+        self.sent_tracks = (vec![true; score.tracks.len()], vec![false; score.tracks.len()]);
+        self.use_track_audio = vec![false; score.tracks.len()];
+        self.track_audio_ready = vec![false; score.tracks.len()];
+        self.loading_track_audio.clear();
         self.layout = None;
         self.practice = None;
         self.practice_loop = PracticeLoop::default();
         self.song_presets.clear();
+        self.tone_guess = None;
         let (title, artist) = (score.title.clone(), score.artist.clone());
         self.loading_song_presets = Some(spawn(move || find_song_presets(title, artist)));
         self.backing = None;
@@ -619,17 +870,24 @@ impl TabPlayerPanel {
         self.sync_offset = saved.offset_secs;
         self.tempo_ratio = saved.tempo_ratio;
         // A transcribed tab knows its recording and where every bar starts.
-        self.sidecar_sync = repository::load_metadata(&tab.path).and_then(|meta| {
+        let meta = repository::load_metadata(&tab.path);
+        self.sidecar_sync = meta.as_ref().and_then(|meta| {
             let audio = meta.source.path.clone().filter(|p| p.is_file())?;
             Some((audio, meta.sync_map(&tab.timeline)?))
         });
-        if let Some(bytes) = score.backing_audio.clone() {
+        self.separable = self.sidecar_sync.is_some();
+        self.set_track_files(&tab.path, &tab.timeline, meta.as_ref(), score.tracks.len());
+        // The user's own choice first, then the file's audio, then the
+        // transcription's recording.
+        if saved.no_audio {
+            // Removed by the user.
+        } else if let Some(path) = saved.audio_path.filter(|p| p.is_file()) {
+            self.load_backing_file(path);
+        } else if let Some(bytes) = score.backing_audio.clone() {
             self.loading_backing = Some(spawn(move || {
                 let audio = audio_file::decode_bytes(bytes)?;
                 Ok((BackingSource::Embedded, Arc::new(audio)))
             }));
-        } else if let Some(path) = saved.audio_path.filter(|p| p.is_file()) {
-            self.load_backing_file(path);
         } else if let Some((path, _)) = self.sidecar_sync.clone() {
             self.load_backing_file(path);
         }
@@ -649,6 +907,7 @@ impl TabPlayerPanel {
     }
 
     fn poll_background(&mut self, settings: &mut AppSettings) {
+        self.poll_track_jobs();
         match poll(&mut self.loading_tab) {
             Some(Ok(tab)) => self.on_tab_loaded(tab, settings),
             Some(Err(e)) => self.set_message(e, true),
@@ -720,7 +979,7 @@ impl TabPlayerPanel {
     /// Practice settings in score seconds. `audio_latency_secs` is the
     /// stream's round-trip latency; the synth's speed setting stretches it.
     fn practice_settings(&self, audio_latency_secs: f64) -> PracticeSettings {
-        let backing_on = self.use_backing && self.backing.is_some();
+        let backing_on = self.recording_clock();
         let speed = if backing_on { 1.0 } else { self.speed as f64 };
         let prefs = &self.practice_prefs;
         PracticeSettings {
@@ -759,9 +1018,9 @@ impl TabPlayerPanel {
             rate => rate,
         };
         self.transcriber.feed_input(samples, rate);
-        // Loop passes count on every page, not just while Tabs is shown.
-        self.on_loop_passes();
         if !self.practice_on {
+            // Loop passes count on every page, not just while Tabs is shown.
+            self.on_loop_passes();
             return;
         }
         self.ensure_practice();
@@ -772,30 +1031,33 @@ impl TabPlayerPanel {
             session.settings = settings;
             session.feed(samples, score_secs, playing);
         }
+        // After feeding, so a pass is scored once its last notes are judged.
+        self.on_loop_passes();
     }
 
-    fn set_practice(&mut self, on: bool) {
+    fn set_practice(&mut self, on: bool, settings: &mut AppSettings) {
+        if !on && self.practice_on && self.was_playing {
+            self.record_run(settings);
+        }
         self.practice_on = on;
         if !on {
             self.practice = None;
+            self.sync_tracks();
             return;
         }
-        // The synth playing the same part would be "heard" as the guitar
-        // through a microphone, so mute it.
-        if let Some(muted) = self.muted.get_mut(self.selected_track)
-            && !*muted
-        {
-            *muted = true;
-            self.player.set_track_enabled(self.track_enabled());
+        self.hear_practiced = false;
+        self.ensure_practice();
+        self.run_start = self.practice_counts();
+        if self.practiced_track().is_some() {
             self.set_message(
                 tr(
-                    "Practice mode: the selected track is muted in the synth.",
-                    "Modo prática: a faixa selecionada foi mutada no sintetizador.",
+                    "Practice mode: the track you practice is silent in the synth (tick it in 🔉 Tracks to hear it).",
+                    "Modo prática: a faixa praticada fica muda no sintetizador (marque-a em 🔉 Faixas para ouvi-la).",
                 ),
                 false,
             );
         }
-        self.ensure_practice();
+        self.sync_tracks();
     }
 
     fn toggle_play(&self) {
@@ -815,10 +1077,13 @@ impl TabPlayerPanel {
         self.handle_dropped_files(ui.ctx());
         self.keep_looking_for_soundfont(ui.ctx());
 
-        if self.tab.is_some()
-            && !ui.ctx().wants_keyboard_input()
-            && ui.input(|i| i.key_pressed(Key::Space))
-        {
+        // A plain Space press; held-down repeats would toggle on and off.
+        let space = ui.input(|i| {
+            i.events.iter().any(|e| {
+                matches!(e, egui::Event::Key { key: Key::Space, pressed: true, repeat: false, modifiers, .. } if modifiers.is_none())
+            })
+        });
+        if self.tab.is_some() && !ui.ctx().wants_keyboard_input() && space {
             self.toggle_play();
         }
 
@@ -840,6 +1105,9 @@ impl TabPlayerPanel {
         if self.was_playing && !playing && self.practice_on {
             self.record_run(settings);
         }
+        if playing && !self.was_playing {
+            self.run_start = self.practice_counts();
+        }
         self.was_playing = playing;
 
         // The controls scroll on their own so the tab keeps most of the
@@ -855,7 +1123,11 @@ impl TabPlayerPanel {
                 tone = self.info_row(ui);
                 self.transcriber_ui(ui, settings);
                 ui.add_space(style::space::XS);
-                self.transport_row(ui);
+                self.transport_row(ui, settings);
+                if settings.ui.staff_view != self.staff_view {
+                    settings.ui.staff_view = self.staff_view;
+                    save_settings(settings);
+                }
                 if self.soundfont_name.is_none() && self.loading_soundfont.is_none() {
                     ui.add_space(style::space::S);
                     match soundfont::missing_soundfont_card(ui, self.soundfont_search.is_some()) {
@@ -865,12 +1137,7 @@ impl TabPlayerPanel {
                         _ => {}
                     }
                 }
-                if self.practice_loop.on {
-                    panel_card(ui, |ui| self.loop_row(ui));
-                }
-                if self.practice_on {
-                    panel_card(ui, |ui| self.practice_row(ui, settings));
-                }
+                // What you hear first: it's the card people look for.
                 if self.show_mixer {
                     panel_card(ui, |ui| {
                         self.mixer(ui);
@@ -878,10 +1145,18 @@ impl TabPlayerPanel {
                         self.backing_section(ui, settings);
                     });
                 }
+                if self.practice_loop.on {
+                    panel_card(ui, |ui| self.loop_row(ui));
+                }
+                if self.practice_on {
+                    panel_card(ui, |ui| self.practice_row(ui, settings));
+                }
             });
         ui.add_space(style::space::XS);
         ui.separator();
         self.tab_area(ui);
+        // Track or practice changes made anywhere on the page this frame.
+        self.sync_tracks();
         tone
     }
 
@@ -905,7 +1180,15 @@ impl TabPlayerPanel {
         let mut chosen = None;
         ui.horizontal_wrapped(|ui| {
             let mut items = 0;
-            if let Some((text, is_error)) = &self.message {
+            if let Some((_, false, at)) = &self.message {
+                let left = MESSAGE_SECS.saturating_sub(at.elapsed());
+                if left.is_zero() {
+                    self.message = None;
+                } else {
+                    ui.ctx().request_repaint_after(left);
+                }
+            }
+            if let Some((text, is_error, _)) = &self.message {
                 let color = if *is_error { palette.danger } else { palette.text_dim };
                 ui.label(RichText::new(text).small().color(color));
                 items += 1;
@@ -922,10 +1205,15 @@ impl TabPlayerPanel {
     }
 
     /// Tone suggestions for the selected track, as chips in the info row.
-    fn tone_chips(&self, ui: &mut Ui, items: &mut usize) -> Option<(Vec<PedalInstance>, PresetRef)> {
+    fn tone_chips(&mut self, ui: &mut Ui, items: &mut usize) -> Option<(Vec<PedalInstance>, PresetRef)> {
+        // `guess_tone` reads every note of the track: once per track.
+        if self.tone_guess.as_ref().is_none_or(|(t, _)| *t != self.selected_track) {
+            let guess = self.tab.as_ref().and_then(|tab| tab.score.tracks.get(self.selected_track)).and_then(guess_tone);
+            self.tone_guess = Some((self.selected_track, guess));
+        }
+        let guess = self.tone_guess.as_ref().and_then(|(_, g)| g.clone());
         let tab = self.tab.as_ref()?;
         let track = tab.score.tracks.get(self.selected_track);
-        let guess = track.and_then(guess_tone);
         let track_name = track.map(|t| t.name.as_str()).unwrap_or_default();
         let presets: Vec<&(Preset, PathBuf)> =
             self.song_presets.iter().filter(|(p, _)| preset_fits_track(p, track_name)).collect();
@@ -999,6 +1287,8 @@ impl TabPlayerPanel {
     fn file_row(&mut self, ui: &mut Ui, settings: &mut AppSettings) {
         let palette = Palette::of(ui.ctx());
         let mut close = false;
+        let narrow = ui.ctx().screen_rect().width() < style::NARROW_WIDTH;
+        let close_hint = tr("Close the tab (back to the list of tabs)", "Fechar a tab (volta para a lista de tabs)");
         ui.horizontal_wrapped(|ui| {
             #[cfg(not(target_os = "android"))]
             if ui.button(tr("📂 Open tab...", "📂 Abrir tab...")).clicked()
@@ -1029,7 +1319,7 @@ impl TabPlayerPanel {
             if self.loading_tab.is_some() {
                 ui.spinner();
             }
-            if let Some(tab) = &self.tab {
+            if let Some(tab) = self.tab.as_ref().filter(|_| !narrow) {
                 row_separator(ui);
                 let s = &tab.score;
                 let title = if s.title.is_empty() { tr("(untitled)", "(sem título)") } else { &s.title };
@@ -1050,25 +1340,40 @@ impl TabPlayerPanel {
                     )
                     .extend(),
                 );
-                close = ui
-                    .button("✖")
-                    .on_hover_text(tr("Close the tab (back to the list of tabs)", "Fechar a tab (volta para a lista de tabs)"))
-                    .clicked();
+                close = ui.button("✖").on_hover_text(close_hint).clicked();
             }
         });
+        // Phones: the title gets its own line, with the close button.
+        if let Some(tab) = self.tab.as_ref().filter(|_| narrow) {
+            let s = &tab.score;
+            let title = if s.title.is_empty() { tr("(untitled)", "(sem título)") } else { &s.title };
+            ui.horizontal(|ui| {
+                let close_width = text_width(ui, "✖") + 2.0 * ui.spacing().button_padding.x + ui.spacing().item_spacing.x;
+                ui.scope(|ui| {
+                    ui.set_max_width(ui.available_width() - close_width);
+                    ui.add(egui::Label::new(RichText::new(title).size(style::text::HEADING).strong().color(palette.text)).truncate());
+                });
+                close = ui.button("✖").on_hover_text(close_hint).clicked();
+            });
+            let mut details = trf!("{:.0} bpm · {} bars", "{:.0} bpm · {} compassos", s.initial_tempo, s.bars.len());
+            if !s.artist.is_empty() {
+                details = format!("{} · {details}", s.artist);
+            }
+            ui.add(egui::Label::new(RichText::new(details).color(palette.text_dim)).truncate());
+        }
         if close {
             self.close_tab(settings);
         }
     }
 
-    fn transport_row(&mut self, ui: &mut Ui) {
+    fn transport_row(&mut self, ui: &mut Ui, settings: &mut AppSettings) {
         let Some((score, timeline)) = self.tab.as_ref().map(|t| (t.score.clone(), t.timeline.clone())) else {
             return;
         };
         let player = self.player.clone();
         let status = player.status();
         let playing = status.playing();
-        let backing_on = self.use_backing && self.backing.is_some();
+        let backing_on = self.recording_clock();
         let palette = Palette::of(ui.ctx());
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().slider_width = 90.0;
@@ -1088,10 +1393,13 @@ impl TabPlayerPanel {
 
             let tracks = &score.tracks;
             let current = tracks.get(self.selected_track).map(|t| t.name.as_str()).unwrap_or("");
-            let track_label = tr("Track:", "Faixa:");
+            let track_label = tr("Show:", "Mostrar:");
             let combo_width = (text_width(ui, current) + 2.0 * ui.spacing().icon_width + 2.0 * ui.spacing().button_padding.x).clamp(80.0, 180.0);
             keep_together(ui, text_width(ui, track_label) + ui.spacing().item_spacing.x + combo_width);
-            ui.label(track_label);
+            ui.label(track_label).on_hover_text(tr(
+                "Track drawn below (and checked by practice mode). Which tracks play is set in 🔉 Tracks.",
+                "Faixa desenhada abaixo (e conferida no modo prática). Quais faixas tocam fica em 🔉 Faixas.",
+            ));
             egui::ComboBox::from_id_salt("tab_track_select")
                 .selected_text(current)
                 .width(combo_width)
@@ -1102,6 +1410,7 @@ impl TabPlayerPanel {
                         ui.selectable_value(&mut self.selected_track, i, name);
                     }
                 });
+            self.staff_view_buttons(ui);
 
             let speed = labeled_slider_enabled(
                 ui,
@@ -1141,7 +1450,11 @@ impl TabPlayerPanel {
             }
             row_separator(ui);
 
-            ui.toggle_value(&mut self.show_mixer, "🔉 Mixer");
+            ui.toggle_value(&mut self.show_mixer, tr("🔉 Tracks", "🔉 Faixas"))
+                .on_hover_text(tr(
+                    "Which tracks play, volumes, SoundFont and original audio",
+                    "Quais faixas tocam, volumes, SoundFont e áudio original",
+                ));
             let mut practice = self.practice_on;
             if ui
                 .toggle_value(&mut practice, tr("🎯 Practice", "🎯 Prática"))
@@ -1151,7 +1464,7 @@ impl TabPlayerPanel {
                 ))
                 .changed()
             {
-                self.set_practice(practice);
+                self.set_practice(practice, settings);
             }
             let mut looping = self.practice_loop.on;
             if ui
@@ -1162,7 +1475,10 @@ impl TabPlayerPanel {
                 ))
                 .changed()
             {
-                if looping {
+                if looping && self.practice_loop.chosen && self.practice_loop.bars.1 < score.bars.len() {
+                    let (first, last) = self.practice_loop.bars;
+                    self.loop_bars(first, last);
+                } else if looping {
                     let bar = timeline
                         .occurrence_at(status.score_secs())
                         .map(|i| timeline.occurrences[i].bar)
@@ -1176,10 +1492,31 @@ impl TabPlayerPanel {
         });
     }
 
+    /// Tab / notation / both, as one group of buttons.
+    fn staff_view_buttons(&mut self, ui: &mut Ui) {
+        let options = [
+            (StaffView::Tab, tr("Tab", "Tablatura"), tr("Tablature only", "Só a tablatura")),
+            (StaffView::Notation, tr("Notation", "Partitura"), tr("Standard notation only", "Só a partitura")),
+            (StaffView::Both, tr("Both", "Ambas"), tr("Standard notation above the tab", "Partitura acima da tablatura")),
+        ];
+        let spacing = ui.spacing();
+        let width: f32 = options
+            .iter()
+            .map(|(_, label, _)| text_width(ui, label) + 2.0 * spacing.button_padding.x + spacing.item_spacing.x)
+            .sum();
+        keep_together(ui, width);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 2.0;
+            for (view, label, hint) in options {
+                ui.selectable_value(&mut self.staff_view, view, label).on_hover_text(hint);
+            }
+        });
+    }
+
     /// Loop range and speed trainer.
     fn loop_row(&mut self, ui: &mut Ui) {
         let Some(bar_count) = self.tab.as_ref().map(|t| t.score.bars.len()) else { return };
-        let backing_on = self.use_backing && self.backing.is_some();
+        let backing_on = self.recording_clock();
         let palette = Palette::of(ui.ctx());
         let mut changed = false;
         let trainer_off_hint = tr(
@@ -1354,34 +1691,137 @@ impl TabPlayerPanel {
 
     fn mixer(&mut self, ui: &mut Ui) {
         let Some(tab) = &self.tab else { return };
-        let mut tracks_changed = false;
+        let palette = Palette::of(ui.ctx());
+        let any_solo = self.soloed.iter().any(|s| *s);
+        let practiced = self.practiced_track();
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new(tr("Tracks you hear:", "Faixas que tocam:")).strong());
+            let all_on = self.muted.iter().all(|m| !*m) && !any_solo && (practiced.is_none() || self.hear_practiced);
+            if ui
+                .add_enabled(!all_on, egui::Button::new(tr("All", "Todas")).small())
+                .on_hover_text(tr("Unmute every track and clear the solos", "Liga todas as faixas e tira os solos"))
+                .clicked()
+            {
+                self.muted.iter_mut().for_each(|m| *m = false);
+                self.soloed.iter_mut().for_each(|s| *s = false);
+                self.hear_practiced = true;
+            }
+        });
+        let enabled = self.track_enabled();
+        let fits_backing = self.track_audio_fits_backing();
+        let mut chose_original = false;
         ui.horizontal_wrapped(|ui| {
             let spacing = ui.spacing().clone();
-            let toggle_width = text_width(ui, "M") + 2.0 * spacing.button_padding.x;
+            let show_label = tr("show", "ver");
+            let (synth_label, original_label) = (tr("synth", "sintetizado"), tr("original", "original"));
             for (i, track) in tab.score.tracks.iter().enumerate() {
                 let name = if track.name.is_empty() { trf!("Track {}", "Faixa {}", i + 1) } else { track.name.clone() };
-                // Name, M and S in a group frame (margin 6 and stroke 1 per side).
-                keep_together(ui, text_width(ui, &name) + 2.0 * spacing.button_padding.x + 2.0 * toggle_width + 2.0 * spacing.item_spacing.x + 14.0);
+                // Checkbox + name, Solo and "show" in a group frame (margin 6
+                // and stroke 1 per side).
+                let has_audio = self.track_files.get(i).is_some_and(Option::is_some);
+                let source_width = if has_audio {
+                    text_width(ui, synth_label) + text_width(ui, original_label) + 4.0 * spacing.button_padding.x + 3.0 * spacing.item_spacing.x
+                } else {
+                    0.0
+                };
+                let width = spacing.icon_width + spacing.icon_spacing + text_width(ui, &name)
+                    + text_width(ui, "Solo") + text_width(ui, show_label)
+                    + 4.0 * spacing.button_padding.x + 3.0 * spacing.item_spacing.x + 14.0 + source_width;
+                keep_together(ui, width);
                 ui.group(|ui| {
                     ui.horizontal(|ui| {
-                        if ui.selectable_label(self.selected_track == i, name).clicked() {
+                        let audible = enabled.get(i).copied().unwrap_or(true);
+                        let practicing = practiced == Some(i);
+                        let mut hear = !self.muted[i] && (!practicing || self.hear_practiced);
+                        let label = if audible { RichText::new(name) } else { RichText::new(name).weak() };
+                        let hint = if practicing && !self.hear_practiced {
+                            tr(
+                                "Silent while you practice it (a microphone would hear it as your guitar). Tick to hear it anyway.",
+                                "Muda enquanto você pratica (um microfone a ouviria como sua guitarra). Marque para ouvi-la mesmo assim.",
+                            )
+                        } else if hear && !audible {
+                            tr("Silent because another track is on solo", "Muda porque outra faixa está em solo")
+                        } else {
+                            tr("Play this track in the synth", "Tocar esta faixa no sintetizador")
+                        };
+                        if ui.checkbox(&mut hear, label).on_hover_text(hint).changed() {
+                            if practicing {
+                                self.hear_practiced = hear;
+                                if hear {
+                                    self.muted[i] = false;
+                                }
+                            } else {
+                                self.muted[i] = !hear;
+                            }
+                        }
+                        if has_audio {
+                            ui.separator();
+                            ui.add_enabled_ui(fits_backing, |ui| {
+                                ui.spacing_mut().item_spacing.x = 2.0;
+                                ui.selectable_value(&mut self.use_track_audio[i], false, synth_label)
+                                    .on_hover_text(tr("The synth plays the tab's notes", "O sintetizador toca as notas da tab"));
+                                let original = ui
+                                    .selectable_value(&mut self.use_track_audio[i], true, original_label)
+                                    .on_hover_text(tr(
+                                        "This instrument isolated from the recording (separated by the transcription)",
+                                        "Este instrumento isolado da gravação (separado na transcrição)",
+                                    ))
+                                    .on_disabled_hover_text(tr(
+                                        "The isolated tracks come from the transcription's recording: remove the other audio below to use them",
+                                        "As faixas isoladas vêm da gravação da transcrição: remova o outro áudio abaixo para usá-las",
+                                    ));
+                                chose_original |= original.clicked();
+                            });
+                            let loading = self.loading_track_audio.iter().any(|(t, _)| *t == i);
+                            if loading {
+                                ui.spinner();
+                            }
+                        }
+                        ui.toggle_value(&mut self.soloed[i], "Solo")
+                            .on_hover_text(tr("Hear only the tracks on solo", "Ouvir só as faixas em solo"));
+                        if ui
+                            .selectable_label(self.selected_track == i, show_label)
+                            .on_hover_text(tr("Show this track in the tab", "Mostrar esta faixa na tab"))
+                            .clicked()
+                        {
                             self.selected_track = i;
                         }
-                        tracks_changed |= ui
-                            .toggle_value(&mut self.muted[i], "M")
-                            .on_hover_text(tr("Mute", "Mudo"))
-                            .changed();
-                        tracks_changed |= ui
-                            .toggle_value(&mut self.soloed[i], "S")
-                            .on_hover_text("Solo")
-                            .changed();
                     });
                 });
             }
         });
-        if tracks_changed {
-            self.player.set_track_enabled(self.track_enabled());
+        for i in 0..self.use_track_audio.len() {
+            if self.wants_track_audio(i) {
+                self.load_track_audio(i);
+            }
         }
+        // Isolated tracks on top of the whole recording would just double
+        // them: turn the recording off.
+        if chose_original && self.use_backing && self.backing.is_some() {
+            self.use_backing = false;
+            self.player.set_use_backing(false);
+            self.set_message(
+                tr(
+                    "Whole recording off, so you hear the isolated tracks (turn it back on under Original audio).",
+                    "Gravação completa desligada para você ouvir as faixas isoladas (religue em Áudio original).",
+                ),
+                false,
+            );
+        }
+        self.separation_row(ui);
+        let synth_needed = (0..self.use_track_audio.len()).any(|i| !self.wants_track_audio(i));
+        if self.soundfont_name.is_none() && synth_needed {
+            ui.colored_label(palette.warn, tr(
+                "No SoundFont loaded, so the synth plays nothing.",
+                "Nenhum SoundFont carregado: o sintetizador não toca nada.",
+            ));
+        } else if self.use_backing && self.backing.is_some() {
+            ui.label(RichText::new(tr(
+                "The original audio below plays every instrument; these switches only change the synth on top of it.",
+                "O áudio original abaixo toca todos os instrumentos; estas opções só mudam o sintetizador por cima dele.",
+            )).weak());
+        }
+        self.sync_tracks();
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().slider_width = 100.0;
             let synth = labeled_slider(ui, egui::Slider::new(&mut self.synth_gain, 0.0..=2.0), tr("synth volume", "volume do sintetizador"));
@@ -1404,6 +1844,44 @@ impl TabPlayerPanel {
             #[cfg(target_os = "android")]
             if ui.button(tr("Use path as SoundFont", "Usar caminho como SoundFont")).clicked() {
                 self.load_soundfont(PathBuf::from(self.path_input.trim()), false);
+            }
+        });
+    }
+
+    /// Transcribed tabs without isolated tracks: separate them again.
+    fn separation_row(&mut self, ui: &mut Ui) {
+        if let Some(job) = &self.separating {
+            let done = job.progress.load(std::sync::atomic::Ordering::Relaxed) as f32 / 1000.0;
+            let cancel = job.cancel.clone();
+            ui.horizontal_wrapped(|ui| {
+                ui.spinner();
+                ui.add(egui::ProgressBar::new(done).desired_width(160.0).show_percentage());
+                ui.label(tr("Separating the instruments of the recording...", "Separando os instrumentos da gravação..."));
+                if ui.button(tr("Cancel", "Cancelar")).clicked() {
+                    cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+            });
+            ui.ctx().request_repaint_after(Duration::from_millis(250));
+            return;
+        }
+        if !self.separable || self.track_files.iter().any(Option::is_some) {
+            return;
+        }
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new(tr(
+                "To hear a track isolated from the recording, separate it first:",
+                "Para ouvir uma faixa isolada da gravação, separe-a antes:",
+            )).weak());
+            if ui
+                .add_enabled(!self.transcriber.is_running(), egui::Button::new(tr("Separate tracks", "Separar faixas")))
+                .on_hover_text(tr(
+                    "Runs the instrument separation on this tab's recording again (a few minutes) and keeps each track next to the tab",
+                    "Separa de novo os instrumentos da gravação desta tab (alguns minutos) e guarda cada faixa ao lado da tab",
+                ))
+                .on_disabled_hover_text(tr("Wait for the transcription to finish", "Espere a transcrição terminar"))
+                .clicked()
+            {
+                self.start_separating();
             }
         });
     }
@@ -1452,13 +1930,20 @@ impl TabPlayerPanel {
                     }
                     if ui.button(tr("Remove", "Remover")).clicked() {
                         self.backing = None;
-                        self.player.set_backing(None, SyncMap::default());
+                        self.player.set_backing(None, self.active_sync());
                         sync_changed = true;
                     }
                 }
             }
         });
 
+        let isolated_on = self.sent_tracks.1.iter().any(|on| *on) || (0..self.use_track_audio.len()).any(|i| self.wants_track_audio(i));
+        if self.backing.is_some() && !self.use_backing && !isolated_on && self.soundfont_name.is_none() && self.loading_soundfont.is_none() {
+            ui.colored_label(Palette::of(ui.ctx()).warn, tr(
+                "Nothing will play: the recording is off and there's no SoundFont for the synth. Choose a SoundFont above.",
+                "Nada vai tocar: a gravação está desligada e não há SoundFont para o sintetizador. Escolha um SoundFont acima.",
+            ));
+        }
         let embedded_sync =
             matches!(&self.backing, Some(Backing { source: BackingSource::Embedded, .. }))
                 && self.file_sync.is_some();
@@ -1552,13 +2037,14 @@ impl TabPlayerPanel {
         let visible = ui.clip_rect().right() - ui.cursor().left();
         let width = ui.available_width().min(visible.max(200.0));
         let stale = match &self.layout {
-            Some((t, w, _)) => *t != self.selected_track || (*w - width).abs() > 1.0,
+            Some((t, w, view, _)) => *t != self.selected_track || (*w - width).abs() > 1.0 || *view != self.staff_view,
             None => true,
         };
         if stale {
-            self.layout = Some((self.selected_track, width, TabLayout::build(&tab.score, track, width)));
+            let layout = TabLayout::build(&tab.score, track, width, self.staff_view);
+            self.layout = Some((self.selected_track, width, self.staff_view, layout));
         }
-        let Some((_, _, layout)) = &self.layout else { return };
+        let Some((_, _, _, layout)) = &self.layout else { return };
 
         let status = self.player.status();
         let score_secs = status.score_secs();
@@ -1584,7 +2070,7 @@ impl TabPlayerPanel {
             bar_heat: heat.as_ref(),
             loop_bars: self.practice_loop.on.then_some(self.practice_loop.bars),
         };
-        let response = tab_view(ui, &tab.score, track, layout, cursor, follow, overlay);
+        let response = tab_view(ui, &tab_key(&tab.path), &tab.score, track, layout, cursor, follow, overlay);
         let shift = ui.input(|i| i.modifiers.shift);
         if let Some(bar) = response.clicked_bar {
             if shift && self.practice_loop.on {
@@ -1645,8 +2131,8 @@ mod tests {
         panel.tab = Some(LoadedTab { path: PathBuf::from("/t/x.gp5"), score: Arc::new(score), timeline: Arc::new(timeline) });
         panel.muted = vec![false];
         panel.soloed = vec![false];
-        panel.set_practice(true);
-        assert_eq!(panel.muted, vec![true], "practiced track is muted in the synth");
+        panel.set_practice(true, &mut AppSettings::default());
+        assert_eq!(panel.track_enabled(), vec![false], "practiced track is silent in the synth");
         panel.feed_input(&[0.0; 800], 0.01);
         assert_eq!(panel.practice.as_ref().map(|p| p.2.beat_count()), Some(1));
 
@@ -1657,8 +2143,66 @@ mod tests {
                 assert!(panel.ui(ui, &mut settings).is_none());
             });
         });
-        panel.set_practice(false);
+        panel.set_practice(false, &mut AppSettings::default());
         assert!(panel.practice.is_none());
+        assert_eq!(panel.track_enabled(), vec![true], "the track plays again after practice");
+    }
+
+    #[test]
+    fn practice_mute_follows_the_track_and_respects_the_users_choices() {
+        use crate::shared::tab::model::{MasterBar, ScoreTrack, TabBeat, TabNote, TrackBar};
+        let beat = TabBeat {
+            duration: 960,
+            value: 4,
+            notes: vec![TabNote { string: 6, fret: 0, velocity: 100, ..Default::default() }],
+            ..Default::default()
+        };
+        let track = |name: &str| ScoreTrack {
+            name: name.into(),
+            tuning: vec![64, 59, 55, 50, 45, 40],
+            bars: vec![TrackBar { voices: vec![vec![beat.clone()]] }],
+            ..Default::default()
+        };
+        let score = Score {
+            initial_tempo: 120.0,
+            bars: vec![MasterBar { numerator: 4, denominator: 4, ..Default::default() }],
+            tracks: vec![track("Lead"), track("Rhythm"), track("Bass")],
+            ..Default::default()
+        };
+        let timeline = Timeline::build(&score);
+        let mut panel = TabPlayerPanel::new(SongPlayer::new(), &AppSettings::default());
+        panel.tab = Some(LoadedTab { path: PathBuf::from("/t/y.gp5"), score: Arc::new(score), timeline: Arc::new(timeline) });
+        // The user muted the bass themselves.
+        panel.muted = vec![false, false, true];
+        panel.soloed = vec![false; 3];
+        panel.selected_track = 0;
+        let mut settings = AppSettings::default();
+        panel.set_practice(true, &mut settings);
+        assert_eq!(panel.track_enabled(), vec![false, true, false]);
+        // Practicing another track silences that one instead.
+        panel.selected_track = 1;
+        panel.feed_input(&[0.0; 800], 0.01);
+        assert_eq!(panel.track_enabled(), vec![true, false, false]);
+        // Even when it's on solo.
+        panel.soloed = vec![false, true, false];
+        assert_eq!(panel.track_enabled(), vec![false, false, false]);
+        panel.soloed = vec![false; 3];
+        // The user can ask to hear it anyway.
+        panel.hear_practiced = true;
+        assert_eq!(panel.track_enabled(), vec![true, true, false]);
+        panel.hear_practiced = false;
+        panel.set_practice(false, &mut settings);
+        assert_eq!(panel.muted, vec![false, false, true], "the user's own mute stays");
+        assert_eq!(panel.track_enabled(), vec![true, true, false]);
+        // A track with nothing to check (drums) isn't silenced.
+        if let Some(tab) = &mut panel.tab {
+            let mut score = (*tab.score).clone();
+            score.tracks[1].percussion = true;
+            tab.timeline = Arc::new(Timeline::build(&score));
+            tab.score = Arc::new(score);
+        }
+        panel.set_practice(true, &mut settings);
+        assert_eq!(panel.track_enabled(), vec![true, true, false]);
     }
 
     #[test]

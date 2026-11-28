@@ -139,13 +139,13 @@ fn guess_program(name: &str, tuning: &[u8]) -> u8 {
         24
     } else if has(&["acoustic", "violão"]) {
         25
-    } else if has(&["piano", "keys", "keyboard"]) {
+    } else if has(&["piano", "keys", "keyboard", "teclado"]) {
         0
-    } else if has(&["organ"]) {
+    } else if has(&["organ", "órgão"]) {
         16
-    } else if has(&["string", "violin", "cello", "orchestr"]) {
+    } else if has(&["string", "violin", "cello", "orchestr", "cordas", "orquestra"]) {
         48
-    } else if has(&["vocal", "voice", "vox", "melody", "sing", "choir"]) {
+    } else if has(&["vocal", "voice", "vox", "melody", "sing", "choir", "voz"]) {
         53 // Voice Oohs
     } else if has(&["flute"]) {
         73
@@ -227,6 +227,7 @@ fn score_from_song(mut song: Song, gpif_tunings: Option<Vec<Option<Vec<u8>>>>) -
                 repeat_jumps,
                 alternatives: h.repeat_alternative,
                 marker: h.marker.as_ref().map(|m| m.title.clone()),
+                key_fifths: h.key_signature.key.clamp(-7, 7),
             }
         })
         .collect();

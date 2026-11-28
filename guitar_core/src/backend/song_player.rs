@@ -108,6 +108,10 @@ pub struct PlayerEngine {
     track_enabled: Vec<bool>,
     backing: Option<Arc<DecodedAudio>>,
     use_backing: bool,
+    /// Each track's instrument isolated from the recording (same timeline
+    /// as `backing`, aligned by `sync`), and whether it plays.
+    track_audio: Vec<Option<Arc<DecodedAudio>>>,
+    track_audio_on: Vec<bool>,
     sync: SyncMap,
     playing: bool,
     score_secs: f64,
@@ -136,6 +140,8 @@ impl PlayerEngine {
             track_enabled: Vec::new(),
             backing: None,
             use_backing: true,
+            track_audio: Vec::new(),
+            track_audio_on: Vec::new(),
             sync: SyncMap::default(),
             playing: false,
             score_secs: 0.0,
@@ -153,8 +159,25 @@ impl PlayerEngine {
         }
     }
 
-    fn backing_active(&self) -> bool {
+    /// The whole recording plays.
+    fn mix_active(&self) -> bool {
         self.use_backing && self.backing.is_some()
+    }
+
+    fn track_audio_playing(&self) -> impl Iterator<Item = &Arc<DecodedAudio>> {
+        self.track_audio.iter().zip(&self.track_audio_on).filter(|(_, on)| **on).filter_map(|(a, _)| a.as_ref())
+    }
+
+    /// Some of the recording plays (whole or isolated tracks): the clock
+    /// follows it, at its own speed.
+    fn backing_active(&self) -> bool {
+        self.mix_active() || self.track_audio_playing().next().is_some()
+    }
+
+    /// Length of the recording audio that plays, seconds.
+    fn recording_secs(&self) -> f64 {
+        let mix = self.backing.as_ref().filter(|_| self.mix_active()).map_or(0.0, |b| b.duration_secs());
+        self.track_audio_playing().map(|a| a.duration_secs()).fold(mix, f64::max)
     }
 
     fn apply_channel_setup(&mut self) {
@@ -233,9 +256,10 @@ impl PlayerEngine {
         let score_end = self.timeline.as_ref().map(|t| t.duration_secs).unwrap_or(0.0);
         // Let the last notes ring out briefly before stopping.
         let score_end = score_end + 1.0;
-        match (&self.backing, self.backing_active()) {
-            (Some(b), true) => self.sync.audio_to_score(b.duration_secs()).max(score_end),
-            _ => score_end,
+        if self.backing_active() {
+            self.sync.audio_to_score(self.recording_secs()).max(score_end)
+        } else {
+            score_end
         }
     }
 
@@ -293,8 +317,14 @@ impl PlayerEngine {
 
             if let (Some(timeline), Some(synth)) = (&self.timeline, &mut self.synth) {
                 let events = &timeline.events;
+                // Notes after the loop end would start, then fade out under
+                // the jump back.
+                let events_until = match self.loop_range {
+                    Some((_, loop_end)) if before_loop_end => new_score.min(loop_end),
+                    _ => new_score,
+                };
                 while let Some(ev) = events.get(self.next_event) {
-                    if ev.secs >= new_score {
+                    if ev.secs >= events_until {
                         break;
                     }
                     if ev.velocity == 0 {
@@ -321,11 +351,16 @@ impl PlayerEngine {
                 self.status.loop_passes.fetch_add(1, Ordering::Relaxed);
             }
 
-            if self.backing_active()
+            if self.mix_active()
                 && let Some(backing) = &self.backing
             {
                 for (i, sample) in chunk.iter_mut().enumerate() {
                     *sample += backing.sample_at(audio_start + i as f64 / rate) * self.backing_gain;
+                }
+            }
+            for track in self.track_audio.iter().zip(&self.track_audio_on).filter(|(_, on)| **on).filter_map(|(a, _)| a.as_ref()) {
+                for (i, sample) in chunk.iter_mut().enumerate() {
+                    *sample += track.sample_at(audio_start + i as f64 / rate) * self.backing_gain;
                 }
             }
 
@@ -428,6 +463,9 @@ impl SongPlayer {
             e.count_in = None;
             e.channel_setup = channels;
             e.track_enabled = vec![true; track_count];
+            e.track_audio = vec![None; track_count];
+            e.track_audio_on = vec![false; track_count];
+            e.status.loop_passes.store(0, Ordering::Relaxed);
             let old = e.timeline.replace(timeline);
             e.apply_channel_setup();
             e.seek_score(0.0);
@@ -556,14 +594,53 @@ impl SongPlayer {
         self.with(|e| {
             if let (Some(timeline), Some(synth)) = (&e.timeline, &mut e.synth) {
                 for (track, (&now, &before)) in enabled.iter().zip(&e.track_enabled).enumerate() {
-                    if before && !now
-                        && let Some(&ch) = timeline.track_channels.get(track)
-                    {
-                        synth.note_off_all_channel(ch as i32, false);
+                    let Some(&ch) = timeline.track_channels.get(track) else { continue };
+                    // Tracks can share a channel (every drum track is on 9):
+                    // only cut it when none of them still plays.
+                    let shared_still_on = timeline
+                        .track_channels
+                        .iter()
+                        .enumerate()
+                        .any(|(other, &c)| other != track && c == ch && enabled.get(other).copied().unwrap_or(true));
+                    if before && !now && !shared_still_on {
+                        // Immediately: long releases (strings, pads) would ring on for seconds.
+                        synth.note_off_all_channel(ch as i32, true);
                     }
                 }
             }
             e.track_enabled = enabled;
+        });
+    }
+
+    /// Track `track`'s isolated recording audio (it plays once enabled
+    /// with [`SongPlayer::set_track_audio_on`]).
+    pub fn set_track_audio(&self, track: usize, audio: Option<Arc<DecodedAudio>>) {
+        let old = self.with(|e| {
+            let clock = e.backing_active();
+            if e.track_audio.len() <= track {
+                e.track_audio.resize(track + 1, None);
+            }
+            let old = std::mem::replace(&mut e.track_audio[track], audio);
+            if clock != e.backing_active() {
+                let pos = e.score_secs;
+                e.seek_score(pos);
+            }
+            old
+        });
+        // Dropped here, not on the audio thread.
+        drop(old);
+    }
+
+    /// Which tracks play their isolated recording audio.
+    pub fn set_track_audio_on(&self, on: Vec<bool>) {
+        self.with(|e| {
+            let clock = e.backing_active();
+            e.track_audio_on = on;
+            if clock != e.backing_active() {
+                // Switching between the synth's clock and the recording's.
+                let pos = e.score_secs;
+                e.seek_score(pos);
+            }
         });
     }
 
@@ -724,6 +801,36 @@ mod tests {
     }
 
     #[test]
+    fn isolated_tracks_play_alone_on_the_recordings_clock() {
+        let player = player_at(1000);
+        player.set_song(two_bar_timeline(), Vec::new(), 2);
+        let mix = Arc::new(DecodedAudio { samples: vec![0.5; 3000], sample_rate: 1000 });
+        let guitar = Arc::new(DecodedAudio { samples: vec![0.2; 3000], sample_rate: 1000 });
+        player.set_backing(Some(mix), SyncMap::Linear { offset_secs: 1.0, tempo_ratio: 1.0 });
+        player.set_use_backing(false);
+        player.set_speed(0.5);
+        player.set_track_audio(0, Some(guitar));
+        // Loaded but off: the synth's clock at half speed, silence.
+        player.play();
+        let mut buf = vec![0.0; 500];
+        player.try_render(&mut buf);
+        assert!(buf.iter().all(|s| *s == 0.0));
+        assert!((player.status().score_secs() - 0.25).abs() < 1e-9);
+        // On: only the guitar, and the recording's clock (speed 1, synced).
+        player.set_track_audio_on(vec![true, false]);
+        assert!((player.status().audio_secs() - 1.25).abs() < 1e-9);
+        buf.fill(0.0);
+        player.try_render(&mut buf);
+        assert!(buf.iter().all(|s| (*s - 0.2).abs() < 1e-6), "{:?}", &buf[..3]);
+        assert!((player.status().score_secs() - 0.75).abs() < 1e-9);
+        // With the whole recording back on, both play.
+        player.set_use_backing(true);
+        buf.fill(0.0);
+        player.try_render(&mut buf);
+        assert!(buf.iter().all(|s| (*s - 0.7).abs() < 1e-6), "{:?} {:?}", &buf[..3], player.status().audio_secs());
+    }
+
+    #[test]
     fn changing_sync_moves_cursor_not_audio() {
         let player = player_at(1000);
         let backing = Arc::new(DecodedAudio { samples: vec![0.0; 10_000], sample_rate: 1000 });
@@ -755,6 +862,19 @@ mod tests {
         assert_eq!(player.status().score_secs(), 0.0);
     }
 
+    #[test]
+    fn a_new_song_starts_with_no_loop_passes() {
+        let player = player_at(1000);
+        player.set_loop(Some((0.0, 1.0)));
+        player.play();
+        let mut buf = vec![0.0; 500];
+        for _ in 0..3 {
+            player.try_render(&mut buf);
+        }
+        assert_eq!(player.status().loop_passes(), 1);
+        player.set_song(two_bar_timeline(), Vec::new(), 1);
+        assert_eq!(player.status().loop_passes(), 0);
+    }
     #[test]
     fn seeking_past_the_loop_end_plays_on_without_a_pass() {
         let player = player_at(1000);

@@ -40,6 +40,8 @@ pub struct MasterBar {
     /// 0 means the bar is played on every pass.
     pub alternatives: u8,
     pub marker: Option<String>,
+    /// Key signature in fifths: -7 (seven flats) to 7 (seven sharps).
+    pub key_fifths: i8,
 }
 
 impl MasterBar {

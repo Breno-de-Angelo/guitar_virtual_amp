@@ -8,7 +8,7 @@
 
 use guitarpro::audio::midi::MidiChannel;
 use guitarpro::model::legacy::effects::{BendEffect, BendPoint};
-use guitarpro::model::legacy::key_signature::{Duration, TimeSignature};
+use guitarpro::model::legacy::key_signature::{Duration, KeySignature, TimeSignature};
 use guitarpro::model::legacy::mix_table::{MixTableChange, MixTableItem};
 use guitarpro::{
     Beat, BeatStatus, BendType, Measure, MeasureHeader, Note, NoteType, SlideType, Song, Track,
@@ -132,6 +132,10 @@ pub fn score_to_gp5(score: &Score) -> Result<Vec<u8>, String> {
                     ..Duration::default()
                 },
                 beams: vec![2, 2, 2, 2],
+            },
+            key_signature: KeySignature {
+                key: bar.key_fifths.clamp(-7, 7),
+                is_minor: false,
             },
             ..MeasureHeader::default()
         });
@@ -397,6 +401,7 @@ mod tests {
                     numerator: 4,
                     denominator: 4,
                     tempo_changes: vec![(0, 98.0)],
+                    key_fifths: -3,
                     ..Default::default()
                 },
                 MasterBar {
@@ -435,6 +440,8 @@ mod tests {
         // Tempos come back rounded, one per bar.
         assert_eq!(back.bars[0].tempo_changes.first().map(|t| t.1), Some(123.0));
         assert_eq!(back.bars[1].tempo_changes.first().map(|t| t.1), Some(98.0));
+        let keys: Vec<i8> = back.bars.iter().map(|b| b.key_fifths).collect();
+        assert_eq!(keys, vec![0, -3, 0]);
         // The empty bar of the bass is a full-bar rest.
         assert!(
             back.tracks[1].bars[1].voices[0]
