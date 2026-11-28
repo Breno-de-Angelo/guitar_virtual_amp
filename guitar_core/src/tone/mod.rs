@@ -35,6 +35,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn played_level_leaves_out_silence_around_the_playing() {
+        let rate = 48_000u32;
+        let tone = |n: usize, a: f32| -> Vec<f32> {
+            (0..n).map(|i| a * (i as f32 * 0.05).sin()).collect()
+        };
+        let noise: Vec<f32> = (0..rate as usize * 5).map(|i| 1e-4 * ((i * 7919 % 13) as f32 - 6.0)).collect();
+        let playing = tone(rate as usize * 10, 0.01);
+        let mut x = noise.clone();
+        x.extend(&playing);
+        x.extend(&noise);
+        let level = played_level(&x, rate);
+        let expected = rms(&playing);
+        assert!((20.0 * (level / expected).log10()).abs() < 0.5, "{level} vs {expected}");
+        // -44 dBFS playing needs about +24 dB to reach -20 dBFS.
+        assert!((gain_to_reference_db(10f32.powf(-44.0 / 20.0)) - 24.0).abs() < 0.01);
+    }
+
+    #[test]
     fn the_saved_chain_plays_like_the_estimate_at_the_reference_level() {
         // A chain whose drive depends on level: the live chain (input at the
         // reference level, gain stage first) must match the estimate.
@@ -443,6 +461,44 @@ pub struct GuitarCalibration {
     pub seconds: f32,
     /// Notes transcribed in it.
     pub notes: usize,
+    /// RMS of the recording while the guitar plays ([`played_level`]), as
+    /// it reached the app (an in-app recording includes the input gain set
+    /// then). `None` for calibrations saved before it was measured.
+    pub level: Option<f32>,
+}
+
+/// RMS of a guitar recording from its first to its last played moment:
+/// 100 ms frames count as played above the louder of 12 dB over the
+/// quietest tenth of the frames (the noise floor) and 40 dB under the
+/// loudest twentieth. Leading and trailing silence is left out, pauses in
+/// between stay in, which is what [`REFERENCE_LEVEL`] means for a DI.
+pub fn played_level(x: &[f32], rate: u32) -> f32 {
+    let w = (rate as usize / 10).max(1);
+    let frames: Vec<f32> = x
+        .chunks(w)
+        .map(|c| (c.iter().map(|v| v * v).sum::<f32>() / c.len() as f32).sqrt())
+        .collect();
+    if frames.is_empty() {
+        return 0.0;
+    }
+    let mut sorted = frames.clone();
+    sorted.sort_by(f32::total_cmp);
+    let at = |q: f64| sorted[((sorted.len() - 1) as f64 * q) as usize];
+    let threshold = (at(0.1) * 4.0).max(at(0.95) * 0.01);
+    let (Some(first), Some(last)) = (
+        frames.iter().position(|f| *f > threshold),
+        frames.iter().rposition(|f| *f > threshold),
+    ) else {
+        return rms(x);
+    };
+    rms(&x[first * w..((last + 1) * w).min(x.len())])
+}
+
+/// Input gain (dB) that brings a guitar playing at RMS `level` to
+/// [`REFERENCE_LEVEL`], the level the factory presets and the tone
+/// estimates are made for.
+pub fn gain_to_reference_db(level: f32) -> f32 {
+    20.0 * (REFERENCE_LEVEL / level.max(1e-6)).log10()
 }
 
 /// Shortest recording [`calibrate`] accepts. The benchmark calibrated on
@@ -478,6 +534,7 @@ pub fn calibrate(di: &[f32], rate: u32, notes: &[NoteEstimate]) -> Result<Guitar
         colour: colour_from_di(&di, &stand_in),
         seconds: seconds as f32,
         notes: notes.len(),
+        level: Some(played_level(&di, RENDER_RATE)),
     })
 }
 

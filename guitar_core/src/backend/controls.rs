@@ -10,6 +10,10 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 
+/// Highest input gain, linear: +24 dB, the top of the Settings page's
+/// input gain control (some USB interfaces deliver a guitar at -44 dBFS).
+pub const MAX_INPUT_GAIN: f32 = 15.85;
+
 /// What the output callback sends to the recorder (see `backend::recorder`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RecordSource {
@@ -88,8 +92,10 @@ impl AudioControls {
     pub fn input_gain(&self) -> f32 {
         load_f32(&self.input_gain)
     }
+    /// Clamped to [`MAX_INPUT_GAIN`] (+24 dB, the top of the input gain
+    /// control).
     pub fn set_input_gain(&self, gain: f32) {
-        store_f32(&self.input_gain, gain.clamp(0.0, 8.0));
+        store_f32(&self.input_gain, gain.clamp(0.0, MAX_INPUT_GAIN));
     }
     pub fn muted(&self) -> bool {
         self.muted.load(Ordering::Relaxed)

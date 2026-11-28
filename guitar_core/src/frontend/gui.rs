@@ -1067,6 +1067,12 @@ impl eframe::App for AudioApp {
         if self.settings.ui.analysis_dry != self.controls.analysis_dry() {
             self.controls.set_analysis_dry(self.settings.ui.analysis_dry);
         }
+        // ...and set the input gain to the guitar's calibrated level.
+        let input_gain = db_to_gain(self.settings.ui.input_gain_db)
+            .clamp(0.0, crate::backend::controls::MAX_INPUT_GAIN);
+        if (input_gain - self.controls.input_gain()).abs() > 1e-4 {
+            self.controls.set_input_gain(input_gain);
+        }
         if self.settings.ui.language != self.applied_language {
             self.applied_language = self.settings.ui.language;
             i18n::set_language(self.applied_language.resolve());

@@ -4,8 +4,11 @@
 //! The player either records about a minute of playing in the app (the
 //! analysis stream, taken before the pedals: `AudioControls::analysis_dry`
 //! is turned on for it) or picks a DI recording. A worker thread
-//! transcribes the notes and measures the colour; the result goes to
-//! `AppSettings::tone_guitar`. In the benchmark this lowered the tone error
+//! transcribes the notes and measures the colour and playing level; the
+//! result goes to `AppSettings::tone_guitar`, and the input gain
+//! (`UiPrefs::input_gain_db`) is set so the guitar reaches the pedals at
+//! the -20 dBFS the presets and tone estimates are made for
+//! ([`calibrated_input_gain_db`]). In the benchmark this lowered the tone error
 //! by 0.25-0.56 dB on clean targets (`docs/papers/tone-estimation/`,
 //! Section 14).
 
@@ -39,6 +42,22 @@ struct Job {
     rx: Receiver<Msg>,
     cancel: Arc<AtomicBool>,
     progress: f32,
+    /// Input gain (dB) the measured audio already went through: the
+    /// setting at the time for an in-app recording, 0 for a file.
+    gain_db: f32,
+}
+
+/// Highest input gain the Settings page offers, dB.
+const MAX_INPUT_GAIN_DB: f32 = 24.0;
+
+/// Input gain (dB) for a guitar measured at RMS `level` after `applied_db`
+/// of input gain: what brings it to `tone::REFERENCE_LEVEL`, within
+/// +-[`MAX_INPUT_GAIN_DB`]. Also returns how many dB short it still is
+/// when the gain tops out (a very quiet interface).
+fn calibrated_input_gain_db(applied_db: f32, level: f32) -> (f32, f32) {
+    let wanted = applied_db + crate::tone::gain_to_reference_db(level);
+    let set = wanted.clamp(-MAX_INPUT_GAIN_DB, MAX_INPUT_GAIN_DB);
+    (set, (wanted - set).max(0.0))
 }
 
 struct Take {
@@ -61,6 +80,8 @@ pub struct GuitarCalibrationPanel {
     take: Option<Take>,
     job: Option<Job>,
     error: Option<String>,
+    /// What the last calibration did to the input gain.
+    notice: Option<String>,
 }
 
 impl GuitarCalibrationPanel {
@@ -94,7 +115,7 @@ impl GuitarCalibrationPanel {
         });
     }
 
-    fn measure(&mut self, samples: Vec<f32>, rate: u32, settings: &AppSettings) {
+    fn measure(&mut self, samples: Vec<f32>, rate: u32, gain_db: f32, settings: &AppSettings) {
         let model = settings.transcription_guitar_model;
         let cancel = Arc::new(AtomicBool::new(false));
         let (tx, rx) = unbounded();
@@ -108,13 +129,15 @@ impl GuitarCalibrationPanel {
             let _ = tx.send(Msg::Done(result));
         });
         self.error = None;
-        self.job = Some(Job { rx, cancel, progress: 0.0 });
+        self.notice = None;
+        self.job = Some(Job { rx, cancel, progress: 0.0, gain_db });
     }
 
     #[cfg(not(target_os = "android"))]
     fn measure_file(&mut self, path: &std::path::Path, settings: &AppSettings) {
         match crate::backend::audio_file::decode_file(path) {
-            Ok(audio) => self.measure(audio.samples, audio.sample_rate, settings),
+            // A file is the interface's signal, before the app's gain.
+            Ok(audio) => self.measure(audio.samples, audio.sample_rate, 0.0, settings),
             Err(e) => self.error = Some(e),
         }
     }
@@ -123,6 +146,7 @@ impl GuitarCalibrationPanel {
     fn poll(&mut self, settings: &mut AppSettings) {
         let Some(job) = &mut self.job else { return };
         let mut done = None;
+        let applied_db = job.gain_db;
         for msg in job.rx.try_iter() {
             match msg {
                 Msg::Progress(p) => job.progress = p,
@@ -131,6 +155,21 @@ impl GuitarCalibrationPanel {
         }
         match done {
             Some(Ok(calibration)) => {
+                if let Some(level) = calibration.level.filter(|l| *l > 0.0) {
+                    let (db, short) = calibrated_input_gain_db(applied_db, level);
+                    settings.ui.input_gain_db = db;
+                    self.notice = Some(if short >= 1.0 {
+                        trf!(
+                            "Input gain set to {db:+.0} dB, the most it goes: your guitar still reaches the pedals {short:.0} dB under the level presets expect. Turn up the interface's own gain if it has one, then calibrate again.",
+                            "Ganho de entrada em {db:+.0} dB, o máximo: sua guitarra ainda chega aos pedais {short:.0} dB abaixo do nível que os presets esperam. Aumente o ganho da própria interface, se tiver, e calibre de novo.",
+                        )
+                    } else {
+                        trf!(
+                            "Input gain set to {db:+.0} dB, so your guitar reaches the pedals at the level presets and estimated tones are made for (-20 dBFS).",
+                            "Ganho de entrada em {db:+.0} dB, para sua guitarra chegar aos pedais no nível para o qual os presets e os timbres estimados são feitos (-20 dBFS).",
+                        )
+                    });
+                }
                 settings.tone_guitar = Some(calibration);
                 save_settings(settings);
                 self.job = None;
@@ -207,6 +246,9 @@ impl GuitarCalibrationPanel {
         if let Some(e) = &self.error {
             ui.colored_label(Color32::LIGHT_RED, e);
         }
+        if let Some(notice) = &self.notice {
+            ui.add(egui::Label::new(RichText::new(notice).small()).wrap());
+        }
     }
 
     fn expanded_ui(&mut self, ui: &mut Ui, settings: &mut AppSettings) {
@@ -273,7 +315,8 @@ impl GuitarCalibrationPanel {
             if cancel {
                 self.take = None;
             } else if stop && let Some(take) = self.take.take() {
-                self.measure(take.samples, take.rate, settings);
+                let gain_db = settings.ui.input_gain_db;
+                self.measure(take.samples, take.rate, gain_db, settings);
             }
             return;
         }
@@ -317,6 +360,24 @@ impl GuitarCalibrationPanel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn calibration_brings_the_guitar_to_the_reference_level() {
+        let db = |x: f32| 10f32.powf(x / 20.0);
+        // A quiet interface (-44 dBFS) needs +24 dB.
+        let (set, short) = calibrated_input_gain_db(0.0, db(-44.0));
+        assert!((set - 24.0).abs() < 0.01 && short < 0.01, "{set} {short}");
+        // Recorded in the app with +6 dB already applied: 6 + 14.
+        let (set, _) = calibrated_input_gain_db(6.0, db(-34.0));
+        assert!((set - 20.0).abs() < 0.01, "{set}");
+        // Quieter than +24 dB can fix: tops out and says by how much.
+        let (set, short) = calibrated_input_gain_db(0.0, db(-50.0));
+        assert_eq!(set, 24.0);
+        assert!((short - 6.0).abs() < 0.01);
+        // A hot signal gets turned down.
+        let (set, _) = calibrated_input_gain_db(0.0, db(-12.0));
+        assert!((set + 8.0).abs() < 0.01);
+    }
 
     #[test]
     fn samples_are_kept_only_while_recording() {

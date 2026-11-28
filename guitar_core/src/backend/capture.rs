@@ -820,6 +820,14 @@ fn render_song_block<'a>(player: &SongPlayer, buffer: &'a mut Vec<f32>, frames: 
     block
 }
 
+/// The host's default device, when `device_name` is empty or is its name.
+/// The default device isn't always among the enumerated ones (on ALSA it's
+/// named "Default Audio Device", which no enumerated PCM matches), yet the
+/// UI selects it by that name when no device was ever picked.
+fn default_device_named(default: Option<cpal::Device>, device_name: &str) -> Option<cpal::Device> {
+    default.filter(|d| device_name.is_empty() || d.to_string() == device_name)
+}
+
 /// Finds the named output device, builds a fresh output stream for it (seeded with
 /// `initial_pedals` so the pedal chain doesn't reset to empty), requesting
 /// `buffer_frames` as the callback buffer size, and starts it playing. The new
@@ -836,7 +844,7 @@ pub fn switch_output_device(
     let device = devices
         .into_iter()
         .find(|d| d.to_string() == device_name)
-        .or_else(|| device_name.is_empty().then(|| host.default_output_device()).flatten())
+        .or_else(|| default_device_named(host.default_output_device(), device_name))
         .ok_or_else(|| crate::shared::i18n::tr("Output device not found", "Dispositivo de saída não encontrado").to_string())?;
 
     let target_sample_rate = GLOBAL_CONFIG.sample_rate as u32;
@@ -865,7 +873,7 @@ pub fn switch_input_device(
     let device = devices
         .into_iter()
         .find(|d| d.to_string() == device_name)
-        .or_else(|| device_name.is_empty().then(|| host.default_input_device()).flatten())
+        .or_else(|| default_device_named(host.default_input_device(), device_name))
         .ok_or_else(|| crate::shared::i18n::tr("Input device not found", "Dispositivo de entrada não encontrado").to_string())?;
 
     let target_sample_rate = GLOBAL_CONFIG.sample_rate as u32;
