@@ -214,7 +214,9 @@ download. Everything else runs on your computer:
    gets its own track ("Guitarra solo"), with its own tone estimate; the rhythm stem is then
    one track. On 111 MoisesDB songs with two or more guitars, the F1 of each guitar with its
    track went from 0.34 to 0.42 and the right number of guitar tracks from 35% to 69% of the
-   songs (held-out half).
+   songs (held-out half). "Split doubled parts" (off by default, since on most songs it adds
+   a wrong track) also splits the rhythm guitar by pan (Guitarra base 1, 2...) and the vocals
+   into lead and backing (Voz 1, 2; `scripts/install_lead_backing_vocals.sh`).
    The separator's piano, other (strings, synths, organ) and vocals stems become tracks too
    when they hold a part (1% of the mix's power and 20 notes, Basic Pitch notes; notes the
    guitar or bass already has are bleed; the vocal line one note at a time); untick
@@ -247,6 +249,7 @@ failing (YouTube changes often):
 ```bash
 scripts/install_bs_roformer.sh            # preferred separator (local use only, see License)
 scripts/install_lead_rhythm.sh            # lead/rhythm guitar split, after BS-RoFormer (local use only)
+scripts/install_lead_backing_vocals.sh    # lead/backing vocals split for "Split doubled parts" (local use only)
 scripts/install_demucs.sh                 # and/or Demucs (the fallback)
 scripts/install_ytdlp.sh
 scripts/install_transcription_models.sh   # guitar model + Beat This! (~200 MB)
@@ -365,7 +368,8 @@ License, or (at your option) any later version. See [LICENSE](LICENSE).
 
 Bundled and optional third-party models keep their own licenses: Basic Pitch (Apache-2.0, see
 `guitar_core/assets/models/`), the GAPS guitar model and Beat This! (MIT), Demucs and MSST (MIT).
-The BS-RoFormer SW checkpoint and the lead/rhythm guitar Mel-Band RoFormer (listra92, from the
-noblebarkrr/mvsepless_resources collection) state no license (they come from community
+The BS-RoFormer SW checkpoint, the lead/rhythm guitar Mel-Band RoFormer (listra92) and the
+lead/backing vocals (karaoke) Mel-Band RoFormer (aufr33, viperx), both from the
+noblebarkrr/mvsepless_resources collection, state no license (they come from community
 mirrors): they are downloaded for local, personal use only and must not be bundled or
 redistributed.

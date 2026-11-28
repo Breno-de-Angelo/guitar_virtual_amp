@@ -346,9 +346,11 @@ apps: Premium owner, 5 allow-listed users, `GET /search` capped at 10 results.
   local use only, `scripts/install_lead_rhythm.sh`) now takes the solo out of the guitar stem
   (MoisesDB, 111 songs with 2+ guitars, held-out half, Python mirror of the pipeline: F1 per
   guitar 0.34 -> 0.42, right number of tracks 35% -> 69%; "So Far Away" against an aligned
-  6-guitar reference tab: solo F1 0.09 -> 0.40, all guitars 0.32 -> 0.56). Still open: two
-  rhythm guitars playing different parts in the same spot stay one track (the rhythm stem is
-  not pan-split, see `transcribe_guitars`), acoustic vs electric (MDX "acoustic/electric
+  6-guitar reference tab: solo F1 0.09 -> 0.40, all guitars 0.32 -> 0.56). "Split doubled
+  parts" (opt-in) pan-splits the rhythm stem and splits lead/backing vocals; on So Far Away
+  it gives Guitarra base 1/2 and Voz 1/2 (not yet measured against the reference tab). Still
+  open: two rhythm guitars playing different parts in the same spot stay one track, deciding
+  per song when the rhythm pan split helps, acoustic vs electric (MDX "acoustic/electric
   guitar" models exist, unmeasured), and licensed checkpoints before anything ships.
   Piano, strings/synth and vocal-melody tracks from the separator's other stems are built
   (`transcribe/others.rs`, unmeasured: no labelled data for them); **drums** (onset

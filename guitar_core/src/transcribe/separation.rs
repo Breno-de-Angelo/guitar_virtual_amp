@@ -143,20 +143,47 @@ pub struct LeadRhythm {
     pub msst: PathBuf,
     pub config: PathBuf,
     pub checkpoint: PathBuf,
+    /// Its folder under `tools/models` (also the output folder's name).
+    pub dir: &'static str,
+    /// The stem it writes (its only target; the other part is the input
+    /// minus it).
+    pub target: &'static str,
+    name: &'static str,
 }
-
 impl LeadRhythm {
     /// The install under `tools` (`msst-venv/` and `models/lead_rhythm/`),
     /// when every file is there.
     pub fn in_tools(tools: &Path) -> Option<Self> {
+        Self::second_stage(tools, LEAD_RHYTHM_DIR, LEAD_RHYTHM_CONFIG, LEAD_RHYTHM_CHECKPOINT, LEAD_STEM, "lead/rhythm mel-band roformer listra92 (msst)")
+    }
+
+    /// The lead/backing vocals model under `tools`
+    /// (`scripts/install_lead_backing_vocals.sh`): its target is the lead
+    /// vocal.
+    pub fn vocals_in_tools(tools: &Path) -> Option<Self> {
+        Self::second_stage(tools, BACKING_VOCALS_DIR, BACKING_VOCALS_CONFIG, BACKING_VOCALS_CHECKPOINT, LEAD_VOCAL_STEM, "lead/backing vocals mel-band roformer aufr33-viperx karaoke (msst)")
+    }
+
+    /// A Mel-Band RoFormer run on one stem by the BS-RoFormer install.
+    fn second_stage(
+        tools: &Path,
+        dir: &'static str,
+        config: &str,
+        checkpoint: &str,
+        target: &'static str,
+        name: &'static str,
+    ) -> Option<Self> {
         let msst = Roformer::in_tools_code(tools);
-        let models = tools.join("models").join(LEAD_RHYTHM_DIR);
+        let models = tools.join("models").join(dir);
         let found = Self {
             python: msst.0,
             runner: msst.1,
             msst: msst.2,
-            config: models.join(LEAD_RHYTHM_CONFIG),
-            checkpoint: models.join(LEAD_RHYTHM_CHECKPOINT),
+            config: models.join(config),
+            checkpoint: models.join(checkpoint),
+            dir,
+            target,
+            name,
         };
         let complete = found.python.is_file()
             && found.runner.is_file()
@@ -168,8 +195,26 @@ impl LeadRhythm {
 
     /// Recorded in the tab's metadata.
     pub fn name(&self) -> &'static str {
-        "lead/rhythm mel-band roformer listra92 (msst)"
+        self.name
     }
+}
+
+/// Folder of the lead/backing vocals model under `tools/models`.
+pub const BACKING_VOCALS_DIR: &str = "lead_backing_vocals";
+const BACKING_VOCALS_CHECKPOINT: &str = "mbr_karaoke_aufr33_viperx.ckpt";
+const BACKING_VOCALS_CONFIG: &str = "mbr_karaoke_aufr33_viperx_config.yaml";
+/// What the karaoke model keeps: the lead vocal (on So Far Away's mix it
+/// matched the vocal stem at 0.95 correlation); the backing vocals are the
+/// vocal stem minus it.
+pub const LEAD_VOCAL_STEM: &str = "karaoke";
+
+/// The lead/backing vocals model when installed, unless
+/// `GVA_BACKING_VOCALS=0`.
+pub fn find_backing_vocals() -> Option<LeadRhythm> {
+    if std::env::var("GVA_BACKING_VOCALS").is_ok_and(|v| v == "0") {
+        return None;
+    }
+    LeadRhythm::vocals_in_tools(&tools_dir()?)
 }
 
 /// The lead/rhythm model when installed, unless `GVA_LEAD_RHYTHM=0`.
@@ -339,11 +384,11 @@ pub fn split_lead(
     progress: &mut dyn FnMut(f32),
     cancel: &AtomicBool,
 ) -> Result<PathBuf, String> {
-    const LABEL: &str = "lead/rhythm";
-    let out_dir = work_dir.join(LEAD_RHYTHM_DIR);
+    let label = model.dir;
+    let out_dir = work_dir.join(model.dir);
     std::fs::create_dir_all(&out_dir)
         .map_err(|e| trf!("couldn't create {}: {e}", "não foi possível criar {}: {e}", out_dir.display()))?;
-    let input = work_dir.join("guitar_44k.wav");
+    let input = work_dir.join(format!("{}_input_44k.wav", model.dir));
     write_stereo_wav(guitar, &input, ROFORMER_RATE)?;
     check_cancel(cancel)?;
     let mut shown = 0.0f32;
@@ -354,21 +399,21 @@ pub fn split_lead(
         }
     };
     let command = |device| lead_rhythm_command(model, &input, &out_dir, device);
-    match run_tool(command(None), LABEL, &mut report, cancel) {
+    match run_tool(command(None), label, &mut report, cancel) {
         Err(log) if is_gpu_out_of_memory(&log) => {
-            log::warn!("{LABEL}: GPU out of memory, separating on the CPU");
-            run_tool(command(Some("cpu")), LABEL, &mut |p| report(p), cancel)
-                .map_err(|log| failure(LABEL, &log))?
+            log::warn!("{label}: GPU out of memory, separating on the CPU");
+            run_tool(command(Some("cpu")), label, &mut |p| report(p), cancel)
+                .map_err(|log| failure(label, &log))?
         }
         Err(log) if log == CANCELLED => return Err(CANCELLED.into()),
-        Err(log) => return Err(failure(LABEL, &log)),
+        Err(log) => return Err(failure(label, &log)),
         Ok(()) => {}
     }
-    let lead = out_dir.join(format!("{LEAD_STEM}.wav"));
+    let lead = out_dir.join(format!("{}.wav", model.target));
     if !lead.is_file() {
         return Err(trf!(
-            "{LABEL} didn't produce {}",
-            "o {LABEL} não gerou {}",
+            "{label} didn't produce {}",
+            "o {label} não gerou {}",
             lead.display()
         ));
     }
@@ -686,6 +731,16 @@ mod tests {
         assert_eq!(&args[args.len() - 2..], ["/w/g.wav", "/w/lr"]);
         // BS-RoFormer itself isn't needed for this stage.
         assert_eq!(Roformer::in_tools(&tools), None);
+        // The vocals model is its own install, with the same code.
+        assert_eq!(LeadRhythm::vocals_in_tools(&tools), None);
+        let vocals = tools.join("models").join(BACKING_VOCALS_DIR);
+        for file in [BACKING_VOCALS_CONFIG, BACKING_VOCALS_CHECKPOINT] {
+            std::fs::create_dir_all(&vocals).unwrap();
+            std::fs::write(vocals.join(file), b"").unwrap();
+        }
+        let found = LeadRhythm::vocals_in_tools(&tools).unwrap();
+        assert_eq!((found.dir, found.target), (BACKING_VOCALS_DIR, LEAD_VOCAL_STEM));
+        assert!(found.config.ends_with(BACKING_VOCALS_CONFIG));
         let _ = std::fs::remove_dir_all(&tools);
     }
 

@@ -208,6 +208,8 @@ pub struct AppSettings {
     /// Also estimate each guitar track's tone and save it as presets
     /// (`tone::save_presets`).
     pub transcription_tone: bool,
+    /// More tracks from doubled parts (`transcribe::Request::split_parts`).
+    pub transcription_split_parts: bool,
     /// The player's guitar, measured from a DI recording of it
     /// (`tone::calibrate`): tone estimates are fitted for it.
     pub tone_guitar: Option<crate::tone::GuitarCalibration>,
@@ -293,6 +295,7 @@ mod tests {
             transcription_guitar_model: GuitarModel::Electric,
             transcription_fingering: Fingering::Viterbi,
             transcription_tone: true,
+            transcription_split_parts: true,
             tone_guitar: Some(crate::tone::GuitarCalibration {
                 colour: crate::tone::GuitarColour { db: vec![1.5, -2.0], hz: vec![500.0, 2000.0] },
                 seconds: 62.0,

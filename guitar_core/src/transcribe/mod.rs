@@ -74,6 +74,12 @@ pub struct Request {
     /// Also make tracks of the separator's piano, other and vocals stems
     /// when they hold a part ([`others`]; needs separation).
     pub others: bool,
+    /// More tracks from doubled parts: the rhythm guitar split by stereo
+    /// position (Guitarra base 1, 2...) and the vocals into lead and
+    /// backing (Voz 1, 2; needs the lead/backing vocals model). Off by
+    /// default: on most songs the rhythm split adds a wrong track (see
+    /// [`transcribe_guitars`]).
+    pub split_parts: bool,
     /// Tab repository folder.
     pub output_dir: PathBuf,
     pub spotify_track_id: Option<String>,
@@ -556,6 +562,42 @@ impl LeadSplit {
     }
 }
 
+/// A piano, strings/synth or vocal part to transcribe: a separator stem,
+/// or one half of the vocals split into lead and backing.
+struct OtherPart {
+    stem: others::OtherStem,
+    audio: Mono,
+    /// `TrackInfo::stem`: "vocals", "vocals (lead)", "vocals (backing)"...
+    label: String,
+    /// Track name when the part isn't the stem's only track.
+    name: Option<String>,
+}
+
+/// The backing vocals need this share of the vocal stem's power to be a
+/// track of their own.
+const MIN_BACKING_SHARE: f64 = 0.03;
+
+/// The vocal stem at `vocals` split by the lead/backing model: `(lead,
+/// backing)` mid signals, or `None` when the backing vocals are too quiet
+/// to be a part ([`MIN_BACKING_SHARE`]).
+fn split_vocals(
+    model: &separation::LeadRhythm,
+    vocals: &Path,
+    work_dir: &Path,
+    progress: &mut dyn FnMut(f32),
+    cancel: &AtomicBool,
+) -> Result<Option<(Mono, Mono)>, String> {
+    let stereo = crate::backend::audio_file::decode_file_stereo(vocals)?;
+    let lead = separation::split_lead(model, vocals, work_dir, progress, cancel)
+        .and_then(|path| crate::backend::audio_file::decode_file_stereo(&path))?;
+    // The model's target is the lead vocal; the rest of the stem the backing.
+    let split = LeadSplit::new(&stereo, lead).ok_or("lead/backing vocals: sample rates differ")?;
+    let (lead, backing) = (mid(&split.lead), mid(&split.rhythm));
+    let power = |x: &[f32]| x.iter().map(|v| (*v as f64).powi(2)).sum::<f64>();
+    let share = power(&backing.samples) / (power(&lead.samples) + power(&backing.samples)).max(1e-12);
+    Ok((share >= MIN_BACKING_SHARE).then_some((lead, backing)))
+}
+
 /// Mid signal `(left + right) / 2` of a stereo stem.
 fn mid(st: &crate::backend::audio_file::DecodedStereo) -> Mono {
     Mono {
@@ -650,10 +692,12 @@ fn part_progress<'a>(
 /// per-guitar F1 (held-out half, Python mirror: rhythm + lead 0.417, with
 /// the rhythm pan split 0.426, pan split alone 0.337; right number of
 /// tracks 69% / 48% / 35%).
+#[allow(clippy::too_many_arguments)]
 fn transcribe_guitars(
     audio: &Mono,
     stereo_stem: Option<&crate::backend::audio_file::DecodedStereo>,
     lead: Option<&LeadSplit>,
+    split_rhythm: bool,
     engine: &Engine,
     separating: bool,
     progress: &mut dyn FnMut(Progress),
@@ -665,7 +709,10 @@ fn transcribe_guitars(
     let rhythm = mid(&split.rhythm);
     let mut parts = {
         let mut sub = part_progress(progress, separating, 0, 2);
-        transcribe_pan_parts(&rhythm, None, engine, separating, &mut sub, cancel)?
+        // `split_rhythm`: one part per stereo position, for songs with
+        // several rhythm guitars (Request::split_parts).
+        let stereo = split_rhythm.then_some(&split.rhythm);
+        transcribe_pan_parts(&rhythm, stereo, engine, separating, &mut sub, cancel)?
     };
     let lead_audio = mid(&split.lead);
     let power = |x: &[f32]| x.iter().map(|v| (*v as f64).powi(2)).sum::<f64>() / x.len().max(1) as f64;
@@ -945,9 +992,12 @@ pub fn separate_tab_tracks(
     let separator = separation::find_separator()
         .ok_or_else(|| tr("no source separator is installed", "nenhum separador de instrumentos está instalado").to_string())?;
     let wants = |prefix: &str| meta.tracks.iter().any(|t| t.stem.starts_with(prefix));
-    let (wants_lead, wants_pan) = (wants("guitar (base)") || wants("guitar (solo)"), wants("guitar ("));
+    let (wants_lead, wants_pan) = (wants("guitar (base") || wants("guitar (solo)"), wants("guitar ("));
     let lead_model = wants_lead.then(separation::find_lead_rhythm).flatten();
-    let sep_share = if lead_model.is_some() { 0.75 } else { 0.9 };
+    let vocal_model = wants("vocals (").then(separation::find_backing_vocals).flatten();
+    let wants_rhythm_pan = wants("guitar (base ");
+    let second = lead_model.is_some() as usize + vocal_model.is_some() as usize;
+    let sep_share = 0.9 - 0.15 * second as f32;
     let work_dir = std::env::temp_dir().join(format!("gva_tracks_{}_{}", std::process::id(), meta.source.sha256.get(..12).unwrap_or("tab")));
     let result = (|| {
         let stems = separation::separate(&separator, &source, &work_dir, &mut |p| progress(sep_share * p), cancel)?;
@@ -958,7 +1008,7 @@ pub fn separate_tab_tracks(
                     model,
                     &stems.path("guitar"),
                     &work_dir,
-                    &mut |p| progress(sep_share + (0.9 - sep_share) * p),
+                    &mut |p| progress(sep_share + 0.15 * p),
                     cancel,
                 )
                 .and_then(|path| crate::backend::audio_file::decode_file_stereo(&path));
@@ -967,9 +1017,33 @@ pub fn separate_tab_tracks(
             _ => None,
         };
         check(cancel)?;
+        let vocals = match &vocal_model {
+            Some(model) => {
+                let start = 0.9 - 0.15 * vocal_model.is_some() as usize as f32;
+                split_vocals(model, &stems.path("vocals"), &work_dir, &mut |p| progress(start + 0.15 * p), cancel)
+                    .unwrap_or_else(|e| {
+                        log::warn!("{e}");
+                        None
+                    })
+            }
+            None => None,
+        };
+        check(cancel)?;
         let pans = match &guitar {
             Some(st) if wants_pan && !st.mono_source => stereo::split_by_pan(&st.left, &st.right),
             _ => Vec::new(),
+        };
+        // The rhythm guitar split by pan ("guitar (base <side>)").
+        let rhythm_pans = match &split {
+            Some(s) if wants_rhythm_pan => stereo::split_by_pan(&s.rhythm.left, &s.rhythm.right),
+            _ => Vec::new(),
+        };
+        let rate = guitar.as_ref().map_or(44_100, |g| g.sample_rate);
+        let pan_part = |parts: &[stereo::PanPart], side: &str| {
+            parts
+                .iter()
+                .find(|p| p.side.label() == side)
+                .map(|p| Mono { samples: p.samples.clone(), rate })
         };
         let audio: Vec<Option<Mono>> = meta
             .tracks
@@ -978,11 +1052,15 @@ pub fn separate_tab_tracks(
                 "guitar" => guitar.as_ref().map(mid),
                 "guitar (base)" => split.as_ref().map(|s| mid(&s.rhythm)),
                 "guitar (solo)" => split.as_ref().map(|s| mid(&s.lead)),
+                "vocals (lead)" => vocals.as_ref().map(|(lead, _)| lead.clone()),
+                "vocals (backing)" => vocals.as_ref().map(|(_, backing)| backing.clone()),
                 "mix" => None,
-                stem if stem.starts_with("guitar (") => pans
-                    .iter()
-                    .find(|p| stem == format!("guitar ({})", p.side.label()))
-                    .map(|p| Mono { samples: p.samples.clone(), rate: guitar.as_ref().map_or(44_100, |g| g.sample_rate) }),
+                stem if stem.starts_with("guitar (base ") => {
+                    pan_part(&rhythm_pans, stem.trim_start_matches("guitar (base ").trim_end_matches(')'))
+                }
+                stem if stem.starts_with("guitar (") => {
+                    pan_part(&pans, stem.trim_start_matches("guitar (").trim_end_matches(')'))
+                }
                 stem => Mono::load(&stems.path(stem)).ok(),
             })
             .collect();
@@ -1036,11 +1114,18 @@ pub fn run(
     let lead_model = (separator.is_some() && request.guitar && split_enabled())
         .then(separation::find_lead_rhythm)
         .flatten();
+    let vocal_model = (separator.is_some() && request.others && request.split_parts)
+        .then(separation::find_backing_vocals)
+        .flatten();
     let (guitar_stem, guitar_stereo, lead_split, bass_stem, drums_audio, other_stems, separation_name) = match &separator {
         Some(separator) => {
             let (base, share) = Stage::Separating.span(true);
             // The lead/rhythm stage gets the last fifth of the span.
-            let first = if lead_model.is_some() { 0.8 } else { 1.0 };
+            // The second stages (lead/rhythm guitar, lead/backing vocals)
+            // share the last fifth of the span.
+            let second_stages = lead_model.is_some() as usize + vocal_model.is_some() as usize;
+            let first = if second_stages > 0 { 0.8 } else { 1.0 };
+            let stage_share = (1.0 - first) / second_stages.max(1) as f32;
             let stems = separation::separate(
                 separator,
                 &request.audio_path,
@@ -1081,7 +1166,7 @@ pub fn run(
                         &mut |p| {
                             progress(Progress {
                                 stage: Stage::Separating,
-                                overall: base + share * (first + (1.0 - first) * p),
+                                overall: base + share * (first + stage_share * p),
                             })
                         },
                         cancel,
@@ -1108,22 +1193,49 @@ pub fn run(
             let drums = Mono::load(&stems.path("drums")).ok();
             // Only stems loud enough to be a part (absent instruments come
             // out as silence or bleed).
-            let others: Vec<(others::OtherStem, Mono)> = if request.others {
+            let mut others: Vec<OtherPart> = if request.others {
                 others::OtherStem::ALL
                     .into_iter()
                     .filter_map(|o| Mono::load(&stems.path(o.stem())).ok().map(|m| (o, m)))
                     .filter(|(_, m)| {
                         others::energy_share(&m.samples, &mix.samples) >= others::MIN_ENERGY_SHARE
                     })
+                    .map(|(stem, audio)| OtherPart { stem, audio, label: stem.stem().to_string(), name: None })
                     .collect()
             } else {
                 Vec::new()
             };
+            // Lead and backing vocals (Request::split_parts).
+            let mut vocals_split = false;
+            if let Some(model) = &vocal_model
+                && let Some(k) = others.iter().position(|p| p.stem == others::OtherStem::Vocals)
+            {
+                let start = first + stage_share * lead_model.is_some() as usize as f32;
+                let split = split_vocals(model, &stems.path("vocals"), &work_dir, &mut |p| {
+                    progress(Progress { stage: Stage::Separating, overall: base + share * (start + stage_share * p) })
+                }, cancel);
+                if cancel.load(Ordering::Relaxed) {
+                    let _ = std::fs::remove_dir_all(&work_dir);
+                    return Err("cancelado".into());
+                }
+                match split {
+                    Ok(Some((lead, backing))) => {
+                        others[k] = OtherPart { stem: others::OtherStem::Vocals, audio: lead, label: "vocals (lead)".into(), name: Some("Voz 1 (IA)".into()) };
+                        others.insert(k + 1, OtherPart { stem: others::OtherStem::Vocals, audio: backing, label: "vocals (backing)".into(), name: Some("Voz 2 (IA)".into()) });
+                        vocals_split = true;
+                    }
+                    Ok(None) => {}
+                    Err(e) => log::warn!("lead/backing vocals split failed, keeping one vocal track: {e}"),
+                }
+            }
             let _ = std::fs::remove_dir_all(&work_dir);
-            let name = match (&lead_split, &lead_model) {
+            let mut name = match (&lead_split, &lead_model) {
                 (Some(_), Some(model)) => format!("{} + {}", separator.name(), model.name()),
                 _ => separator.name(),
             };
+            if let (true, Some(model)) = (vocals_split, &vocal_model) {
+                name = format!("{name} + {}", model.name());
+            }
             (guitar, guitar_stereo, lead_split, bass, drums, others, name)
         }
         None => (None, None, None, None, None, Vec::new(), String::new()),
@@ -1143,6 +1255,7 @@ pub fn run(
             audio,
             guitar_stereo.as_ref(),
             lead_split.as_ref(),
+            request.split_parts,
             &guitar_engine,
             separating,
             progress,
@@ -1174,26 +1287,35 @@ pub fn run(
         bass_notes.retain(|n| n.pitch < 48);
     }
     // Piano, other and vocals stems that hold a part.
-    let mut other_parts: Vec<(others::OtherStem, Vec<NoteEstimate>)> = Vec::new();
+    // (index into `other_stems`, notes)
+    let mut other_parts: Vec<(usize, Vec<NoteEstimate>)> = Vec::new();
     let count = other_stems.len();
-    for (k, (stem, audio)) in other_stems.iter().enumerate() {
+    for (k, part) in other_stems.iter().enumerate() {
         let mut sub = part_progress(progress, separating, k, count);
         let (notes, _) = transcribe_stem(
-            audio,
-            &Engine::BasicPitch(stem.note_params()),
+            &part.audio,
+            &Engine::BasicPitch(part.stem.note_params()),
             Stage::Others,
             separating,
             &mut sub,
             cancel,
         )?;
-        let notes = match stem {
+        let notes = match part.stem {
             others::OtherStem::Vocals => others::monophonic(notes),
             _ => others::drop_bleed(notes, &[&guitar_notes, &bass_notes]),
         };
-        if notes.len() >= others::MIN_NOTES {
-            other_parts.push((*stem, notes));
+        // Backing vocals that sing what the lead sings are its bleed.
+        let same_as_lead = part.stem == others::OtherStem::Vocals
+            && other_parts.iter().any(|(j, n)| {
+                other_stems[*j].stem == others::OtherStem::Vocals
+                    && (agreement(n, &notes) >= SAME_PART_F1 || agreement(&notes, n) >= SAME_PART_F1)
+            });
+        if notes.len() >= others::MIN_NOTES && !same_as_lead {
+            other_parts.push((k, notes));
         }
     }
+    // A lone vocal part keeps the plain name.
+    let vocal_parts = other_parts.iter().filter(|(k, _)| other_stems[*k].stem == others::OtherStem::Vocals).count();
     if guitar_notes.is_empty() && bass_notes.is_empty() && other_parts.is_empty() {
         return Err(tr("no notes were detected in the audio", "nenhuma nota foi detectada no áudio").into());
     }
@@ -1254,6 +1376,7 @@ pub fn run(
         tracks.push(arrange::build_track(&spec, &quantized, &frets, &grid));
         let stem = match (part.lead, part.side) {
             (true, _) => format!("{} (solo)", stem_name("guitar")),
+            (false, Some(side)) if lead_split.is_some() => format!("{} (base {})", stem_name("guitar"), side.label()),
             (false, Some(side)) => format!("{} ({})", stem_name("guitar"), side.label()),
             (false, None) if lead_split.is_some() => format!("{} (base)", stem_name("guitar")),
             (false, None) => stem_name("guitar"),
@@ -1284,23 +1407,28 @@ pub fn run(
         });
         track_audio.push(bass_stem.as_ref());
     }
-    for (stem, notes) in &other_parts {
-        let spec = match stem {
+    for (k, notes) in &other_parts {
+        let part = &other_stems[*k];
+        let stem = &part.stem;
+        let mut spec = match stem {
             others::OtherStem::Vocals => arrange::voice_spec(),
             _ => arrange::keys_spec(stem.track_name(), stem.program()),
         };
+        if let Some(name) = part.name.as_ref().filter(|_| vocal_parts > 1 || *stem != others::OtherStem::Vocals) {
+            spec.name = name.clone();
+        }
         let quantized = arrange::quantize(notes, &[], &grid, spec.max_notes, &quantize_params);
         let frets = arrange::fret_unfretted(&quantized.events, &spec);
         let count = frets.iter().map(Vec::len).sum();
         tracks.push(arrange::build_track(&spec, &quantized, &frets, &grid));
         infos.push(TrackInfo {
             name: spec.name,
-            stem: stem.stem().to_string(),
+            stem: part.label.clone(),
             tuning_name: spec.tuning_name,
             notes: count,
             audio: None,
         });
-        track_audio.push(other_stems.iter().find(|(s, _)| s == stem).map(|(_, audio)| audio));
+        track_audio.push(Some(&part.audio));
     }
     let score = arrange::build_score(&request.title, &request.artist, &grid, tracks);
 
@@ -1414,18 +1542,19 @@ fn guitar_track_names(parts: &[GuitarPart]) -> Vec<Option<String>> {
         return vec![None; parts.len()];
     }
     if parts.iter().any(|p| p.lead) {
+        // Several rhythm guitars are numbered from 1.
+        let rhythm_parts = parts.iter().filter(|p| !p.lead).count();
         let mut rhythm = 0;
         return parts
             .iter()
             .map(|p| {
                 Some(if p.lead {
                     "Guitarra solo (IA)".to_string()
+                } else if rhythm_parts == 1 {
+                    "Guitarra base (IA)".to_string()
                 } else {
                     rhythm += 1;
-                    match rhythm {
-                        1 => "Guitarra base (IA)".to_string(),
-                        k => format!("Guitarra base {k} (IA)"),
-                    }
+                    format!("Guitarra base {rhythm} (IA)")
                 })
             })
             .collect();
@@ -1466,6 +1595,24 @@ fn fret_guitar(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn several_rhythm_guitars_are_numbered_from_one() {
+        let part = |lead: bool| GuitarPart {
+            audio: Mono { samples: Vec::new(), rate: 44_100 },
+            notes: Vec::new(),
+            techniques: Vec::new(),
+            side: None,
+            share: 0.5,
+            lead,
+        };
+        let names = |parts: Vec<GuitarPart>| guitar_track_names(&parts).into_iter().map(|n| n.unwrap_or_default()).collect::<Vec<_>>();
+        assert_eq!(names(vec![part(false), part(true)]), ["Guitarra base (IA)", "Guitarra solo (IA)"]);
+        assert_eq!(
+            names(vec![part(false), part(false), part(true)]),
+            ["Guitarra base 1 (IA)", "Guitarra base 2 (IA)", "Guitarra solo (IA)"]
+        );
+    }
 
     #[test]
     fn guesses_artist_and_title_from_file_names() {
@@ -1599,6 +1746,7 @@ mod tests {
             guitar: true,
             bass: false,
             others: false,
+            split_parts: false,
             output_dir: dir.join("repo"),
             spotify_track_id: Some("abc".into()),
             youtube_video_id: None,
@@ -1661,4 +1809,6 @@ mod tests {
         assert!(track.bars[0].voices[0].iter().any(|b| !b.notes.is_empty()));
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+
 }

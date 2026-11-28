@@ -26,6 +26,10 @@
 //!   --no-others       no piano, strings/synth or vocal tracks (by default the
 //!                     separator's piano, other and vocals stems become tracks
 //!                     when they hold a part)
+//!   --split-parts     more tracks from doubled parts: the rhythm guitar split
+//!                     by stereo position (Guitarra base 1, 2...) and the
+//!                     vocals into lead and backing (Voz 1, 2; needs
+//!                     scripts/install_lead_backing_vocals.sh)
 //!   --force           redo files already in the repository (same audio hash)
 //!   --artist A --title T   only with a single file/video; otherwise taken from
 //!                     "Artist - Title" file names (or the parent folder as artist)
@@ -75,6 +79,7 @@ fn main() {
     let mut inputs = Vec::new();
     let (mut repo, mut separate, mut guitar, mut bass, mut force) = (None, true, true, true, false);
     let mut others = true;
+    let mut split_parts = false;
     let (mut artist, mut title) = (None, None);
     let mut youtube_queries: Vec<String> = Vec::new();
     let mut guitar_model = GuitarModel::Gaps;
@@ -87,6 +92,7 @@ fn main() {
             "--no-separation" => separate = false,
             "--no-bass" => bass = false,
             "--no-others" => others = false,
+            "--split-parts" => split_parts = true,
             "--no-guitar" => guitar = false,
             "--force" => force = true,
             "--tone" => tone = true,
@@ -224,6 +230,7 @@ fn main() {
             guitar,
             bass,
             others,
+            split_parts,
             output_dir: repo.clone(),
             spotify_track_id: None,
             youtube_video_id: None,
@@ -329,6 +336,7 @@ fn main() {
                 guitar,
                 bass,
                 others,
+                split_parts,
                 output_dir: repo.clone(),
                 spotify_track_id: None,
                 youtube_video_id: None,
