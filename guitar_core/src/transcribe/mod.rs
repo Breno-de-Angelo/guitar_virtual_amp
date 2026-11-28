@@ -34,6 +34,7 @@ pub mod beats;
 mod eval;
 pub mod fingering_net;
 pub mod guitar_crnn;
+pub mod others;
 pub mod resample;
 pub mod separation;
 pub mod stereo;
@@ -70,6 +71,9 @@ pub struct Request {
     pub guitar_colour: Option<crate::tone::GuitarColour>,
     pub guitar: bool,
     pub bass: bool,
+    /// Also make tracks of the separator's piano, other and vocals stems
+    /// when they hold a part ([`others`]; needs separation).
+    pub others: bool,
     /// Tab repository folder.
     pub output_dir: PathBuf,
     pub spotify_track_id: Option<String>,
@@ -86,6 +90,7 @@ pub enum Stage {
     Guitar,
     Techniques,
     Bass,
+    Others,
     Saving,
     Tone,
 }
@@ -100,6 +105,7 @@ impl Stage {
             Stage::Guitar => tr("Transcribing the guitar", "Transcrevendo a guitarra"),
             Stage::Techniques => tr("Detecting bends, slides and vibratos", "Detectando bends, slides e vibratos"),
             Stage::Bass => tr("Transcribing the bass", "Transcrevendo o baixo"),
+            Stage::Others => tr("Transcribing keys, strings and vocals", "Transcrevendo teclados, cordas e voz"),
             Stage::Saving => tr("Saving the tab", "Gravando a tab"),
             Stage::Tone => tr("Estimating the guitar tone", "Estimando o timbre da guitarra"),
         }
@@ -114,7 +120,8 @@ impl Stage {
             Stage::Beats => (0.05 + sep, 0.05),
             Stage::Guitar => (0.10 + sep, (0.83 - sep) * 0.45),
             Stage::Techniques => (0.10 + sep + (0.83 - sep) * 0.45, (0.83 - sep) * 0.15),
-            Stage::Bass => (0.10 + sep + (0.83 - sep) * 0.6, (0.83 - sep) * 0.4),
+            Stage::Bass => (0.10 + sep + (0.83 - sep) * 0.6, (0.83 - sep) * 0.25),
+            Stage::Others => (0.10 + sep + (0.83 - sep) * 0.85, (0.83 - sep) * 0.15),
             Stage::Saving => (0.93, 0.02),
             Stage::Tone => (0.95, 0.05),
         }
@@ -516,6 +523,90 @@ struct GuitarPart {
     techniques: Vec<techniques::Technique>,
     side: Option<stereo::Side>,
     share: f32,
+    /// The lead guitar, from the lead/rhythm model's lead stem.
+    lead: bool,
+}
+
+/// The guitar stem split by the lead/rhythm model
+/// ([`separation::split_lead`]): its lead stem, and the rest.
+pub(crate) struct LeadSplit {
+    pub lead: crate::backend::audio_file::DecodedStereo,
+    pub rhythm: crate::backend::audio_file::DecodedStereo,
+}
+
+impl LeadSplit {
+    /// `rhythm` = `guitar` - `lead`, sample by sample (both stereo at the
+    /// same rate; the model keeps the length up to a few samples).
+    pub fn new(
+        guitar: &crate::backend::audio_file::DecodedStereo,
+        lead: crate::backend::audio_file::DecodedStereo,
+    ) -> Option<Self> {
+        if lead.sample_rate != guitar.sample_rate {
+            return None;
+        }
+        let n = guitar.left.len().min(lead.left.len());
+        let sub = |a: &[f32], b: &[f32]| -> Vec<f32> { (0..n).map(|i| a[i] - b[i]).collect() };
+        let rhythm = crate::backend::audio_file::DecodedStereo {
+            left: sub(&guitar.left, &lead.left),
+            right: sub(&guitar.right, &lead.right),
+            sample_rate: guitar.sample_rate,
+            mono_source: guitar.mono_source,
+        };
+        Some(Self { lead, rhythm })
+    }
+}
+
+/// Mid signal `(left + right) / 2` of a stereo stem.
+fn mid(st: &crate::backend::audio_file::DecodedStereo) -> Mono {
+    Mono {
+        samples: st.left.iter().zip(&st.right).map(|(l, r)| 0.5 * (l + r)).collect(),
+        rate: st.sample_rate,
+    }
+}
+
+/// The lead stem needs this share of the guitar stem's power to be a
+/// track (a song without a solo still leaks a little into it).
+const MIN_LEAD_SHARE: f64 = 0.03;
+/// ...and this many notes where it plays.
+const MIN_LEAD_NOTES: usize = 20;
+/// Lead notes count only where the lead stem is within this many dB of the
+/// rhythm stem (window [`LEAD_WINDOW_SECS`]): elsewhere it holds bleed.
+const LEAD_GATE_DB: f64 = 12.0;
+const LEAD_WINDOW_SECS: f64 = 0.5;
+
+/// Per window of [`LEAD_WINDOW_SECS`]: does the lead play there?
+fn lead_activity(split: &LeadSplit) -> Vec<bool> {
+    let w = ((LEAD_WINDOW_SECS * split.lead.sample_rate as f64) as usize).max(1);
+    let n = split.lead.left.len().min(split.rhythm.left.len());
+    let power = |st: &crate::backend::audio_file::DecodedStereo, a: usize, b: usize| {
+        (a..b)
+            .map(|i| (st.left[i] as f64).powi(2) + (st.right[i] as f64).powi(2))
+            .sum::<f64>()
+    };
+    let floor = 10f64.powf(-LEAD_GATE_DB / 10.0);
+    (0..n.div_ceil(w))
+        .map(|k| {
+            let (a, b) = (k * w, ((k + 1) * w).min(n));
+            let lead = power(&split.lead, a, b);
+            lead > 1e-9 * (b - a) as f64 && lead >= floor * power(&split.rhythm, a, b)
+        })
+        .collect()
+}
+
+/// Keeps the notes (and their techniques) that start while the lead plays.
+fn gate_lead_notes(
+    notes: Vec<NoteEstimate>,
+    techniques: Vec<techniques::Technique>,
+    active: &[bool],
+) -> (Vec<NoteEstimate>, Vec<techniques::Technique>) {
+    notes
+        .into_iter()
+        .zip(techniques)
+        .filter(|(n, _)| {
+            let k = (n.start / LEAD_WINDOW_SECS).max(0.0) as usize;
+            active.get(k).copied().unwrap_or(false)
+        })
+        .unzip()
 }
 
 /// Pan split on, unless `GVA_SPLIT_GUITARS=0`.
@@ -549,7 +640,64 @@ fn part_progress<'a>(
 /// (left, center, right). Regions whose notes agree are one guitar and
 /// keep only the loudest; regions with few notes are bleed. Returns the
 /// parts with the most chorded first (the rhythm guitar).
+///
+/// With `lead` (the lead/rhythm model's split), the rhythm stem is one
+/// part and the lead stem a second one, when it holds a part
+/// ([`MIN_LEAD_SHARE`], [`MIN_LEAD_NOTES`], notes only where it plays)
+/// that isn't what the rhythm part plays. The rhythm stem isn't split by
+/// pan: on MoisesDB's songs with 2+ guitars (`eval_guitar_split`) that
+/// added a wrong extra track to a third of the songs for no gain in
+/// per-guitar F1 (held-out half, Python mirror: rhythm + lead 0.417, with
+/// the rhythm pan split 0.426, pan split alone 0.337; right number of
+/// tracks 69% / 48% / 35%).
 fn transcribe_guitars(
+    audio: &Mono,
+    stereo_stem: Option<&crate::backend::audio_file::DecodedStereo>,
+    lead: Option<&LeadSplit>,
+    engine: &Engine,
+    separating: bool,
+    progress: &mut dyn FnMut(Progress),
+    cancel: &AtomicBool,
+) -> Result<Vec<GuitarPart>, String> {
+    let Some(split) = lead else {
+        return transcribe_pan_parts(audio, stereo_stem, engine, separating, progress, cancel);
+    };
+    let rhythm = mid(&split.rhythm);
+    let mut parts = {
+        let mut sub = part_progress(progress, separating, 0, 2);
+        transcribe_pan_parts(&rhythm, None, engine, separating, &mut sub, cancel)?
+    };
+    let lead_audio = mid(&split.lead);
+    let power = |x: &[f32]| x.iter().map(|v| (*v as f64).powi(2)).sum::<f64>() / x.len().max(1) as f64;
+    let share = power(&lead_audio.samples) / power(&audio.samples).max(1e-12);
+    if share < MIN_LEAD_SHARE {
+        return Ok(parts);
+    }
+    let mut sub = part_progress(progress, separating, 1, 2);
+    let (notes, post) =
+        transcribe_stem(&lead_audio, engine, Stage::Guitar, separating, &mut sub, cancel)?;
+    let (notes, techniques) =
+        detect_techniques(&lead_audio, notes, post, separating, &mut sub, cancel)?;
+    let (notes, techniques) = gate_lead_notes(notes, techniques, &lead_activity(split));
+    let same = parts.iter().any(|k| {
+        agreement(&k.notes, &notes) >= SAME_PART_F1 || agreement(&notes, &k.notes) >= SAME_PART_F1
+    });
+    if notes.len() >= MIN_LEAD_NOTES && !same {
+        parts.push(GuitarPart {
+            audio: lead_audio,
+            notes,
+            techniques,
+            side: None,
+            share: share as f32,
+            lead: true,
+        });
+    }
+    Ok(parts)
+}
+
+/// [`transcribe_guitars`] without a lead stem: the pan parts of
+/// `stereo_stem`, or `audio` as one part.
+fn transcribe_pan_parts(
     audio: &Mono,
     stereo_stem: Option<&crate::backend::audio_file::DecodedStereo>,
     engine: &Engine,
@@ -594,6 +742,7 @@ fn transcribe_guitars(
             techniques,
             side: None,
             share: 1.0,
+            lead: false,
         }]);
     }
     let count = candidates.len();
@@ -616,6 +765,7 @@ fn transcribe_guitars(
             techniques,
             side,
             share,
+            lead: false,
         });
     }
     // Loudest first; a part that plays what a louder one plays is the same
@@ -778,13 +928,85 @@ pub fn run_youtube(
     )
 }
 
+/// Separates the recording of an already transcribed tab again and saves
+/// each track's isolated audio with it ([`repository::write_track_audio`]),
+/// from the stem the track was transcribed from (`TrackInfo::stem`).
+/// Returns the updated metadata (also saved).
+pub fn separate_tab_tracks(
+    tab_path: &Path,
+    progress: &mut dyn FnMut(f32),
+    cancel: &AtomicBool,
+) -> Result<TabMetadata, String> {
+    let mut meta = repository::load_metadata(tab_path)
+        .ok_or_else(|| tr("this tab has no transcription data", "esta tab não tem dados de transcrição").to_string())?;
+    let source = meta.source.path.clone().filter(|p| p.is_file()).ok_or_else(|| {
+        trf!("the recording isn't there anymore ({})", "a gravação não está mais lá ({})", meta.source.file_name)
+    })?;
+    let separator = separation::find_separator()
+        .ok_or_else(|| tr("no source separator is installed", "nenhum separador de instrumentos está instalado").to_string())?;
+    let wants = |prefix: &str| meta.tracks.iter().any(|t| t.stem.starts_with(prefix));
+    let (wants_lead, wants_pan) = (wants("guitar (base)") || wants("guitar (solo)"), wants("guitar ("));
+    let lead_model = wants_lead.then(separation::find_lead_rhythm).flatten();
+    let sep_share = if lead_model.is_some() { 0.75 } else { 0.9 };
+    let work_dir = std::env::temp_dir().join(format!("gva_tracks_{}_{}", std::process::id(), meta.source.sha256.get(..12).unwrap_or("tab")));
+    let result = (|| {
+        let stems = separation::separate(&separator, &source, &work_dir, &mut |p| progress(sep_share * p), cancel)?;
+        let guitar = crate::backend::audio_file::decode_file_stereo(&stems.path("guitar")).ok();
+        let split = match (&lead_model, &guitar) {
+            (Some(model), Some(st)) if !st.mono_source => {
+                let lead = separation::split_lead(
+                    model,
+                    &stems.path("guitar"),
+                    &work_dir,
+                    &mut |p| progress(sep_share + (0.9 - sep_share) * p),
+                    cancel,
+                )
+                .and_then(|path| crate::backend::audio_file::decode_file_stereo(&path));
+                lead.ok().and_then(|lead| LeadSplit::new(st, lead))
+            }
+            _ => None,
+        };
+        check(cancel)?;
+        let pans = match &guitar {
+            Some(st) if wants_pan && !st.mono_source => stereo::split_by_pan(&st.left, &st.right),
+            _ => Vec::new(),
+        };
+        let audio: Vec<Option<Mono>> = meta
+            .tracks
+            .iter()
+            .map(|t| match t.stem.as_str() {
+                "guitar" => guitar.as_ref().map(mid),
+                "guitar (base)" => split.as_ref().map(|s| mid(&s.rhythm)),
+                "guitar (solo)" => split.as_ref().map(|s| mid(&s.lead)),
+                "mix" => None,
+                stem if stem.starts_with("guitar (") => pans
+                    .iter()
+                    .find(|p| stem == format!("guitar ({})", p.side.label()))
+                    .map(|p| Mono { samples: p.samples.clone(), rate: guitar.as_ref().map_or(44_100, |g| g.sample_rate) }),
+                stem => Mono::load(&stems.path(stem)).ok(),
+            })
+            .collect();
+        progress(0.9);
+        let audio: Vec<Option<repository::TrackAudio>> = audio
+            .iter()
+            .map(|a| a.as_ref().map(|m| repository::TrackAudio { samples: &m.samples, sample_rate: m.rate }))
+            .collect();
+        repository::write_track_audio(tab_path, &mut meta, &audio);
+        repository::save_metadata(tab_path, &meta)?;
+        progress(1.0);
+        Ok(meta.clone())
+    })();
+    let _ = std::fs::remove_dir_all(&work_dir);
+    result
+}
+
 /// Runs the whole pipeline and saves the result into `request.output_dir`.
 pub fn run(
     request: &Request,
     progress: &mut dyn FnMut(Progress),
     cancel: &AtomicBool,
 ) -> Result<Output, String> {
-    if !request.guitar && !request.bass {
+    if !request.guitar && !request.bass && !(request.others && request.separate) {
         return Err(tr("choose at least one instrument", "escolha pelo menos um instrumento").into());
     }
     let separator = request.separate.then(separation::find_separator).flatten();
@@ -811,9 +1033,14 @@ pub fn run(
         std::process::id(),
         &sha256[..12]
     ));
-    let (guitar_stem, guitar_stereo, bass_stem, drums_audio, separation_name) = match &separator {
+    let lead_model = (separator.is_some() && request.guitar && split_enabled())
+        .then(separation::find_lead_rhythm)
+        .flatten();
+    let (guitar_stem, guitar_stereo, lead_split, bass_stem, drums_audio, other_stems, separation_name) = match &separator {
         Some(separator) => {
             let (base, share) = Stage::Separating.span(true);
+            // The lead/rhythm stage gets the last fifth of the span.
+            let first = if lead_model.is_some() { 0.8 } else { 1.0 };
             let stems = separation::separate(
                 separator,
                 &request.audio_path,
@@ -821,7 +1048,7 @@ pub fn run(
                 &mut |p| {
                     progress(Progress {
                         stage: Stage::Separating,
-                        overall: base + share * p,
+                        overall: base + share * first * p,
                     })
                 },
                 cancel,
@@ -843,16 +1070,63 @@ pub fn run(
             } else {
                 None
             };
+            // Lead and rhythm guitar, when the model is installed. A
+            // failure only costs the split: the guitar stem is still there.
+            let lead_split = match (&lead_model, &guitar_stereo) {
+                (Some(model), Some(guitar)) if !guitar.mono_source => {
+                    let split = separation::split_lead(
+                        model,
+                        &stems.path("guitar"),
+                        &work_dir,
+                        &mut |p| {
+                            progress(Progress {
+                                stage: Stage::Separating,
+                                overall: base + share * (first + (1.0 - first) * p),
+                            })
+                        },
+                        cancel,
+                    );
+                    if cancel.load(Ordering::Relaxed) {
+                        let _ = std::fs::remove_dir_all(&work_dir);
+                        return Err("cancelado".into());
+                    }
+                    match split.and_then(|path| crate::backend::audio_file::decode_file_stereo(&path)) {
+                        Ok(lead) => LeadSplit::new(guitar, lead),
+                        Err(e) => {
+                            log::warn!("lead/rhythm split failed, using the pan split only: {e}");
+                            None
+                        }
+                    }
+                }
+                _ => None,
+            };
             let bass = if request.bass {
                 Some(Mono::load(&stems.path("bass"))?)
             } else {
                 None
             };
             let drums = Mono::load(&stems.path("drums")).ok();
+            // Only stems loud enough to be a part (absent instruments come
+            // out as silence or bleed).
+            let others: Vec<(others::OtherStem, Mono)> = if request.others {
+                others::OtherStem::ALL
+                    .into_iter()
+                    .filter_map(|o| Mono::load(&stems.path(o.stem())).ok().map(|m| (o, m)))
+                    .filter(|(_, m)| {
+                        others::energy_share(&m.samples, &mix.samples) >= others::MIN_ENERGY_SHARE
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
             let _ = std::fs::remove_dir_all(&work_dir);
-            (guitar, guitar_stereo, bass, drums, separator.name())
+            let name = match (&lead_split, &lead_model) {
+                (Some(_), Some(model)) => format!("{} + {}", separator.name(), model.name()),
+                _ => separator.name(),
+            };
+            (guitar, guitar_stereo, lead_split, bass, drums, others, name)
         }
-        None => (None, None, None, None, String::new()),
+        None => (None, None, None, None, None, Vec::new(), String::new()),
     };
     let guitar_audio = request.guitar.then(|| guitar_stem.as_ref().unwrap_or(&mix));
     let bass_audio = request.bass.then(|| bass_stem.as_ref().unwrap_or(&mix));
@@ -868,6 +1142,7 @@ pub fn run(
         Some(audio) => transcribe_guitars(
             audio,
             guitar_stereo.as_ref(),
+            lead_split.as_ref(),
             &guitar_engine,
             separating,
             progress,
@@ -898,12 +1173,37 @@ pub fn run(
         // guitar transcription already explains an octave or more up.
         bass_notes.retain(|n| n.pitch < 48);
     }
-    if guitar_notes.is_empty() && bass_notes.is_empty() {
+    // Piano, other and vocals stems that hold a part.
+    let mut other_parts: Vec<(others::OtherStem, Vec<NoteEstimate>)> = Vec::new();
+    let count = other_stems.len();
+    for (k, (stem, audio)) in other_stems.iter().enumerate() {
+        let mut sub = part_progress(progress, separating, k, count);
+        let (notes, _) = transcribe_stem(
+            audio,
+            &Engine::BasicPitch(stem.note_params()),
+            Stage::Others,
+            separating,
+            &mut sub,
+            cancel,
+        )?;
+        let notes = match stem {
+            others::OtherStem::Vocals => others::monophonic(notes),
+            _ => others::drop_bleed(notes, &[&guitar_notes, &bass_notes]),
+        };
+        if notes.len() >= others::MIN_NOTES {
+            other_parts.push((*stem, notes));
+        }
+    }
+    if guitar_notes.is_empty() && bass_notes.is_empty() && other_parts.is_empty() {
         return Err(tr("no notes were detected in the audio", "nenhuma nota foi detectada no áudio").into());
     }
 
     report(progress, Stage::Saving, 0.0);
-    let all: Vec<&NoteEstimate> = guitar_notes.iter().chain(&bass_notes).collect();
+    let all: Vec<&NoteEstimate> = guitar_notes
+        .iter()
+        .chain(&bass_notes)
+        .chain(other_parts.iter().flat_map(|(_, n)| n))
+        .collect();
     let first = all.iter().map(|n| n.start).fold(f64::MAX, f64::min);
     let last = all.iter().map(|n| n.end).fold(0.0, f64::max);
     let (times, bar_beats) =
@@ -913,6 +1213,8 @@ pub fn run(
 
     let mut tracks = Vec::new();
     let mut infos = Vec::new();
+    // Each track's isolated audio (with separation), saved with the tab.
+    let mut track_audio: Vec<Option<&Mono>> = Vec::new();
     let stem_name = |stem: &str| {
         if separating {
             stem.to_string()
@@ -920,7 +1222,7 @@ pub fn run(
             "mix".to_string()
         }
     };
-    let several = guitar_parts.len() > 1;
+    let names = guitar_track_names(&guitar_parts);
     let fingering_model = match request.fingering {
         fingering_net::Fingering::Learned => fingering_net::find_model(),
         fingering_net::Fingering::Viterbi => None,
@@ -933,12 +1235,8 @@ pub fn run(
             continue;
         }
         let mut spec = arrange::guitar_spec(&part.notes);
-        if several {
-            spec.name = match k {
-                0 => "Guitarra base (IA)".into(),
-                1 => "Guitarra solo (IA)".into(),
-                k => format!("Guitarra {} (IA)", k + 1),
-            };
+        if let Some(name) = &names[k] {
+            spec.name = name.clone();
         }
         let quantized = arrange::quantize(
             &part.notes,
@@ -954,9 +1252,11 @@ pub fn run(
         }
         let notes = frets.iter().map(Vec::len).sum();
         tracks.push(arrange::build_track(&spec, &quantized, &frets, &grid));
-        let stem = match part.side {
-            Some(side) => format!("{} ({})", stem_name("guitar"), side.label()),
-            None => stem_name("guitar"),
+        let stem = match (part.lead, part.side) {
+            (true, _) => format!("{} (solo)", stem_name("guitar")),
+            (false, Some(side)) => format!("{} ({})", stem_name("guitar"), side.label()),
+            (false, None) if lead_split.is_some() => format!("{} (base)", stem_name("guitar")),
+            (false, None) => stem_name("guitar"),
         };
         part_tracks.push((k, spec.name.clone()));
         infos.push(TrackInfo {
@@ -964,7 +1264,9 @@ pub fn run(
             stem,
             tuning_name: spec.tuning_name,
             notes,
+            audio: None,
         });
+        track_audio.push(separating.then_some(&part.audio));
     }
     if request.bass && !bass_notes.is_empty() {
         let spec = arrange::bass_spec(&bass_notes);
@@ -978,11 +1280,31 @@ pub fn run(
             stem: stem_name("bass"),
             tuning_name: spec.tuning_name,
             notes,
+            audio: None,
         });
+        track_audio.push(bass_stem.as_ref());
+    }
+    for (stem, notes) in &other_parts {
+        let spec = match stem {
+            others::OtherStem::Vocals => arrange::voice_spec(),
+            _ => arrange::keys_spec(stem.track_name(), stem.program()),
+        };
+        let quantized = arrange::quantize(notes, &[], &grid, spec.max_notes, &quantize_params);
+        let frets = arrange::fret_unfretted(&quantized.events, &spec);
+        let count = frets.iter().map(Vec::len).sum();
+        tracks.push(arrange::build_track(&spec, &quantized, &frets, &grid));
+        infos.push(TrackInfo {
+            name: spec.name,
+            stem: stem.stem().to_string(),
+            tuning_name: spec.tuning_name,
+            notes: count,
+            audio: None,
+        });
+        track_audio.push(other_stems.iter().find(|(s, _)| s == stem).map(|(_, audio)| audio));
     }
     let score = arrange::build_score(&request.title, &request.artist, &grid, tracks);
 
-    let metadata = TabMetadata {
+    let mut metadata = TabMetadata {
         version: METADATA_VERSION,
         title: request.title.clone(),
         artist: request.artist.clone(),
@@ -1010,7 +1332,7 @@ pub fn run(
             if request.guitar {
                 engines.push(guitar_engine.name());
             }
-            if request.bass && !engines.contains(&bass_engine.name()) {
+            if (request.bass || !other_parts.is_empty()) && !engines.contains(&bass_engine.name()) {
                 engines.push(bass_engine.name());
             }
             let techniques = if request.guitar && techniques_enabled() {
@@ -1035,7 +1357,11 @@ pub fn run(
         bar_audio_secs: grid.bar_starts(),
         spotify_track_id: request.spotify_track_id.clone(),
     };
-    let tab_path = repository::save(&request.output_dir, &score, &metadata)?;
+    let audio: Vec<Option<repository::TrackAudio>> = track_audio
+        .iter()
+        .map(|a| a.map(|m| repository::TrackAudio { samples: &m.samples, sample_rate: m.rate }))
+        .collect();
+    let tab_path = repository::save_with_audio(&request.output_dir, &score, &mut metadata, &audio)?;
     report(progress, Stage::Saving, 1.0);
     let mut tone_presets = Vec::new();
     if request.tone && separating {
@@ -1076,6 +1402,43 @@ pub fn run(
             .unwrap_or_default(),
         tone_presets,
     })
+}
+
+/// Track names of the guitar parts (`None`: the single guitar keeps
+/// [`arrange::guitar_spec`]'s name). Without a lead stem, the most chorded
+/// part is the rhythm guitar and the next the solo, as the parts come
+/// sorted; with one, the lead part is the solo and every other part a
+/// rhythm guitar. Stored in the tab: never translated.
+fn guitar_track_names(parts: &[GuitarPart]) -> Vec<Option<String>> {
+    if parts.len() <= 1 {
+        return vec![None; parts.len()];
+    }
+    if parts.iter().any(|p| p.lead) {
+        let mut rhythm = 0;
+        return parts
+            .iter()
+            .map(|p| {
+                Some(if p.lead {
+                    "Guitarra solo (IA)".to_string()
+                } else {
+                    rhythm += 1;
+                    match rhythm {
+                        1 => "Guitarra base (IA)".to_string(),
+                        k => format!("Guitarra base {k} (IA)"),
+                    }
+                })
+            })
+            .collect();
+    }
+    (0..parts.len())
+        .map(|k| {
+            Some(match k {
+                0 => "Guitarra base (IA)".into(),
+                1 => "Guitarra solo (IA)".into(),
+                k => format!("Guitarra {} (IA)", k + 1),
+            })
+        })
+        .collect()
 }
 
 /// Strings and frets of one guitar part: the learned tagger at `model`
@@ -1166,8 +1529,10 @@ mod tests {
             let (tone, tone_share) = Stage::Tone.span(separating);
             assert!((save + save_share - tone).abs() < 1e-6);
             assert!((tone + tone_share - 1.0).abs() < 1e-6);
+            let (ob, os) = Stage::Others.span(separating);
+            assert!((ob + os - save).abs() < 1e-6);
             let (base, share) = Stage::Bass.span(separating);
-            assert!((base + share - save).abs() < 1e-6);
+            assert!((base + share - ob).abs() < 1e-6);
             let (tb, ts) = Stage::Techniques.span(separating);
             assert!((tb + ts - base).abs() < 1e-6);
             let (gb, gs) = Stage::Guitar.span(separating);
@@ -1233,6 +1598,7 @@ mod tests {
             guitar_colour: None,
             guitar: true,
             bass: false,
+            others: false,
             output_dir: dir.join("repo"),
             spotify_track_id: Some("abc".into()),
             youtube_video_id: None,

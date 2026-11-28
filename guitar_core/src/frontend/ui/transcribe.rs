@@ -104,6 +104,8 @@ pub struct TranscribePanel {
     separate: bool,
     guitar: bool,
     bass: bool,
+    /// Piano, strings/synth and vocal tracks (with separation).
+    others: bool,
     spotify_track_id: Option<String>,
     /// Expected song length (e.g. from Spotify), to pick the right video.
     duration_hint: Option<f64>,
@@ -271,6 +273,7 @@ impl TranscribePanel {
             separate: true,
             guitar: true,
             bass: true,
+            others: true,
             spotify_track_id: None,
             duration_hint: None,
             separator: None,
@@ -562,7 +565,8 @@ impl TranscribePanel {
             Source::File => self.audio_path.is_some(),
             Source::YouTube => self.ytdlp.is_some() && self.selected.is_some(),
         };
-        source_ok && (self.guitar || self.bass)
+        let separating = self.separate && self.separator.is_some();
+        source_ok && (self.guitar || self.bass || (self.others && separating))
     }
 
     fn start(&mut self, settings: &AppSettings) {
@@ -603,6 +607,7 @@ impl TranscribePanel {
             guitar_colour: settings.tone_guitar.as_ref().map(|g| g.colour.clone()),
             guitar: self.guitar,
             bass: self.bass,
+            others: self.others && self.separate && self.separator.is_some(),
             output_dir,
             spotify_track_id: self.spotify_track_id.clone(),
             youtube_video_id: None,
@@ -738,6 +743,13 @@ impl TranscribePanel {
             ui.horizontal_wrapped(|ui| {
                 ui.checkbox(&mut self.guitar, tr("Guitar", "Guitarra"));
                 ui.checkbox(&mut self.bass, tr("Bass", "Baixo"));
+                ui.add_enabled_ui(self.separate && self.separator.is_some(), |ui| {
+                    ui.checkbox(&mut self.others, tr("Keys, strings and vocals", "Teclados, cordas e voz"))
+                        .on_hover_text(tr(
+                            "Tracks for the separated piano, other instruments and vocal melody, when the song has them. Needs separation.",
+                            "Faixas para o piano, outros instrumentos e a melodia da voz separados, quando a música tem. Precisa da separação.",
+                        ));
+                });
                 ui.separator();
                 let label = match &self.separator {
                     Some(separator) => trf!("Separate instruments ({})", "Separar instrumentos ({})", separator.label()),

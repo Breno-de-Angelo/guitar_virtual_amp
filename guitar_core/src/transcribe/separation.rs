@@ -14,6 +14,14 @@
 //!
 //! `GVA_SEPARATOR=demucs|bs-roformer` forces one of them (no separation
 //! when that one isn't installed).
+//!
+//! A second stage splits the guitar stem into lead and rhythm guitar
+//! ([`LeadRhythm`], `scripts/install_lead_rhythm.sh`): a Mel-Band RoFormer
+//! trained on lead vs rhythm guitar (listra92's checkpoint, no stated
+//! license: local use only, never bundled), run through the same MSST
+//! environment. Pan can't tell a solo from the rhythm guitar under it when
+//! both sit in the middle of the mix; this model hears the difference.
+//! `GVA_LEAD_RHYTHM=0` turns it off.
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -80,20 +88,27 @@ pub struct Roformer {
 }
 
 impl Roformer {
-    /// The install under `tools` (`msst-venv/` and
-    /// `models/bs_roformer_sw/`), when every file is there.
-    pub fn in_tools(tools: &Path) -> Option<Self> {
+    /// Python, runner script and MSST source folder of the `msst-venv`
+    /// install under `tools` (they may not exist).
+    fn in_tools_code(tools: &Path) -> (PathBuf, PathBuf, PathBuf) {
         let venv = tools.join("msst-venv");
-        let models = tools.join("models").join("bs_roformer_sw");
         let python = if cfg!(windows) {
             venv.join("Scripts").join("python.exe")
         } else {
             venv.join("bin").join("python")
         };
+        (python, venv.join("separate_msst.py"), venv.join("src").join("msst"))
+    }
+
+    /// The install under `tools` (`msst-venv/` and
+    /// `models/bs_roformer_sw/`), when every file is there.
+    pub fn in_tools(tools: &Path) -> Option<Self> {
+        let (python, runner, msst) = Self::in_tools_code(tools);
+        let models = tools.join("models").join("bs_roformer_sw");
         let found = Self {
             python,
-            runner: venv.join("separate_msst.py"),
-            msst: venv.join("src").join("msst"),
+            runner,
+            msst,
             config: models.join(ROFORMER_CONFIG),
             checkpoint: models.join(ROFORMER_CHECKPOINT),
         };
@@ -109,6 +124,60 @@ impl Roformer {
 /// BS-RoFormer SW, when installed in the app's tools folder.
 pub fn find_bs_roformer() -> Option<Roformer> {
     Roformer::in_tools(&tools_dir()?)
+}
+
+/// Folder of the lead/rhythm guitar model under `tools/models`.
+pub const LEAD_RHYTHM_DIR: &str = "lead_rhythm";
+const LEAD_RHYTHM_CHECKPOINT: &str = "mbr_lead_rhythm_guitar_listra92.ckpt";
+const LEAD_RHYTHM_CONFIG: &str = "mbr_lead_rhythm_guitar_listra92_config.yaml";
+/// Stem the lead/rhythm model writes (its only target; the rhythm guitar
+/// is the guitar stem minus it).
+pub const LEAD_STEM: &str = "Lead";
+
+/// The lead/rhythm guitar model (`scripts/install_lead_rhythm.sh`): a
+/// Mel-Band RoFormer run by the BS-RoFormer install's Python and MSST code.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LeadRhythm {
+    pub python: PathBuf,
+    pub runner: PathBuf,
+    pub msst: PathBuf,
+    pub config: PathBuf,
+    pub checkpoint: PathBuf,
+}
+
+impl LeadRhythm {
+    /// The install under `tools` (`msst-venv/` and `models/lead_rhythm/`),
+    /// when every file is there.
+    pub fn in_tools(tools: &Path) -> Option<Self> {
+        let msst = Roformer::in_tools_code(tools);
+        let models = tools.join("models").join(LEAD_RHYTHM_DIR);
+        let found = Self {
+            python: msst.0,
+            runner: msst.1,
+            msst: msst.2,
+            config: models.join(LEAD_RHYTHM_CONFIG),
+            checkpoint: models.join(LEAD_RHYTHM_CHECKPOINT),
+        };
+        let complete = found.python.is_file()
+            && found.runner.is_file()
+            && found.msst.join("utils").join("model_utils.py").is_file()
+            && found.config.is_file()
+            && found.checkpoint.is_file();
+        complete.then_some(found)
+    }
+
+    /// Recorded in the tab's metadata.
+    pub fn name(&self) -> &'static str {
+        "lead/rhythm mel-band roformer listra92 (msst)"
+    }
+}
+
+/// The lead/rhythm model when installed, unless `GVA_LEAD_RHYTHM=0`.
+pub fn find_lead_rhythm() -> Option<LeadRhythm> {
+    if std::env::var("GVA_LEAD_RHYTHM").is_ok_and(|v| v == "0") {
+        return None;
+    }
+    LeadRhythm::in_tools(&tools_dir()?)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -257,6 +326,78 @@ pub fn separate(
     }
     progress(1.0);
     Ok(stems)
+}
+
+/// Splits the guitar stem `guitar` (any rate; resampled to 44.1 kHz) with
+/// the lead/rhythm model into `work_dir`. Returns the lead guitar file
+/// (stereo, 44.1 kHz); the rhythm guitar is `guitar` minus it. Retries on
+/// the CPU when the GPU runs out of memory, like [`separate`].
+pub fn split_lead(
+    model: &LeadRhythm,
+    guitar: &Path,
+    work_dir: &Path,
+    progress: &mut dyn FnMut(f32),
+    cancel: &AtomicBool,
+) -> Result<PathBuf, String> {
+    const LABEL: &str = "lead/rhythm";
+    let out_dir = work_dir.join(LEAD_RHYTHM_DIR);
+    std::fs::create_dir_all(&out_dir)
+        .map_err(|e| trf!("couldn't create {}: {e}", "não foi possível criar {}: {e}", out_dir.display()))?;
+    let input = work_dir.join("guitar_44k.wav");
+    write_stereo_wav(guitar, &input, ROFORMER_RATE)?;
+    check_cancel(cancel)?;
+    let mut shown = 0.0f32;
+    let mut report = |p: f32| {
+        if p > shown {
+            shown = p;
+            progress(p);
+        }
+    };
+    let command = |device| lead_rhythm_command(model, &input, &out_dir, device);
+    match run_tool(command(None), LABEL, &mut report, cancel) {
+        Err(log) if is_gpu_out_of_memory(&log) => {
+            log::warn!("{LABEL}: GPU out of memory, separating on the CPU");
+            run_tool(command(Some("cpu")), LABEL, &mut |p| report(p), cancel)
+                .map_err(|log| failure(LABEL, &log))?
+        }
+        Err(log) if log == CANCELLED => return Err(CANCELLED.into()),
+        Err(log) => return Err(failure(LABEL, &log)),
+        Ok(()) => {}
+    }
+    let lead = out_dir.join(format!("{LEAD_STEM}.wav"));
+    if !lead.is_file() {
+        return Err(trf!(
+            "{LABEL} didn't produce {}",
+            "o {LABEL} não gerou {}",
+            lead.display()
+        ));
+    }
+    progress(1.0);
+    Ok(lead)
+}
+
+fn lead_rhythm_command(
+    model: &LeadRhythm,
+    input: &Path,
+    out_dir: &Path,
+    device: Option<&str>,
+) -> Command {
+    let mut command = Command::new(&model.python);
+    command
+        .arg(&model.runner)
+        .arg("--msst")
+        .arg(&model.msst)
+        .arg("--model-type")
+        .arg("mel_band_roformer")
+        .arg("--config")
+        .arg(&model.config)
+        .arg("--checkpoint")
+        .arg(&model.checkpoint);
+    if let Some(device) = device {
+        command.arg("--device").arg(device);
+    }
+    command.arg(input).arg(out_dir);
+    command
 }
 
 fn check_cancel(cancel: &AtomicBool) -> Result<(), String> {
@@ -514,6 +655,38 @@ mod tests {
         assert_eq!(r.name(), "bs-roformer sw (msst)");
         assert_ne!(d.stem_dir(), r.stem_dir());
         assert_eq!((d.label(), r.label()), ("Demucs", "BS-RoFormer"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn finds_the_lead_rhythm_model_only_with_the_msst_code() {
+        let tools = std::env::temp_dir().join(format!("gva_lr_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tools);
+        let r = roformer_at(&tools);
+        let models = tools.join("models").join(LEAD_RHYTHM_DIR);
+        let files = [
+            r.python.clone(),
+            r.runner.clone(),
+            r.msst.join("utils/model_utils.py"),
+            models.join(LEAD_RHYTHM_CONFIG),
+            models.join(LEAD_RHYTHM_CHECKPOINT),
+        ];
+        for (k, file) in files.iter().enumerate() {
+            assert_eq!(LeadRhythm::in_tools(&tools), None, "found with {k} files");
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, b"").unwrap();
+        }
+        let found = LeadRhythm::in_tools(&tools).unwrap();
+        let command = lead_rhythm_command(&found, Path::new("/w/g.wav"), Path::new("/w/lr"), None);
+        let args: Vec<String> = command
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(args.windows(2).any(|w| w == ["--model-type", "mel_band_roformer"]));
+        assert_eq!(&args[args.len() - 2..], ["/w/g.wav", "/w/lr"]);
+        // BS-RoFormer itself isn't needed for this stage.
+        assert_eq!(Roformer::in_tools(&tools), None);
+        let _ = std::fs::remove_dir_all(&tools);
     }
 
     #[test]

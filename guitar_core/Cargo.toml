@@ -33,6 +33,7 @@ tract-onnx = "0.23"
 # The OS language, for the default UI language (`shared::i18n`).
 sys-locale = "0.3"
 symphonia = { version = "0.5", default-features = false, features = ["mp3", "ogg", "vorbis", "flac", "wav", "pcm", "isomp4", "aac"] }
+flacenc = "0.5"
 
 # rfd has no Android backend at all (it only supports desktop/web toolkits),
 # so it must not be built for the Android target or `cargo apk build` fails

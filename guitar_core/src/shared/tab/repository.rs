@@ -53,6 +53,71 @@ pub struct TrackInfo {
     pub stem: String,
     pub tuning_name: String,
     pub notes: usize,
+    /// The instrument isolated from the recording: a file in the tab's
+    /// [`track_audio_dir`] (`None` for tabs made without separation, or
+    /// before the app kept them).
+    pub audio: Option<String>,
+}
+
+/// One track's isolated audio, to save with the tab (mono).
+pub struct TrackAudio<'a> {
+    pub samples: &'a [f32],
+    pub sample_rate: u32,
+}
+
+/// Folder of a tab's isolated tracks: `Song.gp5` -> `Song.tracks/`.
+pub fn track_audio_dir(tab_path: &Path) -> PathBuf {
+    tab_path.with_extension("tracks")
+}
+
+/// Where track `info`'s isolated audio is, when it was saved and is there.
+pub fn track_audio_path(tab_path: &Path, info: &TrackInfo) -> Option<PathBuf> {
+    let name = info.audio.as_deref()?;
+    // Only a plain file name: the sidecar is user-editable.
+    if Path::new(name).file_name()? != std::ffi::OsStr::new(name) {
+        return None;
+    }
+    Some(track_audio_dir(tab_path).join(name)).filter(|p| p.is_file())
+}
+
+/// Writes the isolated tracks of the tab at `tab_path` (`audio[i]` for
+/// track `i`, `None` to skip) into a fresh [`track_audio_dir`], replacing
+/// what was there, and records them in `meta.tracks`. A track that fails
+/// to save is left without audio (logged).
+pub fn write_track_audio(tab_path: &Path, meta: &mut TabMetadata, audio: &[Option<TrackAudio>]) {
+    let dir = track_audio_dir(tab_path);
+    let temp = dir.with_extension("tracks.part");
+    let _ = std::fs::remove_dir_all(&temp);
+    if let Err(e) = std::fs::create_dir_all(&temp) {
+        log::warn!("couldn't create {}: {e}", temp.display());
+        return;
+    }
+    for (i, info) in meta.tracks.iter_mut().enumerate() {
+        info.audio = None;
+        let Some(Some(track)) = audio.get(i) else { continue };
+        let name = format!("track{}.flac", i + 1);
+        match crate::backend::audio_file::write_flac_mono(&temp.join(&name), track.samples, track.sample_rate) {
+            Ok(()) => info.audio = Some(name),
+            Err(e) => log::warn!("{e}"),
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    if meta.tracks.iter().all(|t| t.audio.is_none()) {
+        let _ = std::fs::remove_dir_all(&temp);
+    } else if let Err(e) = std::fs::rename(&temp, &dir) {
+        log::warn!("couldn't move {} to {}: {e}", temp.display(), dir.display());
+        meta.tracks.iter_mut().for_each(|t| t.audio = None);
+    }
+}
+
+/// Rewrites a tab's sidecar (e.g. after [`write_track_audio`]).
+pub fn save_metadata(tab_path: &Path, meta: &TabMetadata) -> Result<(), String> {
+    let json = serde_json::to_string_pretty(meta).map_err(|e| e.to_string())?;
+    let path = sidecar_path(tab_path);
+    let temp = path.with_extension("json.part");
+    std::fs::write(&temp, json)
+        .and_then(|()| std::fs::rename(&temp, &path))
+        .map_err(|e| trf!("error saving the metadata: {e}", "erro ao gravar os metadados: {e}"))
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -205,6 +270,12 @@ fn display_stem(meta: &TabMetadata) -> String {
 /// audio file is replaced; a different song with the same name gets a
 /// numbered file. Returns the `.gp5` path.
 pub fn save(dir: &Path, score: &Score, meta: &TabMetadata) -> Result<PathBuf, String> {
+    save_with_audio(dir, score, &mut meta.clone(), &[])
+}
+
+/// [`save`], plus the isolated track audio (see [`write_track_audio`]);
+/// `meta.tracks[i].audio` comes back set for the tracks saved.
+pub fn save_with_audio(dir: &Path, score: &Score, meta: &mut TabMetadata, audio: &[Option<TrackAudio>]) -> Result<PathBuf, String> {
     std::fs::create_dir_all(dir)
         .map_err(|e| trf!("couldn't create {}: {e}", "não foi possível criar {}: {e}", dir.display()))?;
     let bytes = score_to_gp5(score)?;
@@ -223,12 +294,12 @@ pub fn save(dir: &Path, score: &Score, meta: &TabMetadata) -> Result<PathBuf, St
             candidate
         }
     };
-    let json = serde_json::to_string_pretty(meta).map_err(|e| e.to_string())?;
     let temp = path.with_extension("gp5.part");
     std::fs::write(&temp, bytes).map_err(|e| trf!("error saving the tab: {e}", "erro ao gravar a tab: {e}"))?;
     std::fs::rename(&temp, &path).map_err(|e| trf!("error saving the tab: {e}", "erro ao gravar a tab: {e}"))?;
-    std::fs::write(sidecar_path(&path), json)
-        .map_err(|e| trf!("error saving the metadata: {e}", "erro ao gravar os metadados: {e}"))?;
+    // Replaces the old tab's tracks (or removes them when there are none).
+    write_track_audio(&path, meta, audio);
+    save_metadata(&path, meta)?;
     Ok(path)
 }
 
@@ -278,6 +349,34 @@ mod tests {
             }],
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn isolated_tracks_are_saved_next_to_the_tab_and_replaced_with_it() {
+        let dir = std::env::temp_dir().join(format!("gva_repo_tracks_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut m = meta("tracks");
+        m.tracks = vec![TrackInfo { name: "Guitarra (IA)".into(), stem: "guitar".into(), ..Default::default() }, TrackInfo::default()];
+        let tone: Vec<f32> = (0..3 * 44_100).map(|i| (i as f32 * 0.05).sin() * 0.5).collect();
+        let audio = [Some(TrackAudio { samples: &tone, sample_rate: 44_100 }), None];
+        let path = save_with_audio(&dir, &score(), &mut m, &audio).unwrap();
+        assert_eq!(m.tracks[0].audio.as_deref(), Some("track1.flac"));
+        assert_eq!(m.tracks[1].audio, None);
+        // The sidecar points at it, and it decodes back (16-bit).
+        let back = load_metadata(&path).unwrap();
+        let file = track_audio_path(&path, &back.tracks[0]).expect("saved");
+        assert_eq!(file.parent(), Some(track_audio_dir(&path).as_path()));
+        let decoded = crate::backend::audio_file::decode_file(&file).unwrap();
+        assert_eq!((decoded.sample_rate, decoded.samples.len()), (44_100, tone.len()));
+        assert!(decoded.samples.iter().zip(&tone).all(|(a, b)| (a - b).abs() < 1e-3));
+        // A name pointing outside the folder is refused.
+        let outside = TrackInfo { audio: Some("../Song.gp5".into()), ..Default::default() };
+        assert_eq!(track_audio_path(&path, &outside), None);
+        // Saving the same recording again without audio drops the old tracks.
+        let again = save(&dir, &score(), &meta("tracks")).unwrap();
+        assert_eq!(again, path);
+        assert!(!track_audio_dir(&path).exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn meta(hash: &str) -> TabMetadata {

@@ -79,6 +79,65 @@ pub fn bass_spec(notes: &[NoteEstimate]) -> InstrumentSpec {
     }
 }
 
+/// A keyboard-like part (piano, strings, synths) written as tab: seven
+/// "strings" a fifth apart from C2 with 24 frets reach C2..C8 and fit any
+/// voicing of up to seven notes. Frets carry no hand model: place notes
+/// with [`fret_unfretted`]. `name` must be one `guess_program` (tab import)
+/// maps to the right sound, since GP5 tracks are re-read by name.
+pub fn keys_spec(name: &str, program: u8) -> InstrumentSpec {
+    InstrumentSpec {
+        name: name.into(),
+        tuning: vec![78, 71, 64, 57, 50, 43, 36],
+        tuning_name: "7 cordas em quintas (C)".into(),
+        max_fret: 24,
+        max_notes: 7,
+        program,
+        fingering_prior: false,
+    }
+}
+
+/// The vocal melody, one note at a time, on a standard-tuned guitar neck
+/// (E2..E6 covers sung ranges).
+pub fn voice_spec() -> InstrumentSpec {
+    InstrumentSpec {
+        name: "Voz (IA)".into(),
+        tuning: vec![64, 59, 55, 50, 45, 40],
+        tuning_name: "E padrão".into(),
+        max_fret: 24,
+        max_notes: 1,
+        program: 53,
+        fingering_prior: false,
+    }
+}
+
+/// Strings and frets for parts nobody fingers on a neck ([`keys_spec`],
+/// [`voice_spec`]): from the highest pitch down, every note goes on the
+/// highest free string that reaches it (lowest fret). Pitches reachable
+/// from a string form one contiguous run of strings, so this greedy
+/// placement keeps every note some placement could keep; the rest are
+/// dropped.
+pub fn fret_unfretted(events: &[GridEvent], spec: &InstrumentSpec) -> Vec<Vec<FrettedNote>> {
+    events
+        .iter()
+        .map(|e| {
+            let mut pitches = e.pitches.clone();
+            pitches.sort_by(|a, b| b.0.cmp(&a.0));
+            let mut used = vec![false; spec.tuning.len()];
+            let mut out = Vec::with_capacity(pitches.len());
+            for (pitch, amplitude) in pitches {
+                let free = spec.tuning.iter().enumerate().find(|(s, open)| {
+                    !used[*s] && **open <= pitch && (pitch - **open) as i16 <= spec.max_fret
+                });
+                if let Some((s, open)) = free {
+                    used[s] = true;
+                    out.push((pitch, s as u8 + 1, (pitch - open) as i16, amplitude));
+                }
+            }
+            out
+        })
+        .collect()
+}
+
 /// Beat times of the tab, index 0 being the first downbeat, and the
 /// number of beats of every bar (the meter may change from bar to bar).
 /// `times` has `sum(bar_beats) + 1` entries: the last one closes the last

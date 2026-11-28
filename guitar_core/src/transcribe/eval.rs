@@ -474,6 +474,7 @@ fn eval_guitarset() {
             guitar_colour: None,
             guitar: true,
             bass: false,
+            others: false,
             output_dir: work.join("repo"),
             spotify_track_id: None,
             youtube_video_id: None,
@@ -663,6 +664,7 @@ fn eval_transcription() {
             guitar_colour: None,
                 guitar: true,
                 bass: false,
+                others: false,
                 output_dir: work.join("repo"),
                 spotify_track_id: None,
                 youtube_video_id: None,
@@ -1043,6 +1045,7 @@ fn eval_real() {
             guitar_colour: None,
             guitar: true,
             bass: false,
+            others: false,
             output_dir: work.join("repo"),
             spotify_track_id: None,
             youtube_video_id: None,
@@ -1190,8 +1193,9 @@ fn write_stereo_wav(path: &Path, left: &[f32], right: &[f32], rate: u32) {
 
 /// Two guitars in one stereo mix, from GuitarSet: a player's comping
 /// (rhythm) and solo (lead) takes of the same song, at equal loudness,
-/// either on opposite sides ("L/R") or rhythm left and lead in the middle
-/// ("L/C"); plus one guitar that must stay one track: the solo panned
+/// either on opposite sides ("L/R"), rhythm left and lead in the middle
+/// ("L/C"), or both in the middle ("C/C": only the lead/rhythm model can
+/// split those); plus one guitar that must stay one track: the solo panned
 /// halfway left ("1 lado"), and in the middle with a 300 ms echo on the
 /// right ("1 eco"). Reports how many guitar tracks come out and, for each
 /// true part, the F1 of the best-matching track. Runs through Demucs, like a
@@ -1234,7 +1238,7 @@ fn eval_guitar_pairs() {
     }
     // Per layout: (name, tracks out, rhythm F1s, lead F1s).
     type Layout<'a> = (&'a str, Vec<usize>, Vec<f64>, Vec<f64>);
-    let mut results: Vec<Layout> = ["L/R", "L/C", "1 lado", "1 eco"]
+    let mut results: Vec<Layout> = ["L/R", "L/C", "C/C", "1 lado", "1 eco"]
         .into_iter()
         .map(|l| (l, vec![], vec![], vec![]))
         .collect();
@@ -1274,6 +1278,10 @@ fn eval_guitar_pairs() {
                     (0..n).map(|i| rhythm[i] + 0.707 * lead[i]).collect(),
                     (0..n).map(|i| 0.707 * lead[i]).collect(),
                 ),
+                "C/C" => {
+                    let both: Vec<f32> = (0..n).map(|i| 0.707 * (rhythm[i] + lead[i])).collect();
+                    (both.clone(), both)
+                }
                 "1 lado" => (
                     (0..n).map(|i| 0.9 * lead[i]).collect(),
                     (0..n).map(|i| 0.4 * lead[i]).collect(),
@@ -1301,6 +1309,7 @@ fn eval_guitar_pairs() {
             guitar_colour: None,
                 guitar: true,
                 bass: false,
+                others: false,
                 output_dir: work.join("repo"),
                 spotify_track_id: None,
                 youtube_video_id: None,
@@ -1355,6 +1364,179 @@ fn eval_guitar_pairs() {
             tracks_out.len(),
             median(rhythm_f1s),
             median(lead_f1s)
+        );
+    }
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+/// Real songs with several guitars: MoisesDB (`scripts/train/prepare_moisesdb.py`
+/// in `GVA_MOISES`), the songs where 2+ guitar tracks each have 15% of the
+/// window's guitar energy. The mix goes through the whole pipeline (separation,
+/// pan split, the lead/rhythm model when installed; `GVA_LEAD_RHYTHM=0` for
+/// the pan split alone); each isolated guitar track is transcribed by the same
+/// guitar model as its reference (MoisesDB has no note labels), and tracks
+/// that play the same notes (double-tracking) are one part. Scores, per song,
+/// the F1 of every part with the track assigned to it (one track per part,
+/// best total), so a missing track scores 0 for its part. "lead + rhythm"
+/// songs have one part playing mostly single notes (chords < 35%) and one
+/// mostly chords (> 60%). `GVA_EVAL_SONGS=even|odd` takes every other song
+/// (tune on one half, report the other), `GVA_EVAL_LIMIT` caps the count.
+#[test]
+#[ignore]
+fn eval_guitar_split() {
+    let Ok(root) = std::env::var("GVA_MOISES") else {
+        eprintln!("set GVA_MOISES");
+        return;
+    };
+    let root = PathBuf::from(root);
+    let limit: usize = std::env::var("GVA_EVAL_LIMIT")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(usize::MAX);
+    let half = std::env::var("GVA_EVAL_SONGS").ok();
+    let songs: Vec<serde_json::Value> = std::fs::read_to_string(root.join("songs.jsonl"))
+        .unwrap()
+        .lines()
+        .filter_map(|l| serde_json::from_str(l).ok())
+        .collect();
+    let work = std::env::temp_dir().join(format!("gva_eval_split_{}", std::process::id()));
+    std::fs::create_dir_all(&work).unwrap();
+    let engine = super::guitar_engine(eval_guitar_model());
+    let as_tab = |notes: &[super::NoteEstimate]| -> Vec<(f64, u8, u8, i16)> {
+        notes.iter().map(|n| (n.start, n.pitch, 0, 0)).collect()
+    };
+    let chord_share = |notes: &[super::NoteEstimate]| super::chord_share(notes);
+    // (lead + rhythm song, per-part F1s, tracks out, parts)
+    let mut rows: Vec<(bool, Vec<f64>, usize, usize)> = Vec::new();
+    let mut multi = 0usize;
+    for song in &songs {
+        let id = song["song"].as_str().unwrap_or_default();
+        let guitars = song["guitars"].as_array().cloned().unwrap_or_default();
+        let parts: Vec<usize> = (0..guitars.len())
+            .filter(|&j| guitars[j]["share"].as_f64().unwrap_or(0.0) >= 0.15)
+            .filter(|&j| root.join("audio").join(format!("{id}__g{j}.flac")).is_file())
+            .collect();
+        if parts.len() < 2 {
+            continue;
+        }
+        multi += 1;
+        let pick = match half.as_deref() {
+            Some("even") => multi % 2 == 1,
+            Some("odd") => multi % 2 == 0,
+            _ => true,
+        };
+        if !pick || rows.len() >= limit {
+            continue;
+        }
+        // References: each isolated guitar, same-note tracks merged.
+        let mut refs: Vec<Vec<super::NoteEstimate>> = Vec::new();
+        for j in parts {
+            let audio = super::Mono::load(&root.join("audio").join(format!("{id}__g{j}.flac"))).unwrap();
+            let (notes, _) = super::transcribe_stem(
+                &audio,
+                &engine,
+                super::Stage::Guitar,
+                false,
+                &mut |_| {},
+                &AtomicBool::new(false),
+            )
+            .unwrap();
+            match refs.iter_mut().find(|r| super::agreement_at(r, &notes, 0.0) >= super::SAME_PART_F1) {
+                Some(r) => {
+                    r.extend(notes);
+                    r.sort_by(|a, b| a.start.total_cmp(&b.start));
+                }
+                None => refs.push(notes),
+            }
+        }
+        if refs.len() < 2 {
+            continue;
+        }
+        let lead_rhythm = refs.iter().any(|r| chord_share(r) < 0.35) && refs.iter().any(|r| chord_share(r) > 0.6);
+        let request = Request {
+            audio_path: root.join("audio").join(format!("{id}__mix.flac")),
+            title: id.to_string(),
+            artist: "moises".into(),
+            separate: true,
+            guitar_model: eval_guitar_model(),
+            fingering: eval_fingering_choice(),
+            tone: false,
+            guitar_colour: None,
+            guitar: true,
+            bass: false,
+            others: false,
+            output_dir: work.join("repo"),
+            spotify_track_id: None,
+            youtube_video_id: None,
+        };
+        let output = match run(&request, &mut |_| {}, &AtomicBool::new(false)) {
+            Ok(o) => o,
+            Err(e) => {
+                eprintln!("{id}: ERRO {e}");
+                continue;
+            }
+        };
+        let tab = load_score_file(&output.tab_path).unwrap();
+        let meta = load_metadata(&output.tab_path).unwrap();
+        let sync = meta.sync_map(&Timeline::build(&tab)).unwrap();
+        let ours: Vec<Vec<_>> = (0..tab.tracks.len())
+            .map(|k| tab_notes(&tab, k, &|t| sync.score_to_audio(t)))
+            .collect();
+        // F1 of every (part, track) pair, then the best one-to-one
+        // assignment (few parts and tracks: try them all).
+        let f1: Vec<Vec<f64>> = refs
+            .iter()
+            .map(|r| ours.iter().map(|o| compare(&as_tab(r), o, 0.08).2).collect())
+            .collect();
+        fn best(f1: &[Vec<f64>], part: usize, used: &mut Vec<bool>) -> (f64, Vec<f64>) {
+            if part == f1.len() {
+                return (0.0, Vec::new());
+            }
+            let (mut top, mut top_v) = {
+                let (s, mut v) = best(f1, part + 1, used);
+                v.insert(0, 0.0);
+                (s, v)
+            };
+            for t in 0..f1[part].len() {
+                if used[t] {
+                    continue;
+                }
+                used[t] = true;
+                let (s, mut v) = best(f1, part + 1, used);
+                used[t] = false;
+                if s + f1[part][t] > top {
+                    v.insert(0, f1[part][t]);
+                    top = s + f1[part][t];
+                    top_v = v;
+                }
+            }
+            (top, top_v)
+        }
+        let (_, per_part) = best(&f1, 0, &mut vec![false; ours.len()]);
+        eprintln!(
+            "{id:.8}: {} parts, {} tracks [{}], F1 por parte {:?}{}",
+            refs.len(),
+            ours.len(),
+            meta.tracks.iter().map(|t| t.stem.as_str()).collect::<Vec<_>>().join(", "),
+            per_part.iter().map(|f| (f * 100.0).round() / 100.0).collect::<Vec<_>>(),
+            if lead_rhythm { " (solo + base)" } else { "" }
+        );
+        rows.push((lead_rhythm, per_part, ours.len(), refs.len()));
+    }
+    for (name, keep) in [
+        ("todas", None),
+        ("solo + base", Some(true)),
+        ("outras", Some(false)),
+    ] {
+        let sel: Vec<_> = rows.iter().filter(|r| keep.is_none_or(|k| r.0 == k)).collect();
+        let n = sel.len().max(1) as f64;
+        let mean = sel.iter().map(|r| r.1.iter().sum::<f64>() / r.1.len() as f64).sum::<f64>() / n;
+        let worst = sel.iter().map(|r| r.1.iter().copied().fold(1.0, f64::min)).sum::<f64>() / n;
+        let right = sel.iter().filter(|r| r.2 == r.3).count();
+        let more = sel.iter().filter(|r| r.2 > r.3).count();
+        eprintln!(
+            "MOISES {name}: {} músicas, F1 por parte {mean:.3} (pior parte {worst:.3}), faixas = partes em {right}, a mais em {more}",
+            sel.len()
         );
     }
     let _ = std::fs::remove_dir_all(&work);
@@ -1462,6 +1644,7 @@ fn eval_manifest() {
             guitar_colour: None,
             guitar: true,
             bass: false,
+            others: false,
             output_dir: work.join("repo"),
             spotify_track_id: None,
             youtube_video_id: None,

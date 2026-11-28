@@ -60,7 +60,9 @@ desktop (Linux, Windows, macOS) and Android.
   artist, plus a factory preset picked from the track's instrument, name, tuning and palm
   muting. It's a starting point, not a copy of the recorded tone.
 - **Automatic tablature** from your own audio files, offline: BS-RoFormer or Demucs separates
-  guitar and bass, guitars on different sides of the stereo mix become separate tracks, a
+  the instruments, an optional lead/rhythm model takes the solo guitar out of the guitar stem,
+  guitars on different sides of the stereo mix become separate tracks, piano, strings/synth
+  and the vocal melody get tracks of their own when the song has them, a
   guitar-trained model (or Basic Pitch) transcribes the notes, the pitch contour marks bends,
   vibrato, slides and hammer-ons, Beat This! finds beats and bars (the meter may change), and
   the app picks rhythms, strings and frets, then saves a Guitar Pro 5 file into a local tab
@@ -206,7 +208,17 @@ download. Everything else runs on your computer:
 3. With separation, the stereo guitar stem is split by pan position (left, center, right). Parts
    that play different things (say, rhythm on the left and lead in the middle) become separate
    guitar tracks; parts that play the same notes (one guitar panned halfway, a double-tracked
-   part, a stereo delay) stay one.
+   part, a stereo delay) stay one. When the lead/rhythm model is installed
+   (`scripts/install_lead_rhythm.sh`), it splits the guitar stem first into the lead guitar
+   (solos, fills) and the rest, so a solo over a rhythm guitar in the same spot of the mix
+   gets its own track ("Guitarra solo"), with its own tone estimate; the rhythm stem is then
+   one track. On 111 MoisesDB songs with two or more guitars, the F1 of each guitar with its
+   track went from 0.34 to 0.42 and the right number of guitar tracks from 35% to 69% of the
+   songs (held-out half).
+   The separator's piano, other (strings, synths, organ) and vocals stems become tracks too
+   when they hold a part (1% of the mix's power and 20 notes, Basic Pitch notes; notes the
+   guitar or bass already has are bleed; the vocal line one note at a time); untick
+   **Teclados, cordas e voz** or pass `--no-others` to leave them out.
 4. Guitar notes come from the guitar transcription model of
    [Riley et al. (GAPS, ISMIR 2024)](https://arxiv.org/abs/2408.08653) (MIT), bass notes (and
    guitar notes when that model isn't installed) from
@@ -234,6 +246,7 @@ failing (YouTube changes often):
 
 ```bash
 scripts/install_bs_roformer.sh            # preferred separator (local use only, see License)
+scripts/install_lead_rhythm.sh            # lead/rhythm guitar split, after BS-RoFormer (local use only)
 scripts/install_demucs.sh                 # and/or Demucs (the fallback)
 scripts/install_ytdlp.sh
 scripts/install_transcription_models.sh   # guitar model + Beat This! (~200 MB)
@@ -352,5 +365,7 @@ License, or (at your option) any later version. See [LICENSE](LICENSE).
 
 Bundled and optional third-party models keep their own licenses: Basic Pitch (Apache-2.0, see
 `guitar_core/assets/models/`), the GAPS guitar model and Beat This! (MIT), Demucs and MSST (MIT).
-The BS-RoFormer SW checkpoint states no license (it comes from a community mirror): it is
-downloaded for local, personal use only and must not be bundled or redistributed.
+The BS-RoFormer SW checkpoint and the lead/rhythm guitar Mel-Band RoFormer (listra92, from the
+noblebarkrr/mvsepless_resources collection) state no license (they come from community
+mirrors): they are downloaded for local, personal use only and must not be bundled or
+redistributed.

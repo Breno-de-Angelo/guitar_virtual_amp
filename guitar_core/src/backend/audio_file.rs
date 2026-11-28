@@ -183,6 +183,28 @@ fn decode_source(
     ))
 }
 
+/// Writes mono `samples` (-1..1) to `path` as 16-bit FLAC: lossless at
+/// about half a WAV's size (isolated instrument tracks of transcribed tabs).
+pub fn write_flac_mono(path: &Path, samples: &[f32], sample_rate: u32) -> Result<(), String> {
+    use flacenc::component::BitRepr;
+    use flacenc::error::Verify;
+    let fail = |e: String| trf!("couldn't write {}: {e}", "não foi possível gravar {}: {e}", path.display());
+    let ints: Vec<i32> = samples.iter().map(|s| (s.clamp(-1.0, 1.0) * 32767.0).round() as i32).collect();
+    let config = flacenc::config::Encoder::default().into_verified().map_err(|e| fail(format!("{e:?}")))?;
+    let source = flacenc::source::MemSource::from_samples(&ints, 1, 16, sample_rate as usize);
+    let mut stream = flacenc::encode_with_fixed_block_size(&config, source, config.block_size).map_err(|e| fail(format!("{e:?}")))?;
+    // flacenc counts the shorter last block in the minimum block size, so
+    // readers (Symphonia) take the stream for a variable-block one and
+    // reject its fixed-block frames. The FLAC spec leaves the last block out.
+    stream
+        .stream_info_mut()
+        .set_block_sizes(config.block_size, config.block_size)
+        .map_err(|e| fail(format!("{e:?}")))?;
+    let mut sink = flacenc::bitsink::ByteSink::new();
+    stream.write(&mut sink).map_err(|e| fail(format!("{e:?}")))?;
+    std::fs::write(path, sink.as_slice()).map_err(|e| fail(e.to_string()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
