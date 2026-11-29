@@ -209,7 +209,7 @@ impl Timeline {
                                 note.fret as i32
                             } else {
                                 let open = track.tuning.get(string - 1).copied().unwrap_or(40) as i32;
-                                open + track.capo + note.fret as i32
+                                open + track.capo + note.semitones()
                             };
                             if !(0..=127).contains(&key) {
                                 continue;

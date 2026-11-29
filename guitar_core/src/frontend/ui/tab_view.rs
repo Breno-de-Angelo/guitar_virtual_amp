@@ -14,7 +14,10 @@ use super::notation::{self, Notation, TieState, STAFF_HEIGHT};
 use crate::frontend::lib::practice::NoteKey;
 use crate::shared::settings::StaffView;
 use crate::shared::tab::chords;
-use crate::shared::tab::model::{MasterBar, Score, ScoreTrack, TabBeat, TabNote, TrackBar, TICKS_PER_QUARTER};
+use crate::shared::tab::model::{
+    bend_label, Bend, Harmonic, MasterBar, Score, ScoreTrack, SlideIn, SlideOut, TabBeat, TabNote, TrackBar,
+    TICKS_PER_QUARTER,
+};
 
 const LINE_SPACING: f32 = 13.0;
 /// Space above the top string for bar numbers, markers and P.M. labels.
@@ -116,16 +119,30 @@ impl TabLayout {
         let notation = view.notation().then(|| notation::prepare(score, track));
         let beat_chords = track_chords(score, track);
         let chord_room = if beat_chords.iter().flatten().any(Option::is_some) { CHORD_ROW } else { 0.0 };
+        // Labels and bend arrows over the tab beyond the one line that
+        // always fits.
+        let label_room = if view.tab() || notation.is_none() {
+            let tallest = track
+                .bars
+                .iter()
+                .filter_map(|b| b.voices.first())
+                .flatten()
+                .map(beat_label_room)
+                .fold(0.0, f32::max);
+            (tallest - LABEL_LINE).max(0.0)
+        } else {
+            0.0
+        };
         let top = ROW_TOP + chord_room;
         let (notation_top, tab_top, row_height) = match &notation {
-            None => (0.0, top, top + strings_height + ROW_BOTTOM),
+            None => (0.0, top + label_room, top + label_room + strings_height + ROW_BOTTOM),
             Some(n) => {
                 // Chord names go above the reach of up stems, not just the notes.
                 let above = if chord_room > 0.0 { n.room_above().max(n.stem_room_above()) } else { n.room_above() };
                 let notation_top = top + above;
                 let notation_bottom = notation_top + STAFF_HEIGHT + n.room_below();
                 if view.tab() {
-                    let tab_top = notation_bottom + STAFF_GAP;
+                    let tab_top = notation_bottom + STAFF_GAP + label_room;
                     (notation_top, tab_top, tab_top + strings_height + BOTTOM_PAD)
                 } else {
                     (notation_top, 0.0, notation_bottom + BOTTOM_PAD)
@@ -312,7 +329,7 @@ fn note_label(note: &TabNote, percussion: bool) -> String {
     let fret = note.fret.to_string();
     if percussion {
         fret
-    } else if note.harmonic {
+    } else if note.harmonic == Some(Harmonic::Natural) {
         format!("<{fret}>")
     } else if note.ghost || note.tie {
         format!("({fret})")
@@ -321,17 +338,134 @@ fn note_label(note: &TabNote, percussion: bool) -> String {
     }
 }
 
-fn note_suffix(note: &TabNote) -> &'static str {
-    if note.bend {
-        "b"
-    } else if note.slide {
-        "/"
-    } else if note.hammer {
-        "h"
+/// Letter after the fret: "h" for a hammer-on, "p" for a pull-off (to a
+/// lower `next_fret`), "~" for vibrato. Bends and slides are drawn.
+fn note_suffix(note: &TabNote, next_fret: Option<i16>) -> &'static str {
+    if note.hammer {
+        if next_fret.is_some_and(|f| f < note.fret) { "p" } else { "h" }
     } else if note.vibrato {
         "~"
     } else {
         ""
+    }
+}
+
+/// The next note on `string` after beat `beat` of `voice`, looking into
+/// the same voice of the next bar too: `(fret, x)` with `x` only when it
+/// is in this bar (its beat's position relative to the bar).
+fn next_on_string(
+    voice: &[TabBeat],
+    beat: usize,
+    string: u8,
+    next_bar: Option<&[TabBeat]>,
+    layout: &BarLayout,
+) -> Option<(i16, Option<f32>)> {
+    let find = |beats: &[TabBeat]| -> Option<(i64, i16)> {
+        beats.iter().find_map(|b| b.notes.iter().find(|n| n.string == string).map(|n| (b.start, n.fret)))
+    };
+    if let Some((start, fret)) = find(&voice[(beat + 1).min(voice.len())..]) {
+        return Some((fret, Some(layout.tick_x(start as f64))));
+    }
+    next_bar.and_then(find).map(|(_, fret)| (fret, None))
+}
+
+/// A small filled arrowhead with its tip at `tip`, pointing up or down.
+fn arrowhead(painter: &egui::Painter, tip: Pos2, up: bool, color: Color32) {
+    let back = if up { 5.0 } else { -5.0 };
+    painter.add(egui::Shape::convex_polygon(
+        vec![tip, pos2(tip.x + 2.8, tip.y + back), pos2(tip.x - 2.8, tip.y + back)],
+        color,
+        Stroke::NONE,
+    ));
+}
+
+/// A bend's arrows, Guitar Pro style: from the right of the fret number
+/// `note`, curving up to `tip_y` with the height written over it, and back
+/// down for a release; a pre-bend goes straight up first. The moves spread
+/// over `width` (to the next beat).
+fn paint_bend(painter: &egui::Painter, bend: &Bend, note: Rect, tip_y: f32, width: f32, color: Color32) {
+    let stroke = Stroke::new(1.0_f32, color);
+    let font = FontId::proportional(9.0);
+    let peak = bend.peak().max(1) as f32;
+    let base_y = note.top() - 1.0;
+    // A held height between 0 and the peak sits in proportion.
+    let level = |q: u8| base_y + (tip_y - base_y) * (q as f32 / peak);
+    let x0 = note.right() + 1.0;
+    let span = (width - note.width() / 2.0 - 4.0).max(12.0);
+    let x_at = |pos: u8| x0 + span * (pos.min(Bend::END) as f32 / Bend::END as f32).max(0.25);
+    let label = |q: u8, at: Pos2| {
+        painter.text(pos2(at.x, at.y - 1.0), Align2::CENTER_BOTTOM, bend_label(q), font.clone(), color);
+    };
+    let pre = bend.prebend();
+    if pre > 0 {
+        let x = note.center().x;
+        let tip = pos2(x, level(pre));
+        painter.line_segment([pos2(x, base_y), tip], stroke);
+        arrowhead(painter, tip, true, color);
+        label(pre, tip);
+    }
+    let mut from = pos2(if pre > 0 { note.center().x } else { x0 }, level(pre));
+    for m in bend.moves() {
+        let up = m.to > m.from;
+        let to = pos2(x_at(m.end).max(from.x + 6.0), level(m.to));
+        // Leaves level, arrives vertical.
+        let curve = egui::epaint::QuadraticBezierShape::from_points_stroke(
+            [from, pos2(to.x, from.y), to],
+            false,
+            Color32::TRANSPARENT,
+            stroke,
+        );
+        painter.add(curve);
+        arrowhead(painter, to, up, color);
+        if up || m.to > 0 {
+            label(m.to, if up { to } else { pos2(to.x, to.y - 6.0) });
+        }
+        from = to;
+    }
+}
+
+/// Slide lines: out of the note towards the next one (rising when the next
+/// fret is higher) or off into nothing, and into it from below or above.
+/// A legato slide also gets a slur over both notes.
+fn paint_slides(painter: &egui::Painter, note: &TabNote, rect: Rect, next: Option<(i16, Option<f32>)>, bar_end: f32, color: Color32) {
+    let stroke = Stroke::new(1.2_f32, color);
+    let y = rect.center().y;
+    if let Some(slide) = note.slide {
+        let (x0, rises, x1) = match slide {
+            SlideOut::Shift | SlideOut::Legato => {
+                let rises = next.is_none_or(|(fret, _)| fret >= note.fret);
+                // Up to the next note's number, or out to the bar's end.
+                let x1 = match next {
+                    Some((_, Some(x))) => x - 6.0,
+                    Some((_, None)) => bar_end - 2.0,
+                    None => rect.right() + 12.0,
+                };
+                (rect.right() + 1.0, rises, x1.max(rect.right() + 6.0))
+            }
+            SlideOut::Down => (rect.right() + 1.0, false, rect.right() + 11.0),
+            SlideOut::Up => (rect.right() + 1.0, true, rect.right() + 11.0),
+        };
+        let (ya, yb) = if rises { (y + 3.0, y - 3.0) } else { (y - 3.0, y + 3.0) };
+        painter.line_segment([pos2(x0, ya), pos2(x1, yb)], stroke);
+        if slide == SlideOut::Legato {
+            let a = pos2(rect.center().x, rect.top() - 1.0);
+            let b = pos2(x1 + 6.0, rect.top() - 1.0);
+            let curve = egui::epaint::QuadraticBezierShape::from_points_stroke(
+                [a, pos2((a.x + b.x) / 2.0, a.y - 7.0), b],
+                false,
+                Color32::TRANSPARENT,
+                Stroke::new(1.0_f32, color),
+            );
+            painter.add(curve);
+        }
+    }
+    if let Some(into) = note.slide_in {
+        let (x0, x1) = (rect.left() - 11.0, rect.left() - 1.0);
+        let (ya, yb) = match into {
+            SlideIn::FromBelow => (y + 4.0, y - 3.0),
+            SlideIn::FromAbove => (y - 4.0, y + 3.0),
+        };
+        painter.line_segment([pos2(x0, ya), pos2(x1, yb)], stroke);
     }
 }
 
@@ -511,16 +645,26 @@ pub fn tab_view(
                 // in the tab view that line is also where P.M. labels go,
                 // so the names move up above the row's tallest label stack.
                 let mut chord_y = header_y + layout.chord_room - 2.0;
-                if labels_y > header_y && labels_y <= chord_y + 1.0 {
-                    let stack = row_bars
-                        .iter()
-                        .filter_map(|b| track.bars.get(b.bar).and_then(|t| t.voices.first()))
-                        .flatten()
-                        .map(|beat| beat.palm_mute as u8 + beat.let_ring as u8)
-                        .max()
-                        .unwrap_or(0);
+                let mut row_beats = Vec::new();
+                for bar_layout in row_bars {
+                    let bar_x = origin.x + bar_layout.x;
+                    let main = track.bars.get(bar_layout.bar).and_then(|b| b.voices.first());
+                    let beats = main.map(Vec::as_slice).unwrap_or(&[]);
+                    for (i, beat) in beats.iter().enumerate() {
+                        let end_x = beats
+                            .get(i + 1)
+                            .map_or(bar_layout.width, |next| bar_layout.tick_x(next.start as f64));
+                        row_beats.push(RowBeat {
+                            beat,
+                            x: bar_x + bar_layout.tick_x(beat.start as f64),
+                            end_x: bar_x + end_x,
+                        });
+                    }
+                }
+                if labels_y > header_y && layout.notation.is_none() {
+                    let stack = row_beats.iter().map(|b| beat_label_room(b.beat)).fold(0.0, f32::max);
                     // Clear of the top fret numbers too.
-                    chord_y = chord_y.min(labels_y - 10.0 * stack as f32 - 6.0);
+                    chord_y = chord_y.min(labels_y - stack - 6.0);
                 }
                 // A name that would run into the one before moves right.
                 let mut chord_end = f32::MIN;
@@ -539,13 +683,8 @@ pub fn tab_view(
                 for bar_layout in row_bars {
                     let bar_x = origin.x + bar_layout.x;
                     paint_bar_header(&painter, &palette, &score.bars[bar_layout.bar], bar_layout, bar_x, header_y);
-                    if let Some(main) = track.bars.get(bar_layout.bar).and_then(|b| b.voices.first()) {
-                        for beat in main {
-                            let bx = bar_x + bar_layout.tick_x(beat.start as f64);
-                            paint_beat_labels(&painter, &palette, beat, bx, labels_y, header_y - 26.0);
-                        }
-                    }
                 }
+                paint_row_labels(&painter, &palette, &row_beats, labels_y, header_y - 26.0);
             }
 
             if let Some((c, bar)) = cursor_bar {
@@ -665,10 +804,19 @@ fn paint_tab_bar(staff: &TabStaff) {
     }
 
     let Some(track_bar): Option<&TrackBar> = track.bars.get(layout.bar) else { return };
+    let bar_end = x + layout.width - BAR_PAD_RIGHT;
     for (voice_index, voice) in track_bar.voices.iter().enumerate() {
         let voice_color = if voice_index == 0 { palette.text } else { palette.dim };
+        let next_bar = track
+            .bars
+            .get(layout.bar + 1)
+            .and_then(|b| b.voices.get(voice_index))
+            .map(Vec::as_slice);
         for (beat_index, beat) in voice.iter().enumerate() {
             let bx = x + layout.tick_x(beat.start as f64);
+            let next_x = voice.get(beat_index + 1).map_or(bar_end, |b| x + layout.tick_x(b.start as f64));
+            // Bend arrows end over the beat's labels.
+            let tip_y = top - 3.0 - LABEL_LINE * beat_labels(beat).len() as f32 - 12.0;
             for (note_index, note) in beat.notes.iter().enumerate() {
                 let key = NoteKey {
                     bar: layout.bar,
@@ -692,9 +840,22 @@ fn paint_tab_bar(staff: &TabStaff) {
                     painter.rect_stroke(rect.expand(1.0), 2.0, Stroke::new(1.0_f32, color), egui::StrokeKind::Outside);
                 }
                 painter.galley(rect.min + vec2(1.0, -1.0), galley, color);
-                let suffix = note_suffix(note);
+                if track.percussion {
+                    continue;
+                }
+                let next = next_on_string(voice, beat_index, note.string, next_bar, layout)
+                    .map(|(fret, nx)| (fret, nx.map(|nx| x + nx)));
+                let suffix = note_suffix(note, next.map(|n| n.0));
+                let mut suffix_width = 0.0;
                 if !suffix.is_empty() {
-                    painter.text(pos2(rect.right() + 1.0, y), Align2::LEFT_CENTER, suffix, small.clone(), palette.dim);
+                    let r = painter.text(pos2(rect.right() + 1.0, y), Align2::LEFT_CENTER, suffix, small.clone(), palette.dim);
+                    suffix_width = r.width() + 1.0;
+                }
+                paint_slides(painter, note, rect, next, bar_end, color);
+                if let Some(bend) = &note.bend {
+                    // The arrow leaves after the "~" of a bend with vibrato.
+                    let from = rect.with_max_x(rect.right() + suffix_width);
+                    paint_bend(painter, bend, from, tip_y, next_x - bx - suffix_width, color);
                 }
             }
         }
@@ -707,19 +868,87 @@ fn paint_tab_bar(staff: &TabStaff) {
     }
 }
 
-/// P.M. / L.R. (stacked up from `labels_y`) and the beat's text (at `text_y`).
-fn paint_beat_labels(painter: &egui::Painter, palette: &Palette, beat: &TabBeat, x: f32, labels_y: f32, text_y: f32) {
-    let small = FontId::proportional(9.0);
-    let mut label_y = labels_y;
+/// Height of one line of the labels stacked over a beat.
+const LABEL_LINE: f32 = 10.0;
+/// Room for a bend arrow and its height over the labels.
+const BEND_ROOM: f32 = 22.0;
+
+/// Labels stacked over a beat, from the bottom: palm mute and let ring
+/// (which run on as dashes over the next beats that have them too), the
+/// harmonic kind and tapping.
+fn beat_labels(beat: &TabBeat) -> Vec<&'static str> {
+    let mut labels = Vec::new();
     if beat.palm_mute {
-        painter.text(pos2(x, label_y), Align2::CENTER_BOTTOM, "P.M.", small.clone(), palette.dim);
-        label_y -= 10.0;
+        labels.push("P.M.");
     }
     if beat.let_ring {
-        painter.text(pos2(x, label_y), Align2::CENTER_BOTTOM, "L.R.", small.clone(), palette.dim);
+        labels.push("L.R.");
     }
-    if !beat.text.is_empty() {
-        painter.text(pos2(x, text_y), Align2::CENTER_BOTTOM, &beat.text, small, palette.accent);
+    if let Some(label) = beat.notes.iter().find_map(|n| n.harmonic.and_then(|h| h.label())) {
+        labels.push(label);
+    }
+    if beat.notes.iter().any(|n| n.tap) {
+        labels.push("T");
+    }
+    labels
+}
+
+/// Room the beat's labels (and bend arrows) take above the tab.
+fn beat_label_room(beat: &TabBeat) -> f32 {
+    let bends = beat.notes.iter().any(|n| n.bend.is_some());
+    LABEL_LINE * beat_labels(beat).len() as f32 + if bends { BEND_ROOM } else { 0.0 }
+}
+
+/// A main-voice beat of a row, for drawing the labels over it.
+struct RowBeat<'a> {
+    beat: &'a TabBeat,
+    x: f32,
+    /// Where the beat's room ends (the next beat, or the end of the bar).
+    end_x: f32,
+}
+
+/// The labels over every beat of a row (stacked up from `labels_y`), and
+/// each beat's text (at `text_y`). A P.M. or L.R. that goes on over the
+/// next beats is written once and continued with dashes up to a closing
+/// tick.
+fn paint_row_labels(painter: &egui::Painter, palette: &Palette, beats: &[RowBeat], labels_y: f32, text_y: f32) {
+    let small = FontId::proportional(9.0);
+    let stroke = Stroke::new(1.0_f32, palette.dim);
+    let has = |i: usize, label: &str| beats.get(i).is_some_and(|b| beat_labels(b.beat).contains(&label));
+    for (i, row_beat) in beats.iter().enumerate() {
+        let x = row_beat.x;
+        for (line, label) in beat_labels(row_beat.beat).into_iter().enumerate() {
+            let y = labels_y - LABEL_LINE * line as f32;
+            let spans = matches!(label, "P.M." | "L.R.");
+            let continued = spans && i > 0 && has(i - 1, label);
+            let goes_on = spans && has(i + 1, label);
+            let mid = y - LABEL_LINE * 0.4;
+            if continued {
+                // Dashes from this beat on (the previous beat drew up to it).
+                dashes(painter, x - 2.0, if goes_on { beats[i + 1].x } else { row_beat.end_x - 4.0 }, mid, stroke);
+            } else {
+                let r = painter.text(pos2(x, y), Align2::CENTER_BOTTOM, label, small.clone(), palette.dim);
+                if goes_on {
+                    dashes(painter, r.right() + 2.0, beats[i + 1].x, mid, stroke);
+                }
+            }
+            if spans && continued && !goes_on {
+                let end = row_beat.end_x - 4.0;
+                painter.line_segment([pos2(end, mid), pos2(end, mid + 4.0)], stroke);
+            }
+        }
+        if !row_beat.beat.text.is_empty() {
+            painter.text(pos2(x, text_y), Align2::CENTER_BOTTOM, &row_beat.beat.text, small.clone(), palette.accent);
+        }
+    }
+}
+
+/// A dashed horizontal line from `x0` to `x1`.
+fn dashes(painter: &egui::Painter, x0: f32, x1: f32, y: f32, stroke: Stroke) {
+    let mut x = x0;
+    while x < x1 {
+        painter.line_segment([pos2(x, y), pos2((x + 3.0).min(x1), y)], stroke);
+        x += 6.0;
     }
 }
 
@@ -958,6 +1187,7 @@ mod tests {
         assert_eq!(note_label(&n, false), "7");
         assert_eq!(note_label(&TabNote { dead: true, ..n.clone() }, false), "x");
         assert_eq!(note_label(&TabNote { tie: true, ..n.clone() }, false), "(7)");
-        assert_eq!(note_label(&TabNote { harmonic: true, ..n.clone() }, false), "<7>");
+        assert_eq!(note_label(&TabNote { harmonic: Some(Harmonic::Natural), ..n.clone() }, false), "<7>");
+        assert_eq!(note_label(&TabNote { harmonic: Some(Harmonic::Pinch), ..n.clone() }, false), "7");
     }
 }

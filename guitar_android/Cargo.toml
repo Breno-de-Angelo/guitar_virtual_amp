@@ -20,7 +20,8 @@ android_logger = "0.14"
 [package.metadata.android]
 package = "com.breno.guitar_virtual_amp"
 apk_name = "guitar_virtual_amp"
-build_targets = [ "armv7-linux-androideabi", "aarch64-linux-android" ]
+# x86_64: Chromebooks and the Android emulator.
+build_targets = [ "armv7-linux-androideabi", "aarch64-linux-android", "x86_64-linux-android" ]
 
 [package.metadata.android.sdk]
 min_sdk_version = 26

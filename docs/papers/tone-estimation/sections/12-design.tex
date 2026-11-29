@@ -10,9 +10,13 @@ in detail.
 
 \begin{itemize}
 \item \textbf{A guitar stem per part}: BS-RoFormer (Demucs as fallback)
-  separation~\cite{lu2023bsroformer,rouard2023htdemucs} and a split of the stereo
-  guitar stem by pan position into parts that play different
-  things~\cite{deangelo2026tabreview}.
+  separation~\cite{lu2023bsroformer,rouard2023htdemucs}, then either a
+  lead/rhythm model that splits the guitar stem into a lead and a rhythm stem
+  (\code{separation::split_lead}, a Mel-Band RoFormer for local use only, when
+  installed) or a split of the stereo guitar stem by pan position into parts
+  that play different things~\cite{deangelo2026tabreview}. With the lead/rhythm
+  model, an option splits the rhythm stem by pan as well
+  (Section~\ref{sec:impl-save}).
 \item \textbf{The notes and the grid}: onsets, offsets, pitches and techniques of
   every guitar part; beats, bars and tempo from Beat This!~\cite{foscarin2024beatthis}.
 \item \textbf{An offline renderer of the real chain}: \code{backend::offline::render_at}
@@ -53,7 +57,7 @@ in detail.
   box/.style={draw, rounded corners=2pt, font=\small, align=left,
               minimum height=7mm, inner sep=3pt, fill=white, text width=125mm},
   arr/.style={-{Stealth[length=2mm]}, semithick}]
-  \node[box, fill=appc!10] (s1) {1. Separation, pan split, notes, beats \hfill \textsf{\scriptsize built (transcription)}};
+  \node[box, fill=appc!10] (s1) {1. Separation, lead/rhythm or pan split, notes, beats \hfill \textsf{\scriptsize built (transcription)}};
   \node[box, below=of s1, fill=appc!10] (s2) {2. Pick an excerpt per part \hfill \textsf{\scriptsize built: loudest 12\,s}};
   \node[box, below=of s2, fill=appc!10] (s3) {3. Stand-in dry signal from the notes \hfill \textsf{\scriptsize built: pluck, calibrated on the player's guitar}};
   \node[box, below=of s3, fill=warnc!10] (s4) {4. Starting points: factory presets; learned guess \hfill \textsf{\scriptsize presets built; learned planned}};
@@ -70,7 +74,8 @@ Green: built and committed; orange: partly built or in progress.}
 
 The plan, step by step (Figure~\ref{fig:pipeline}):
 \begin{enumerate}
-\item \textbf{Separation and transcription} come from the tablature pipeline.
+\item \textbf{Separation and transcription} come from the tablature pipeline:
+  separation, then the lead/rhythm model or the pan split, gives the parts.
 \item \textbf{Excerpts}: for each part, pick 5--20\,s where the part is loud
   relative to the rest of the mix, other guitars are quiet and the notes cover
   several registers; cluster excerpts by an effect embedding to find tone changes

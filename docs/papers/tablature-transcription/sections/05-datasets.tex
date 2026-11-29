@@ -59,6 +59,22 @@ multitrack songs, no note labels. MuScriptor~\cite{rouard2026muscriptor} built a
 private set of 170\,000 real recordings (over 11\,000\,h) with notes aligned by
 audio-to-score synchronisation~\cite{muller2021sync}.
 
+\paragraph{Real mixes with note labels.}
+RWC-P, the popular-music collection of the RWC Music Database~\cite{goto2002rwc},
+is 100 band recordings made for research. Its RWC 2.0
+release~\cite{balke2026rwc} comes with community-aligned MIDI files
+(re-aligned with DTW and checked by hand) that contain each song's guitar
+parts, transcribed by karaoke-industry musicians after the recording. They are
+a human reference for the guitar inside a real mix, but without strings: they
+support note F50 and octave errors, not Tab F1.
+MulTTiPop~\cite{pruyne2026multtipop} has 572 segments of commercial pop and
+rock songs (22\,s on average) with multitrack MIDI from the Lakh MIDI Dataset,
+beat-aligned to the recording and checked by annotators. The MIDI files are fan
+transcriptions, timing inside a beat is interpolated and guitar parts may be
+simplified, so it is a weaker reference than RWC-P on far more varied songs.
+Its authors ask that it be used for evaluation only, and its audio is only on
+YouTube.
+
 \begin{table}[h]
 \centering
 \caption{Datasets and how this project uses them. Licences as recorded in
@@ -80,23 +96,44 @@ GAPS & classical, real & no & no & no & -- & Pre-training of the GAPS model (by 
 DadaGP & none (symbolic) & yes & yes & -- & research, on request & \planned{} fingering pre-training \\
 MUSDB18 & real stems & no & no & yes & NC research & Backing for synthetic band mixes \\
 MoisesDB & real stems & no & no & yes & check terms & Real-mix benchmark (Section~\ref{sec:bench-moises}) \\
+RWC-P & real band recordings & no & no & yes & CC BY-NC 4.0 & Real-mix note benchmark: 89 of the 100 songs have guitar; labels prepared, no results yet \\
+MulTTiPop & segments of commercial songs & no & no & yes & CC BY 4.0, evaluation only & Guitar labels prepared for 406 segments; audio not downloaded \\
 \bottomrule
 \end{tabularx}
 \end{table}
+
+\begin{inapp}[: RWC-P and MulTTiPop labels]
+\code{fetch_rwc.py} copies only the chosen collections out of the 13.4\,GB RWC
+2.0 archive, with HTTP range requests, and fetches the aligned MIDI.
+\code{prepare_rwc.py} keeps the notes on channels whose General MIDI program
+is a guitar (24--31), between MIDI 36 and 96 and at least 20\ms{} long (shorter
+notes are muted strokes, lower pitches are effect notes in these files), keeps
+unisons of two guitar tracks once, and labels each song \code{distorted},
+\code{acoustic} or \code{clean} from the programs most of its guitar notes use.
+It writes notes files and the manifests \code{eval_rwc.tsv} (full mix) and
+\code{rwc_tracks.tsv}, for \code{bench_separation.py}, \code{bench_notes.py}
+and \code{eval_manifest}. \code{prepare_multtipop.py} applies the same rules to
+MulTTiPop and leaves out segments with too few guitar notes; it downloads the
+labelled audio segments with \code{yt-dlp} only with \cmd{--download}, an
+opt-in step because YouTube's terms forbid downloading without permission.
+\end{inapp}
 
 \begin{inapp}[: where the data lives]
 None of the datasets is in the repository. They live under
 \file{~/.cache/gva_test} (about 60\,GB), prepared by the scripts in
 \file{scripts/train/} (\code{prepare_data.py}, \code{make_mixes.py},
-\code{prepare_moisesdb.py}, \code{align_labels.py}), which write manifests
+\code{prepare_moisesdb.py}, \code{align_labels.py}, \code{fetch_rwc.py},
+\code{prepare_rwc.py}, \code{prepare_multtipop.py}), which write manifests
 (\code{.tsv} files listing audio and notes files) that the Rust benchmark
 \code{eval_manifest} and the Python benchmarks read.
 \end{inapp}
 
 \begin{caution}[: the missing dataset]
 There is no public set of commercial band recordings with reference tabs, which
-is exactly the use case. MuScriptor showed how one could be built (align
-existing tabs to recordings, reject bad alignments). The app has the tool for
-this, \code{scripts/train/align_tabs.py} \done, but no aligned and hand-checked
-song pairs yet (Section~\ref{sec:bench-real}).
+is exactly the use case. RWC-P and MulTTiPop give human note references for
+guitar inside real mixes, but no strings. MuScriptor showed how a tab set could
+be built (align existing tabs to recordings, reject bad alignments). The app has
+the tool for this, \code{scripts/train/align_tabs.py} \done; so far one song,
+``So Far Away'', has a reference tab aligned to its recording
+(Section~\ref{sec:bench-real}).
 \end{caution}

@@ -72,6 +72,9 @@ v2 electric CRNN as an option, not the default & ``Metal High Gain'' 0.43 $\to$ 
 Learned fingering tagger when installed & String accuracy +0.07 solo, +0.13 EGDB; final-tab 68 $\to$ 78\% & \ref{sec:fingering} \\
 No hand-written octave correction for distortion & Made clean and crunch worse, metal no better & \ref{sec:notes} \\
 Pan split for several guitars & Lead F1 0.40 $\to$ 0.85 in two-guitar mixes; single guitars unaffected & \ref{sec:separation} \\
+Lead/rhythm model before the pan split; rhythm stem not pan-split by default & MoisesDB, 111 songs with 2+ guitars, held-out half: F1 per guitar 0.34 $\to$ 0.42, right track count 35\% $\to$ 69\%; pan-splitting the rhythm stem gives 0.426 F1 but only 48\% right count & \ref{sec:lead-rhythm} \\
+``Split doubled parts'' option removed; rhythm stem never pan-split & All 222 MoisesDB songs: right guitar count 57\% without, 33\% with; no feature found that tells when it helps & \ref{sec:lead-rhythm} \\
+Backing vocals kept at 6\% of the vocal power, not 3\% & 218 MoisesDB songs with vocals: right in 82--83\% of the held-out halves against 77--78\% & \ref{sec:lead-rhythm} \\
 Train in TF32, not bf16 & bf16 crashed (NaN) at step 1100 & \ref{sec:notes} \\
 Separation-aware training (T1) moved down, fingering (T2) up, after BS-RoFormer & Stems cost only about 0.02 F50 against isolated guitar on synthetic mixes & \ref{sec:next} \\
 MoisesDB pseudo-label fine-tune (T1) not adopted & Onset F50 +0.01 (distorted songs 0.701 $\to$ 0.710); F50+offset $-0.04$ to $-0.06$ & \ref{sec:notes} \\
@@ -84,8 +87,9 @@ MoisesDB pseudo-label fine-tune (T1) not adopted & Onset F50 +0.01 (distorted so
 \begin{enumerate}
 \item \textbf{Distorted guitar in real mixes} is the largest remaining loss:
   0.56 F50 on MoisesDB distorted guitars against 0.83 on acoustic.
-\item \textbf{Two guitars in the same place} of the stereo image stay one
-  track.
+\item \textbf{Two rhythm guitars in the same place} of the stereo image,
+  playing different parts, stay one track. A solo over a rhythm guitar in the
+  same place is split by the lead/rhythm model.
 \item \textbf{Fingering on new players} is limited by training-data diversity.
 \item \textbf{Techniques}: most bends, vibrato and slides are missed; palm
   mute, harmonics and dead notes are not detected at all.
@@ -93,7 +97,9 @@ MoisesDB pseudo-label fine-tune (T1) not adopted & Onset F50 +0.01 (distorted so
   recordings without accompaniment.
 \item \textbf{Same-pitch notes} cannot be represented by MT3-style
   transcribers (a reason not to adopt them as-is).
-\item \textbf{No real-song benchmark}: the use case is not yet measured.
+\item \textbf{Almost no real-song benchmark}: one song with an aligned
+  reference tab; RWC-P note results are pending. The use case is not yet
+  measured.
 \end{enumerate}
 
 \subsection{Open problems in the literature}
@@ -107,8 +113,9 @@ MoisesDB pseudo-label fine-tune (T1) not adopted & Onset F50 +0.01 (distorted so
 \item \textbf{Separation for transcription}: separators are trained for SDR,
   transcribers on clean stems; training each on the other's output is untested
   for guitar.
-\item \textbf{Part separation}: splitting two guitars of the same kind needs
-  spatial cues or a separator conditioned on the part.
+\item \textbf{Part separation}: community lead/rhythm models split a solo
+  from the rhythm guitar, but two rhythm guitars of the same kind in the same
+  spot still need spatial cues or a separator conditioned on the part.
 \item \textbf{Techniques in context}: learned classifiers evaluated on
   amplified and polyphonic material.
 \item \textbf{A public real benchmark}: commercial recordings with aligned
@@ -125,26 +132,36 @@ The detailed plan, with data and compute estimates, is in
 
 \begin{nextsteps}[: in order]
 \begin{enumerate}
-\item \textbf{Real-song benchmark} (Phase 0.3) \planned: collect 30--50 song +
-  tab pairs, align, hand-check 20--30, record the current pipeline as baseline.
-\item \textbf{T1, separation-aware CRNN} \wip: train on what inference sees.
-  The uncommitted script \code{scripts/train/pseudo_label_moisesdb.py} builds
-  training data from MoisesDB: the input is a separator's guitar stem of the
-  real mix, the target the notes a teacher model (v2) transcribed from the
-  song's isolated guitars (\term{pseudo-labels}), split by song into train
-  (67\%), validation (8\%) and test (25\%). \code{finetune_crnn.py} gains
-  \code{--extra-train} and \code{--extra-val} to mix these items in. The target
-  is the 0.56 on distorted guitars in real songs.
-\item \textbf{T2, fingering}: request DadaGP for pre-training (more players),
-  then condition on audio (CRNN features at each onset, as TART does); retrain
-  without EGDB if its authors do not allow distribution \planned.
+\item \textbf{Real-song benchmark} (Phase 0.3): note results on RWC-P, whose
+  labels are prepared \wip; then collect 30--50 song + tab pairs (one so far),
+  align, hand-check 20--30, record the current pipeline as baseline
+  \planned.
+\item \textbf{T1, separation-aware CRNN}: tried and not adopted. Fine-tuning
+  v2 on MoisesDB pseudo-labels (\code{scripts/train/pseudo_label_moisesdb.py},
+  \code{finetune_crnn.py --extra-train}) gained about 0.01 onset F50 and lost
+  0.04--0.06 F50+offset (Section~\ref{sec:notes}). If it is retried
+  \planned: an onset-only loss on the pseudo-labelled crops, whole songs
+  instead of 60\,s windows (about 4$\times$ the data), and a stronger teacher on
+  distorted guitar (notes on which v2 and MuScriptor large agree). The target
+  is still the 0.56 on distorted guitars in real songs.
+\item \textbf{T2, fingering}: condition the tagger on audio
+  (pitch-relative spectrogram patches at each note, \file{fingering/audio.py},
+  \code{eval_audio.py}; Section~\ref{sec:fingering}) \wip, built and not yet
+  measured; request DadaGP for pre-training (more players); retrain without
+  EGDB if its authors do not allow distribution \planned.
 \item \textbf{T3, per-note technique classifier} on GOAT, IDMT and Guitar-TECHS
   with tone augmentation \planned.
 \item \textbf{T4, guitar tab transformer on full mixes}: fine-tune MuScriptor
   with string and fret tokens, small first, then large across the DGX Sparks;
   only after T1/T2 baselines exist \planned.
-\item \textbf{T5, two guitars in the same spot}: a query-based or fine-tuned
-  RoFormer separator for ``rhythm'' and ``lead''; lowest priority \planned.
+\item \textbf{T5, two guitars in the same spot}: lead against rhythm is
+  \done{} with a community Mel-Band RoFormer checkpoint
+  (Section~\ref{sec:lead-rhythm}). Still open \planned: two rhythm guitars
+  playing different parts in the same spot, counting the guitars (a model
+  that tells one guitar from two or three: with fixed rules the count is right
+  in 57\% of MoisesDB songs, and a second ``solo'' track appears in about half
+  of the songs with one guitar), acoustic against electric guitar, and
+  checkpoints with a licence that allows shipping them.
 \end{enumerate}
 Smaller items: try Banquet and AlignBeat; palm mute and harmonics; 6/8,
 16th triplets and 32nds; batch transcription of a Spotify playlist via YouTube;
@@ -162,6 +179,6 @@ app implements. A band-split separator recovers most of what the mix costs, a
 note model trained on many tones handles amplified guitar on isolated
 recordings, and a learned fingering model fixes most of the Viterbi's trouble
 with solo lines. What remains is distorted guitar inside real mixes, the
-separation of guitars that share a position, techniques beyond the easy
+separation of rhythm guitars that share a position, techniques beyond the easy
 cases, and, before anything else, a benchmark of real songs with reference tabs
 so that progress on the actual task can be measured.

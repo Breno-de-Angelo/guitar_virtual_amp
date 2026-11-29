@@ -92,9 +92,12 @@ lowest notes (standard, E$\flat$, drop D, drop C, 7 and 8 strings).
   models folder and the Transcribe form (or \cmd{--fingering learned}) asks for
   it; otherwise, and on any model error, the Viterbi. Local only (trained on
   EGDB).
-\item \textbf{Parity}: the Rust port agrees with the Python model on 99.94\% of
-  41\,293 test notes \measured. It needs each note's own onset: giving every
-  chord note the chord's onset costs 0.02 accuracy.
+\item \textbf{Parity}: the Rust port agreed with the Python model on 99.94\% of
+  41\,293 test notes \measured. This was checked once, with a Rust example
+  binary that has since been removed, so there is no in-repository parity
+  check now; \file{common.py} and \file{fingering_net.rs} must be changed
+  together. It needs each note's own onset: giving every chord note the
+  chord's onset costs 0.02 accuracy.
 \item \textbf{Cost}: about 6--10\ms{} per 128-note window on the CPU.
 \end{itemize}
 \end{inapp}
@@ -143,3 +146,19 @@ EGSet12.
 \item \textbf{Licence.} The tagger is trained on EGDB, so it cannot be
   distributed until EGDB's authors allow it or it is retrained without EGDB.
 \end{itemize}
+
+\begin{nextsteps}[: audio features for the tagger (T2, step 2) \wip]
+The tagger sees only pitches and timing. TART's third stage shows that the
+sound helps, since the same pitch sounds different on a thick and a thin string.
+\file{scripts/train/fingering/audio.py} computes a log-frequency spectrogram per
+recording and tone (16\kHz{} mono, 10\ms{} frames, 2048-sample Hann window,
+three bins per semitone from MIDI 24 up to MIDI 119), kept simple so the app
+can compute exactly the same thing. At each note it cuts a patch relative to
+the note's pitch: from one semitone below the fundamental to four octaves above,
+and from 30\ms{} before to 250\ms{} after the onset. \code{train.py --audio}
+(\code{attach_audio}) feeds these patches to a small encoder whose output joins
+the per-note inputs. \code{eval_audio.py} scores string accuracy on the same
+test notes, per set and per tone, for models with and without audio. Results
+are not yet measured, and the Rust tagger in the app does not compute these
+features.
+\end{nextsteps}

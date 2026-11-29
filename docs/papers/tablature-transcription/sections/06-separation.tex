@@ -6,7 +6,9 @@
 
 Input: the stereo song. Output: a \term{stem} per instrument, here at least
 guitar, bass and drums. The guitar stem feeds the note model; the drum stem can
-help the beat tracker; the bass stem gets its own transcription.
+help the beat tracker; the bass stem gets its own transcription. In the app the
+piano, ``other'' (strings, synths, organ) and vocals stems also become tracks
+when they hold a part (Section~\ref{sec:other-stems}).
 
 \subsection{How separators work}
 
@@ -29,8 +31,8 @@ Two families matter here.
   bands and model each band and the relations between bands with transformers.
   BS-RoFormer~\cite{lu2023bsroformer} won the music track of the Sound Demixing
   Challenge 2023 with 9.80\dB{} SDR on MUSDB18HQ without extra data
-  \reported; Mel-RoFormer~\cite{wang2023melroformer} uses overlapping mel bands
-  instead. The MSST framework~\cite{solovyev2026msst} trains and runs these
+  \reported; Mel-Band RoFormer~\cite{wang2023melroformer} uses overlapping mel
+  bands instead. The MSST framework~\cite{solovyev2026msst} trains and runs these
   models, and community checkpoints with a guitar stem are distributed through
   it.
 \end{itemize}
@@ -42,14 +44,35 @@ clean acoustic guitar.
 
 \subsection{Two limitations for tablature}
 
-\paragraph{One stem for all guitars.} Separators return one guitar stem, so a
-rhythm guitar and a lead guitar, or two double-tracked rhythm guitars, come out
-together. Their notes then mix in one transcription.
+\paragraph{One stem for all guitars.} Six-stem separators return one guitar
+stem, so a rhythm guitar and a lead guitar, or two double-tracked rhythm
+guitars, come out together. Their notes then mix in one transcription. Two
+remedies exist: a second model trained to split that stem
+(Section~\ref{sec:lead-rhythm}), and the stereo position of each guitar
+(Section~\ref{sec:pan-split}).
 
 \paragraph{Artefacts.} Separated stems contain \term{bleed} (traces of
 keyboards, synth pads or vocals) and smeared attacks. Note models are trained on
 clean, isolated guitar, so separation artefacts are inputs they have never
 seen. They become false or missed onsets.
+
+\subsection{Splitting lead from rhythm with a second model}
+\label{sec:lead-rhythm}
+
+A separator can also be trained on one stem only, to split it in two. Community
+Mel-Band RoFormer checkpoints do this for guitar (``lead'' against ``rhythm'')
+and for vocals (lead vocal against backing vocals, called \term{karaoke}
+models). Run on the guitar stem of a six-stem separator, a lead/rhythm model
+writes the \term{lead stem} (solos, fills, melodies); the \term{rhythm stem} is
+the guitar stem minus the lead stem. Unlike the pan split below, this works
+when the solo and the rhythm guitar sit in the same place of the stereo image.
+
+Hand-made cues were tried first and failed. Per-note timbre features of the
+guitar stem (pan, harmonics, inharmonic floor, decay), clustered without labels
+by a Gaussian mixture, could not tell the guitars of MoisesDB songs apart:
+assigning notes to guitars that way did worse than guessing the most common
+guitar for every note \measured{} (\file{CLAUDE.md}). That is why the app uses a
+trained model.
 
 \subsection{Splitting guitars by stereo position}
 \label{sec:pan-split}
@@ -60,7 +83,7 @@ time-frequency bin of a stereo signal to a position between hard left and hard
 right from the ratio of its left and right magnitudes. Keeping only the bins
 near one position extracts what was panned there.
 
-\begin{inapp}[: separation and pan split \done]
+\begin{inapp}[: separation, lead/rhythm split and pan split \done]
 \begin{itemize}
 \item \textbf{Separator} (\file{transcribe/separation.rs}): BS-RoFormer SW (a
   community six-stem checkpoint, run through MSST by the script
@@ -72,17 +95,67 @@ near one position extracts what was panned there.
   44.1\kHz{} stereo for BS-RoFormer. On a 261\,s song on the laptop GPU (RTX
   4070, 8\,GB): BS-RoFormer 34\,s and about 3.5\,GB of GPU memory, Demucs 10\,s
   \measured. Without a separator the app transcribes the full mix.
-\item \textbf{Pan split} (\file{transcribe/stereo.rs}): the stereo guitar stem
-  is split into left, centre and right parts with soft masks on a 2048/512 STFT
-  (centre: $|\text{pan}| < 0.2$; sides: $|\text{pan}| > 0.5$). A part with at
-  least 12\% of the stem's energy is transcribed on its own. If its notes agree
-  with a louder part (note F1 $\geq 0.5$, allowing an echo lag of up to
+\item \textbf{Lead/rhythm split} (\code{separation::LeadRhythm},
+  \code{split_lead}, \code{find_lead_rhythm}): when listra92's lead/rhythm
+  Mel-Band RoFormer is installed (\code{scripts/install_lead_rhythm.sh}, into
+  \file{tools/models/lead_rhythm/}; it runs in the BS-RoFormer install's Python
+  environment), the guitar stem is resampled to 44.1\kHz{} and split into the
+  lead and rhythm stems. \code{transcribe_guitars} (\file{transcribe/mod.rs})
+  transcribes the rhythm stem as one part, without a pan split. The lead stem
+  becomes a second part only when it holds a part of its own: at least
+  \code{MIN_LEAD_SHARE} (3\%) of the guitar stem's power, and at least
+  \code{MIN_LEAD_NOTES} (20) notes that start in 0.5\,s windows where the lead
+  stem is within \code{LEAD_GATE_DB} (12\dB) of the rhythm stem (elsewhere it
+  holds bleed), and its notes must not agree with the rhythm part's (note F1
+  below 0.5). The tracks are named ``Guitarra solo (IA)'' and ``Guitarra base
+  (IA)''. The tone stage (Section~\ref{sec:app}) estimates the solo's tone on
+  the lead stem. \code{GVA_LEAD_RHYTHM=0} turns the split off; a failed split
+  only logs a warning and falls back to the pan split.
+\item \textbf{Pan split} (\file{transcribe/stereo.rs}): the fallback when the
+  lead/rhythm model is not installed or is turned off. The stereo guitar stem
+  is split into left, centre and right parts with soft masks on a 2048/512
+  STFT (centre: $|\text{pan}| < 0.2$; sides: $|\text{pan}| > 0.5$). A part with
+  at least 12\% of the stem's energy is transcribed on its own. If its notes
+  agree with a louder part (note F1 $\geq 0.5$, allowing an echo lag of up to
   0.8\,s), it is the same guitar (one guitar panned halfway, a double-tracked
   part or a stereo delay) and is dropped; so are parts with fewer than a tenth
   of the most notes. The remaining parts become tracks, the most chord-heavy
-  first (``Guitarra base'', ``Guitarra solo''). \code{GVA_SPLIT_GUITARS=0} turns
-  it off.
+  first (``Guitarra base (IA)'', ``Guitarra solo (IA)'').
+  \code{GVA_SPLIT_GUITARS=0} turns it off.
+\item \textbf{Lead and backing vocals} (\code{split_vocals}): when aufr33 and
+  viperx's karaoke Mel-Band RoFormer is installed
+  (\code{scripts/install_lead_backing_vocals.sh}; it runs through the same
+  second-stage runner, \code{separation::find_backing_vocals}) and vocal
+  tracks are on, the vocals stem always goes through it;
+  \code{GVA_BACKING_VOCALS=0} turns it off. Its output is the lead vocal
+  (``Voz 1 (IA)''); the vocals stem minus it is the backing vocals (``Voz 2
+  (IA)''), kept when they hold at least \code{MIN_BACKING_SHARE} (6\%) of the
+  vocal power and their notes do not agree with the lead vocal's.
+\item \textbf{No option for the number of parts.} The app decides how many
+  guitar and vocal tracks a song gets; the earlier opt-in ``split doubled
+  parts'' (\code{Request::split_parts}, ``Dividir partes dobradas'',
+  \cmd{--split-parts}), which also pan-split the rhythm stem, was removed
+  because it made the guitar count worse (below).
 \end{itemize}
+\end{inapp}
+
+\subsection{Other instruments}
+\label{sec:other-stems}
+
+\begin{inapp}[: piano, strings/synth and vocal tracks \done]
+\file{transcribe/others.rs} turns the separator's \code{piano}, \code{other}
+and \code{vocals} stems into the tracks ``Piano (IA)'', ``Cordas/synth (IA)''
+and ``Voz (IA)'' (``Teclados, cordas e voz'' in the Transcribe form, on by
+default; \cmd{--no-others} in the CLI; it needs separation). A separator always
+writes every stem, so a stem becomes a track only when its mean power is at
+least \code{MIN_ENERGY_SHARE} (1\%, $-20$\dB) of the mix's and at least
+\code{MIN_NOTES} (20) notes remain after bleed removal. Notes come from Basic
+Pitch, which was trained on many instruments, with per-stem thresholds
+(\code{OtherStem::note_params}). \code{drop_bleed} removes notes the guitar or
+bass tracks already have (same pitch, onsets within 50\ms), and the vocal line
+goes through \code{monophonic}, one note at a time. These tracks are written
+with fixed string layouts and placed without a hand model. They are
+unmeasured: there are no labelled data for them (\file{ROADMAP.md}).
 \end{inapp}
 
 \subsection{What we measured}
@@ -118,22 +191,146 @@ to 0.58 on the \code{htdemucs_6s} stem and 0.70 on the BS-RoFormer stem
 between the two separators is larger on real songs (0.12) than on our synthetic
 mixes (0.07).
 
-For the pan split \measured{} (\code{eval_guitar_pairs}, GuitarSet accompaniment
-and solo mixed into one stereo file, 11 mixes per layout): with rhythm hard left
-and lead hard right the app outputs two tracks in 10 of 11 mixes and lead-part
-F1 rises from 0.40 (one merged track) to 0.85; with rhythm left and lead centre,
-11 of 11 and 0.43 to 0.88. A single guitar panned halfway or with a 300\ms{}
-stereo echo stays one track in 11 of 11, with unchanged F1.
+\paragraph{Pan split on two-guitar mixes.} \code{eval_guitar_pairs} mixes
+GuitarSet accompaniment and solo into one stereo file (11 mixes per layout).
+With the pan split alone \measured: with rhythm hard left and lead hard right
+the app outputs two tracks in 10 of 11 mixes and lead-part F1 rises from 0.40
+(one merged track) to 0.85; with rhythm left and lead centre, 11 of 11 and 0.43
+to 0.88. A single guitar panned halfway or with a 300\ms{} stereo echo stays one
+track in 11 of 11, with unchanged F1. These numbers predate the lead/rhythm
+model; the test now runs it when it is installed, and has a layout with both
+guitars in the centre that only the model can split. No results with the model
+are recorded yet.
+
+\paragraph{Lead/rhythm split on real songs.} \code{eval_guitar_split} runs
+MoisesDB songs with two or more guitars through the pipeline and scores each
+isolated guitar against the track assigned to it (protocol in
+Section~\ref{sec:bench-app}). On the held-out half of 111 such songs, with a
+Python mirror of the pipeline's guitar stage (Table~\ref{tab:lead-rhythm};
+\file{ROADMAP.md}, comment on \code{transcribe_guitars}), the lead/rhythm model
+raises the F1 per guitar from 0.34 to 0.42 and the share of songs with the right
+number of guitar tracks from 35\% to 69\% \measured. Pan-splitting the rhythm
+stem as well gains 0.009 F1 but adds a wrong extra track to about a third of the
+songs, so the app never does it.
+
+\begin{table}[h]
+\centering
+\caption{Several guitars in real songs: MoisesDB songs with 2+ guitars,
+held-out half, Python mirror of the guitar stage \measured. F1 per guitar uses a
+one-to-one assignment of guitars to tracks, so a missing track scores 0.}
+\label{tab:lead-rhythm}
+\small
+\begin{tabular}{@{}lcc@{}}
+\toprule
+Guitar parts from & F1 per guitar & Right track count \\
+\midrule
+Pan split alone (fallback) & 0.337 & 35\% \\
+Lead/rhythm model, rhythm stem as one part (default) & 0.417 & \textbf{69\%} \\
+Lead/rhythm model, rhythm stem pan-split (removed) & \textbf{0.426} & 48\% \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+On ``So Far Away'', scored against a reference tab with six guitar tracks
+aligned to the recording, the lead/rhythm model raises the solo's F1 from 0.09
+to 0.40 and the F1 over all guitars from 0.32 to 0.56 \measured{}
+(\file{ROADMAP.md}). The karaoke model's output on this song's vocal stem
+correlates 0.95 with the stem, which confirms that its target is the lead vocal
+\measured{} (\file{CLAUDE.md}).
+\paragraph{How many guitars: all MoisesDB songs.} The test above only has
+songs with two or more guitars, so it cannot see a wrong extra track on a song
+with one. The same Python mirror was run on all 222 MoisesDB windows: 111 with
+one guitar part (93 of them with a single guitar track; quieter guitars, 5--15\%
+of the guitar energy, count neither for nor against), 91 with two and 20 with
+three, double-tracked guitars counted as one part (note F1 $\geq 0.5$ between
+their isolated tracks) \measured{}
+(\file{\textasciitilde/.cache/gva\_test/split\_work/auto/}, \code{configs.py}).
+Table~\ref{tab:part-count} gives the share of songs with the right number of
+guitar tracks. The app's choice (rhythm stem as one part, plus the gated lead
+stem) is right in 57\% of the songs; pan-splitting the rhythm stem drops that
+to 33\%, because on songs with one guitar it adds tracks (79\% of them get
+too many). On the 20 songs with three guitars the pan split does find the third
+one in half of them, and the app never does, but none of the signals tried
+tells those songs apart before transcribing: for a pair of pan parts, their
+note agreement, the correlation of their onset envelopes and of their spectra
+over time (areas under the ROC curve 0.56--0.72 for ``same guitar''), and for
+the song, the pan parts' energy shares. A grid over the pan split's thresholds
+(part share 0.12--0.3, agreement 0.1--0.5) stays below the app's choice
+(best 0.384 against 0.402 on the 114 multi-guitar songs, in a score per song
+that sums each part's F1 with its track and divides by the larger of the track
+and part counts, so extra tracks cost as much as missing ones).
+\begin{table}[h]
+\centering
+\caption{Right number of guitar tracks on the 222 MoisesDB windows, by how
+many guitar parts the song has, Python mirror of the guitar stage
+\measured.}
+\label{tab:part-count}
+\small
+\begin{tabular}{@{}lcccc@{}}
+\toprule
+Guitar tracks from & 1 part (111) & 2 parts (91) & 3 parts (20) & All \\
+\midrule
+Rhythm stem only (no lead track) & \textbf{99\%} & 0\% & 0\% & 50\% \\
+Rhythm stem + gated lead stem (app) & 45\% & \textbf{85\%} & 0\% & \textbf{57\%} \\
+Rhythm stem pan-split + lead stem (removed) & 20\% & 45\% & \textbf{50\%} & 33\% \\
+\bottomrule
+\end{tabular}
+\end{table}
+The main error left is on songs with one guitar: the lead/rhythm model splits a
+single guitarist's fills and riffs from their chords, and the lead stem then
+looks like a real solo. Its power share is about the same in songs with one
+guitar and with several (means 0.205 and 0.211), and no feature of the two
+stems separated the cases (best area under the ROC curve 0.61, for the mean
+note amplitude in the lead stem; tried: lead share and active time, note counts
+and their ratio, note agreement and onset overlap, chord shares, pitch
+difference, stereo position and width of each stem, long-term spectrum, how
+often both stems sound together, and whether the rhythm stem drops while the
+lead plays). Logistic regression and gradient boosting on all of them
+(5-fold cross-validation), choosing per song whether to keep the lead track,
+scored 0.494, below always dropping it (0.502; the app's rule scores 0.477 but
+gets the count right more often, 57\% against 50\%). The best lead-gate
+thresholds on one half of the songs got 55\% and 59\% of the other half's
+counts right, against 57\% for the current ones. Telling one guitar from two
+needs a model trained for it.
+\paragraph{Backing vocals.} MoisesDB has the vocal tracks of each song
+separately, labelled lead or background vocals. On the 218 windows with
+vocals, the BS-RoFormer vocals stem was split by the karaoke model as in the
+app, and a song counts as having backing vocals when its background tracks
+hold at least 10\% of the isolated vocal power (90 songs) \measured{}
+(\code{vocals_eval.py}). The share of the vocal power left after the lead
+vocal is a good cue (area under the ROC curve 0.85), but the model never
+takes all of the lead vocal, so a song without backing vocals still has some
+power there (Sultans of Swing: 4.7\%). A threshold of 0.06, picked on each
+half of the songs, gets 83\% and 82\% of the other half right; the earlier 0.03
+gets 77--78\% and never splitting 59\%. On all 218 songs, 0.06 adds 34 wrong
+backing tracks and misses 5 (0.03: 45 and 4). Time gating, the share of
+windows where the backing is within 6--20\dB{} of the lead, and the spectral
+similarity of the two halves did not do consistently better on held-out
+halves.
 
 \subsection{Failure modes}
 \begin{itemize}
-\item Two guitars in the same position of the stereo image stay one track
-  (known, by construction).
+\item Two rhythm guitars that play different parts in the same position of the
+  stereo image stay one track (known, by construction: the lead/rhythm model
+  separates lead from rhythm, and the pan split needs different positions).
+\item On songs with one guitar, a second ``Guitarra solo'' track appears in
+  about half of them (54\% of the 111 songs with one guitar part)
+  \measured: the lead/rhythm model splits one guitarist's fills from their
+  chords.
+\item Songs with three or more guitar parts get at most two guitar tracks.
+\item Two lead singers (duets) stay one vocal track; about a sixth of the
+  songs without backing vocals still get a ``Voz 2'' track (34 of 128)
+  \measured.
+\item The lead stem holds some bleed even in songs without a solo. The share,
+  note-count and 12\dB{} gates are there to keep it from becoming a false lead
+  track.
 \item Keyboards and synth pads can leak into the guitar stem \expected.
 \item BS-RoFormer SW is about 3.4 times slower than Demucs on the laptop GPU and
   needs about 4\,GB of free GPU memory \measured. When the GPU is full it falls
   back to the CPU, which is slower.
-\item The BS-RoFormer SW checkpoint has no stated licence (it comes from a
-  mirror of a deleted account): it is downloaded for local use only and must
-  not be bundled.
+\item The BS-RoFormer SW checkpoint (a mirror of a deleted account), the
+  lead/rhythm checkpoint (listra92) and the karaoke checkpoint (aufr33,
+  viperx), both from the \code{noblebarkrr/mvsepless_resources} collection,
+  have no stated licence: they are downloaded for local use only and must not
+  be bundled.
 \end{itemize}

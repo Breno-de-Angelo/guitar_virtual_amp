@@ -83,7 +83,8 @@ Benchmark (code) & Metric & Notes \\
 \code{scripts/train/bench_notes.py}, \code{bench_separation.py}, \code{bench_tab.py}, \code{bench_beats.py} & F50, onset-offset F1, Tab F1, beat F / CMLt & Python, \code{mir_eval}; raw model notes; mean per item; up to 12 items per group \\
 \code{bench_moisesdb.py} & F50 against notes of the isolated guitars & No human labels: ranks separators, not note models (Section~\ref{sec:bench-moises}) \\
 \code{eval_guitarset} and other ignored tests in \file{transcribe/eval.rs} & Final-tab F1 (80\ms), string/fret agreement, tempo and bar lines & Rust, the real app pipeline end to end; median per item \\
-\code{eval_fingering}, \code{examples/fingering.rs} & String accuracy on true notes & Fingering alone \\
+\code{eval_fingering} & String accuracy on true notes & Fingering alone \\
+\code{eval_guitar_pairs}, \code{eval_guitar_split} & F1 per guitar part, number of guitar tracks & Several guitars in one song (Section~\ref{sec:separation}) \\
 \bottomrule
 \end{tabularx}
 \end{table}

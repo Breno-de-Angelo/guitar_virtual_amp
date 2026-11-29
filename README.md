@@ -23,7 +23,9 @@ desktop (Linux, Windows, macOS) and Android.
   sounds with **A/B**, and undo/redo every edit (Ctrl+Z / Ctrl+Shift+Z).
 - **20 factory presets** (clean jazz, blues crunch, metal djent, shoegaze wall, surf rock, …),
   plus saving and loading your own, with search, song/artist tags and a **setlist** you walk with
-  the top-bar arrows, PageUp/PageDown or a MIDI footswitch.
+  the top-bar arrows, PageUp/PageDown or a MIDI footswitch. The Presets page keeps your presets,
+  the tones estimated from transcribed songs (grouped by song) and the factory ones apart, and
+  factory and estimated presets carry a badge wherever they're listed together.
 - **Tuner** based on the YIN pitch-detection algorithm: needle, string targets for 15 tunings
   (drop D, half step down, open G, 7-string, bass...) or the open tab's tuning, adjustable A4
   reference, and a fretboard showing where the note is. Sample-accurate **metronome** with an
@@ -39,7 +41,9 @@ desktop (Linux, Windows, macOS) and Android.
 - **Dark, light or system theme** and UI scaling; on narrow screens (phones) the navigation moves
   to a bottom bar and controls grow to touch size.
 - **Tab player** (an open Songsterr-style view): opens Guitar Pro files (GP3, GP4, GP5, GPX, GP7/8),
-  draws the tablature with a playback cursor, and plays it with a SoundFont synthesizer
+  draws the tablature with a playback cursor (bends as arrows with their height: ¼, ½,
+  full, 1½...; pre-bends and releases; slides into, between and off notes; P.M. and L.R.
+  runs; natural, artificial, pinch and tapped harmonics; tapping), and plays it with a SoundFont synthesizer
   (per-track mute/solo, speed control) and/or an original recording (mp3, ogg, flac, wav, m4a)
   aligned to the score. Guitar Pro 8 embedded audio and sync points are used automatically;
   for other files you mark where bar 1 starts and, optionally, correct the tempo. The song
@@ -63,8 +67,9 @@ desktop (Linux, Windows, macOS) and Android.
   the instruments, an optional lead/rhythm model takes the solo guitar out of the guitar stem,
   guitars on different sides of the stereo mix become separate tracks, piano, strings/synth
   and the vocal melody get tracks of their own when the song has them, a
-  guitar-trained model (or Basic Pitch) transcribes the notes, the pitch contour marks bends,
-  vibrato, slides and hammer-ons, Beat This! finds beats and bars (the meter may change), and
+  guitar-trained model (or Basic Pitch) transcribes the notes, the pitch contour marks bends
+  (with their height), vibrato, slides and hammer-ons, the timbre marks palm mutes and natural
+  harmonics, Beat This! finds beats and bars (the meter may change), and
   the app picks rhythms, strings and frets, then saves a Guitar Pro 5 file into a local tab
   repository. See below.
 - **Spotify** page: connect your account, browse your playlists, play a track on your Spotify
@@ -93,7 +98,7 @@ Keyboard shortcuts (F1 shows them in the app):
 | Space | Play / pause the tab (Tabs page) |
 | Ctrl+1 … Ctrl+7 | Switch page |
 
-Knobs: drag up/down (Shift for fine steps), double-click to reset, right-click to type a value.
+Knobs: drag up/down or scroll the mouse wheel over them (Shift for fine steps), double-click to reset, right-click to type a value.
 
 MIDI (Settings → MIDI controller): pick the input port, press **Learn** next to an action and
 press the footswitch. Footswitch CCs toggle on press (value ≥ 64); an expression pedal bound to
@@ -147,7 +152,7 @@ cargo run --release -p guitar_desktop --bin bench_pedal_chain
 NAM_MODEL=/path/to/capture.nam cargo run --release -p guitar_desktop --bin bench_pedal_chain
 ```
 
-Android (armv7, min SDK 26), using [cargo-apk](https://github.com/rust-mobile/cargo-apk):
+Android (armv7, aarch64 and x86_64 for Chromebooks and the emulator; min SDK 26), using [cargo-apk](https://github.com/rust-mobile/cargo-apk):
 
 ```bash
 cargo apk build -p guitar_android
@@ -179,8 +184,11 @@ downloaded only when you ask for one, and none are bundled with the app.
 
 ## Automatic tablature (transcription)
 
-**🤖 Transcrever áudio...** on the Tabs page (or **🤖 Transcrever** next to a Spotify track
-without a tab) turns a recording into a tab with a guitar and a bass track. The audio comes from
+The search bar at the top of the Tabs page finds a song: while you type it lists your own tabs
+(recent, transcribed and in your tab folder), and **🔎 Buscar no YouTube** lists recordings to
+transcribe. Picking one (or **🤖 Transcrever** next to a Spotify track without a tab, or
+**⚡ Transcrever arquivo de áudio...** under the search bar) turns a recording into a tab with a
+guitar and a bass track. The audio comes from
 a file (mp3, flac, ogg, wav, m4a) or from **YouTube**: search by artist and song (or paste a
 link), press ▶ on a result to listen to it right in the app (with a seek bar) before choosing it,
 load more results if needed, and the app downloads the audio track with
@@ -229,8 +237,13 @@ download. Everything else runs on your computer:
    [Basic Pitch](https://github.com/spotify/basic-pitch) (Apache-2.0, bundled in
    `guitar_core/assets/models/`). All models run in pure Rust with
    [tract](https://github.com/sonos/tract). Basic Pitch's pitch contour (a third of a semitone
-   resolution) then marks bends and releases, vibrato, slides and hammer-ons/pull-offs on
-   single-note lines, and merges bends the note model split in two.
+   resolution) then marks bends (height snapped to ¼, ½, full, 1½ or 2 steps), releases and
+   released pre-bends, vibrato, slides (into the next note, picked or legato; into a note from
+   below or above; down off a note), hammer-ons/pull-offs and tapped notes (legato runs that
+   jump past the hand's reach at least twice) on single-note lines, and merges bends the note
+   model split in two. The spectrum just after each attack marks palm mutes (also on chords)
+   and natural harmonics, written at the fret where they are touched; pinch harmonics are a
+   rough rule (a squeal an octave or more above the line, over a fretted note).
 5. Notes struck together become chords; every beat is written as 16ths or 8th-note triplets,
    whichever fits the timing; strings and frets come from a cost on stretch, hand moves and
    muted strings plus how often guitarists use each string for a pitch (learned from
@@ -266,7 +279,7 @@ chain that makes each guitar track sound like the recording: compressor, distort
 voicing, delay (its time measured from the echoes), reverb, and a final matching filter loaded in a
 Cabinet pedal. For each track it saves two user presets named after the song and track, which
 show up under 💡 Timbre on the Tabs page: the search result, and the nearest factory preset plus
-the matching filter. It takes 15-30 s per guitar track. It's a starting point to adjust by ear: on
+the matching filter. It takes 15-30 s per guitar track, depending on the machine (about 8 s on 28 threads). It's a starting point to adjust by ear: on
 EGDB recordings through amp simulations the search is closer to the target than the nearest
 factory preset, but on separated stems the factory preset plus the matching filter is about as
 close, and no listening test has been done. Details in
@@ -287,18 +300,19 @@ optional models installed:
 |---|---|
 | [GuitarSet](https://zenodo.org/records/3371780), 60 real solo acoustic recordings (tempo right in 59, bar lines on the beat in 57) | 0.83 |
 | Same recordings through the "Blues Crunch" preset | 0.76 |
-| Same recordings through the "Metal High Gain" preset (8% octave errors, mostly an octave low) | 0.24 |
+| Same recordings through the "Metal High Gain" preset (8% octave errors, mostly an octave low; a later run on players 03-05 only: 0.43, and 0.69 with the electric model below) | 0.24 |
 | Isolated guitar tracks rendered from Guitar Pro files | 0.85 |
 | SoundFont-rendered full mixes without separation | 0.68 |
 | Two GuitarSet guitars in one stereo mix (rhythm + lead), lead part | 0.85-0.88 (0.40-0.43 as one track) |
 
 Given the right notes, 75% land on the same string as the GuitarSet player (held-out
 players) with the default fingering; the learned fingering model below raises the final tab's
-string/fret agreement on those players from 68% to 78%. Expect to fix the tab by hand: no palm mute or harmonics, guitars playing different
-parts from the same spot of the mix stay one track, and heavy distortion breaks the default
+string/fret agreement on those players from 68% to 78%. Expect to fix the tab by hand: palm mutes and harmonics are found on about half the notes that
+have them (see the techniques numbers in the paper), two rhythm guitars playing
+different parts from the same spot of the mix stay one track, and heavy distortion breaks the default
 guitar model (see the metal row). The benchmarks are ignored tests in
 `guitar_core/src/transcribe/eval.rs` (`eval_guitarset`, `eval_transcription`,
-`eval_fingering`, `eval_real`, `eval_guitar_pairs`, `eval_manifest`).
+`eval_fingering`, `eval_real`, `eval_guitar_pairs`, `eval_guitar_split`, `eval_manifest`).
 
 **Electric guitar model (optional, local).** `scripts/train/` fine-tunes the guitar model on
 electric guitar (EGDB, Guitar-TECHS, GuitarSet players 00-02, rendered through the app's amp

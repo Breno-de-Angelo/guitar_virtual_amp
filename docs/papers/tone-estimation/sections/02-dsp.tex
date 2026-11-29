@@ -55,7 +55,11 @@ Two properties of nonlinear processors drive the design of the app's search.
 How much a clipper distorts depends on how loud its input is. The same amp at
 the same gain sounds clean with a soft guitar and crunchy with a hot pickup. A
 tone estimate must therefore choose the input level together with the gain; in
-the app it is the first searched parameter (\code{input level (RMS)}).
+the app it is the first searched parameter (\code{input level (RMS)}). The
+reverse also holds: a saved tone sounds as estimated only when the live guitar
+arrives at the level the estimate assumed ($-20$\,dBFS RMS). The app's guitar
+calibration measures how loud the player's guitar comes in and sets the input
+gain to bring it there (Section~\ref{sec:impl-colour}).
 \end{keyidea}
 
 \begin{worked}[: order matters]

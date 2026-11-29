@@ -31,7 +31,12 @@ right dry signal.
 \item \textbf{Listening tests} (MUSHRA via webMUSHRA) to check that the distance
   agrees with ears \planned.
 \item \textbf{The UI}: compare the preset with the stem played in sync by the
-  tab player \planned.
+  tab player \wip. Partly built: with separation, each track's isolated audio is
+  saved with the tab (mono FLAC in \file{<tab>.tracks/}), and the Tabs page can
+  play it per track in sync with the tab (\code{SongPlayer::set_track_audio}).
+  The same page offers the estimated presets, so the player can play along with
+  the stem through them. Not built: playing the estimate itself (the stand-in
+  through the preset) against the stem.
 \item \textbf{Captures}: the user's NAM files as amp candidates \planned.
 \end{enumerate}
 \end{nextsteps}

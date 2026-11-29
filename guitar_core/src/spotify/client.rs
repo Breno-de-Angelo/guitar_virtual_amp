@@ -19,8 +19,8 @@ use serde::de::DeserializeOwned;
 use serde_json::json;
 
 use super::types::{
-    Device, Devices, ErrorBody, OAuthErrorBody, Paging, PlaybackState, Playlist, PlaylistItem,
-    Track, User,
+    Device, Devices, ErrorBody, Named, OAuthErrorBody, Paging, PlayHistory, PlaybackState,
+    Playlist, PlaylistItem, Queue, Track, User,
 };
 use super::{ACCOUNTS_BASE, API_BASE, SCOPES, SpotifyError, redirect_uri};
 use crate::shared::i18n::tr;
@@ -39,6 +39,8 @@ const MAX_ATTEMPTS: u32 = 4;
 const PAGE_SIZE: u32 = 50;
 const MAX_PLAYLISTS: u32 = 1000;
 const MAX_PLAYLIST_TRACKS: u32 = 2000;
+/// The most `GET /me/player/recently-played` returns.
+const RECENTLY_PLAYED: u32 = 50;
 const MAX_RESPONSE_BYTES: u64 = 16 * 1024 * 1024;
 
 const CALLBACK_PAGE_EN: &str = "<!doctype html><html><head><meta charset=\"utf-8\"><title>Spotify</title></head>\
@@ -94,6 +96,13 @@ pub(crate) fn play_body(context_uri: Option<&str>, track_uri: &str) -> serde_jso
         Some(context) => json!({ "context_uri": context, "offset": { "uri": track_uri } }),
         None => json!({ "uris": [track_uri] }),
     }
+}
+
+/// Whether a session granted `scope` (space-separated) lacks any of
+/// [`SCOPES`]. Sessions saved before the app recorded scopes have `None`.
+pub(crate) fn lacks_scopes(scope: Option<&str>) -> bool {
+    let granted: Vec<&str> = scope.unwrap_or_default().split_whitespace().collect();
+    SCOPES.iter().any(|s| !granted.contains(s))
 }
 
 /// Seconds to wait before retry number `attempt` (0-based) of a 429.
@@ -202,6 +211,8 @@ struct TokenResponse {
     refresh_token: Option<String>,
     #[serde(default)]
     expires_in: Option<u64>,
+    #[serde(default)]
+    scope: Option<String>,
 }
 
 impl SpotifyClient {
@@ -235,6 +246,17 @@ impl SpotifyClient {
 
     pub fn is_signed_in(&self) -> bool {
         self.inner.session.lock().unwrap().is_some()
+    }
+
+    /// Signed in, but without some of the permissions the app now asks for
+    /// (the session predates them): connecting again grants them.
+    pub fn lacks_scopes(&self) -> bool {
+        self.inner
+            .session
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|s| lacks_scopes(s.scope.as_deref()))
     }
 
     /// Forgets the tokens, on disk too. Revoking the app's access entirely
@@ -319,15 +341,16 @@ impl SpotifyClient {
         }
     }
 
-    fn session_from(token: TokenResponse, previous_refresh: Option<&str>) -> Session {
+    fn session_from(token: TokenResponse, previous: Option<&Session>) -> Session {
         Session {
             access_token: token.access_token,
             // Spotify may or may not rotate the refresh token.
             refresh_token: token
                 .refresh_token
-                .or_else(|| previous_refresh.map(str::to_string))
+                .or_else(|| previous.map(|p| p.refresh_token.clone()))
                 .unwrap_or_default(),
             expires_at: now_secs() + token.expires_in.unwrap_or(3600),
+            scope: token.scope.or_else(|| previous.and_then(|p| p.scope.clone())),
         }
     }
 
@@ -361,7 +384,7 @@ impl SpotifyClient {
             ("client_id", &self.inner.client_id),
         ]) {
             Ok(token) => {
-                let fresh = Self::session_from(token, Some(&session.refresh_token));
+                let fresh = Self::session_from(token, Some(&session));
                 if let Some(path) = &self.inner.session_path {
                     let _ = save_session(path, &fresh);
                 }
@@ -425,6 +448,11 @@ impl SpotifyClient {
                 .map_err(http_error)?;
             match status {
                 200..=299 => return Ok((!bytes.is_empty() && status != 204).then_some(bytes)),
+                // A valid token without the permission: refreshing won't help,
+                // and it isn't a lost session.
+                401 if api_error(status, &bytes).is_missing_scope() => {
+                    return Err(api_error(status, &bytes));
+                }
                 401 if !refreshed => refreshed = true,
                 401 => return Err(SpotifyError::NotSignedIn),
                 429 => {
@@ -517,6 +545,47 @@ impl SpotifyClient {
         Ok(tracks)
     }
 
+    /// The song playing and the ones queued after it, each once. This is
+    /// how the songs of a Daily Mix or artist radio can be listed: the API
+    /// doesn't give those playlists' items.
+    pub fn queue(&self) -> Result<Vec<Track>, SpotifyError> {
+        Ok(self
+            .get_json::<Queue>("/me/player/queue")?
+            .unwrap_or_default()
+            .tracks())
+    }
+
+    /// The last songs played, most recent first, with where they were
+    /// played from. Episodes are left out.
+    pub fn recently_played(&self) -> Result<Vec<PlayHistory>, SpotifyError> {
+        let page: Paging<PlayHistory> = self
+            .get_json(&format!("/me/player/recently-played?limit={RECENTLY_PLAYED}"))?
+            .unwrap_or_default();
+        Ok(page
+            .items
+            .into_iter()
+            .filter(|h| h.track.is_playable_track())
+            .collect())
+    }
+
+    /// Name of a playlist or artist (`kind` is `playlist` or `artist`).
+    /// Spotify answers 404 for its algorithmic playlists (Daily Mix,
+    /// radios) to development-mode apps.
+    pub fn context_name(&self, kind: &str, id: &str) -> Result<String, SpotifyError> {
+        if !is_valid_id(id) {
+            return Err(SpotifyError::Other(tr("invalid ID", "ID inválido").into()));
+        }
+        let path = match kind {
+            "playlist" => format!("/playlists/{id}?fields=name"),
+            "artist" => format!("/artists/{id}"),
+            _ => return Err(SpotifyError::Other(format!("{kind}?"))),
+        };
+        self.get_json::<Named>(&path)?
+            .map(|n| n.name)
+            .filter(|n| !n.is_empty())
+            .ok_or_else(|| SpotifyError::Other(tr("no name", "sem nome").into()))
+    }
+
     /// What's playing now; `None` when nothing is (HTTP 204).
     pub fn playback(&self) -> Result<Option<PlaybackState>, SpotifyError> {
         self.get_json("/me/player")
@@ -542,19 +611,37 @@ impl SpotifyClient {
         context_uri: Option<&str>,
         track_uri: &str,
     ) -> Result<(), SpotifyError> {
-        let body = play_body(context_uri, track_uri);
-        match self.call(Method::Put, "/me/player/play", Some(&body)) {
+        match self.play_on(None, context_uri, track_uri) {
             Err(error) if error.is_no_active_device() => {
                 let device = self
                     .devices()?
                     .into_iter()
                     .find(|d| !d.is_restricted && d.id.is_some())
                     .ok_or(error)?;
-                let path = format!(
-                    "/me/player/play{}",
-                    Self::device_query(device.id.as_deref())
-                );
-                self.call(Method::Put, &path, Some(&body)).map(|_| ())
+                self.play_on(device.id.as_deref(), context_uri, track_uri)
+            }
+            other => other,
+        }
+    }
+
+    /// One play request. A context Spotify refuses (e.g. a Daily Mix that
+    /// has changed since) falls back to playing the track alone.
+    fn play_on(
+        &self,
+        device_id: Option<&str>,
+        context_uri: Option<&str>,
+        track_uri: &str,
+    ) -> Result<(), SpotifyError> {
+        let path = format!("/me/player/play{}", Self::device_query(device_id));
+        let body = play_body(context_uri, track_uri);
+        match self.call(Method::Put, &path, Some(&body)) {
+            Err(error @ SpotifyError::Api { status: 400 | 403 | 404, .. })
+                if context_uri.is_some()
+                    && !error.is_no_active_device()
+                    && !error.is_premium_required() =>
+            {
+                self.call(Method::Put, &path, Some(&play_body(None, track_uri)))
+                    .map(|_| ())
             }
             other => other.map(|_| ()),
         }
@@ -596,8 +683,44 @@ mod tests {
         assert!(url.contains("code_challenge_method=S256"));
         assert!(url.contains(&format!("code_challenge={}", pkce.challenge)));
         assert!(url.contains("redirect_uri=http%3A%2F%2F127.0.0.1%3A47824%2Fcallback"));
-        assert!(url.contains("scope=playlist-read-private%20playlist-read-collaborative%20user-read-playback-state%20user-modify-playback-state"));
+        assert!(url.contains("scope=playlist-read-private%20playlist-read-collaborative%20user-read-playback-state%20user-modify-playback-state%20user-read-currently-playing%20user-read-recently-played"));
         assert!(!url.contains("client_secret"));
+    }
+
+    #[test]
+    fn sessions_without_the_new_scopes_ask_to_reconnect() {
+        assert!(lacks_scopes(None));
+        assert!(lacks_scopes(Some(
+            "playlist-read-private playlist-read-collaborative user-read-playback-state user-modify-playback-state"
+        )));
+        assert!(!lacks_scopes(Some(&SCOPES.join(" "))));
+        // Order and extra scopes don't matter.
+        let mut granted: Vec<&str> = SCOPES.to_vec();
+        granted.reverse();
+        granted.push("user-library-read");
+        assert!(!lacks_scopes(Some(&granted.join(" "))));
+    }
+
+    #[test]
+    fn a_refresh_keeps_the_scope_and_refresh_token_it_doesnt_repeat() {
+        let previous = Session {
+            access_token: "old".into(),
+            refresh_token: "r1".into(),
+            expires_at: 0,
+            scope: Some("a b".into()),
+        };
+        let token = TokenResponse { access_token: "new".into(), refresh_token: None, expires_in: Some(10), scope: None };
+        let fresh = SpotifyClient::session_from(token, Some(&previous));
+        assert_eq!(fresh.refresh_token, "r1");
+        assert_eq!(fresh.scope.as_deref(), Some("a b"));
+        let token = TokenResponse {
+            access_token: "x".into(),
+            refresh_token: Some("r2".into()),
+            expires_in: None,
+            scope: Some("c".into()),
+        };
+        let fresh = SpotifyClient::session_from(token, Some(&previous));
+        assert_eq!((fresh.refresh_token.as_str(), fresh.scope.as_deref()), ("r2", Some("c")));
     }
 
     #[test]
@@ -634,6 +757,10 @@ mod tests {
         let body = br#"{"error": {"status": 404, "message": "Player command failed: No active device found", "reason": "NO_ACTIVE_DEVICE"}}"#;
         let error = api_error(404, body);
         assert!(error.is_no_active_device());
+        assert!(!error.is_missing_scope());
+        assert!(api_error(401, br#"{"error": {"status": 401, "message": "Permissions missing"}}"#).is_missing_scope());
+        assert!(api_error(403, br#"{"error": {"status": 403, "message": "Insufficient client scope"}}"#).is_missing_scope());
+        assert!(!api_error(401, br#"{"error": {"status": 401, "message": "The access token expired"}}"#).is_missing_scope());
         let premium = api_error(403, br#"{"error": {"status": 403, "message": "Premium required", "reason": "PREMIUM_REQUIRED"}}"#);
         assert!(premium.to_string().contains("Premium"));
         assert_eq!(
@@ -651,6 +778,10 @@ mod tests {
         let client = SpotifyClient::with_session("id".into(), 0, None, None);
         assert!(!client.is_signed_in());
         assert_eq!(client.playlists(), Err(SpotifyError::NotSignedIn));
+        assert_eq!(client.queue(), Err(SpotifyError::NotSignedIn));
+        assert_eq!(client.recently_played(), Err(SpotifyError::NotSignedIn));
+        assert!(!client.lacks_scopes());
+        assert!(client.context_name("playlist", "../x").is_err());
         assert_eq!(
             client.playlist_tracks("../x"),
             Err(SpotifyError::Other("invalid playlist ID".into()))

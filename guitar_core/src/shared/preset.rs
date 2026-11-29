@@ -111,12 +111,25 @@ pub fn user_preset_dir() -> Option<PathBuf> {
         .or_else(|| super::paths::app_data_dir().map(|dir| dir.join("presets")))
 }
 
+impl Preset {
+    /// Made by the tone estimate of a transcription
+    /// ([`crate::shared::tab::tone::ESTIMATED_TAG`]), not by the user.
+    pub fn is_estimated(&self) -> bool {
+        self.tags.iter().any(|t| t == crate::shared::tab::tone::ESTIMATED_TAG)
+    }
+}
+
 /// One entry in a preset listing: the preset's own `name` field plus the file
-/// it was loaded from (needed for subsequent load/rename/delete calls).
+/// it was loaded from (needed for subsequent load/rename/delete calls), and
+/// what the Presets page groups it by.
 #[derive(Clone, Debug)]
 pub struct PresetListing {
     pub name: String,
     pub path: PathBuf,
+    /// See [`Preset::is_estimated`].
+    pub estimated: bool,
+    pub song: Option<String>,
+    pub artist: Option<String>,
 }
 
 /// Lists every `.json` preset file directly inside `dir` (non-recursive),
@@ -137,8 +150,11 @@ pub fn list_presets(dir: &Path) -> Vec<PresetListing> {
         .filter_map(|path| {
             let preset = load_from_file(&path).ok()?;
             Some(PresetListing {
+                estimated: preset.is_estimated(),
                 name: preset.name,
                 path,
+                song: preset.song,
+                artist: preset.artist,
             })
         })
         .collect();
@@ -270,6 +286,8 @@ mod tests {
         let listings = list_presets(&dir);
         let names: Vec<&str> = listings.iter().map(|l| l.name.as_str()).collect();
         assert_eq!(names, vec!["Preset A", "Preset B"]);
+        assert!(listings.iter().all(|l| !l.estimated));
+        assert_eq!(listings[0].song.as_deref(), Some("Test Song"));
 
         // Clean up.
         let _ = fs::remove_dir_all(&dir);

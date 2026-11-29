@@ -381,6 +381,136 @@ pub fn extract_notes(post: &Posteriors, params: &CrnnParams) -> Vec<NoteEstimate
     notes
 }
 
+/// STFT size for [`merge_unstruck_repeats`]: 64 ms at 16 kHz, one frame
+/// per posterior frame (hop 10 ms).
+const STFT: usize = 1024;
+const STFT_HOP: usize = SAMPLE_RATE as usize / FRAME_RATE as usize;
+
+/// Magnitude spectra of `audio` (16 kHz) for frames `range`, frame `k`
+/// centred on `k / 100` s (Hann window).
+fn spectra(audio: &[f32], range: std::ops::Range<usize>) -> Vec<Vec<f32>> {
+    use rustfft::num_complex::Complex32;
+    static FFT: OnceLock<Arc<dyn rustfft::Fft<f32>>> = OnceLock::new();
+    let fft = FFT.get_or_init(|| rustfft::FftPlanner::new().plan_fft_forward(STFT));
+    range
+        .map(|k| {
+            let centre = (k * STFT_HOP) as isize;
+            let mut buf: Vec<Complex32> = (0..STFT)
+                .map(|j| {
+                    let idx = centre + j as isize - (STFT / 2) as isize;
+                    let x = usize::try_from(idx)
+                        .ok()
+                        .and_then(|i| audio.get(i))
+                        .copied()
+                        .unwrap_or(0.0);
+                    let w = 0.5 - 0.5 * (std::f32::consts::TAU * j as f32 / STFT as f32).cos();
+                    Complex32::new(x * w, 0.0)
+                })
+                .collect();
+            fft.process(&mut buf);
+            buf[..STFT / 2].iter().map(|c| c.norm()).collect()
+        })
+        .collect()
+}
+
+/// Whether the onset of `pitch` at frame `i` shows a new attack in the
+/// audio: the pitch's first four harmonics get at least 1 dB louder
+/// (40 ms after vs 50 ms before), or the broadband spectral flux peaks
+/// at twice its level over the previous half second.
+fn audio_attack(audio: &[f32], i: usize, pitch: u8) -> bool {
+    const BEFORE: usize = 51;
+    const AFTER: usize = 5;
+    let from = i.saturating_sub(BEFORE);
+    let spec = spectra(audio, from..i + AFTER + 1);
+    let at = |k: usize| &spec[k - from];
+    let bin_hz = SAMPLE_RATE as f32 / STFT as f32;
+    let f0 = 440.0 * 2f32.powf((pitch as f32 - 69.0) / 12.0);
+    let harmonics = |k: usize| -> f32 {
+        let col = at(k);
+        (1..=4)
+            .map(|h| {
+                let bin = (f0 * h as f32 / bin_hz).round() as usize;
+                (bin.saturating_sub(1)..=bin + 1)
+                    .filter_map(|b| col.get(b))
+                    .map(|m| m * m)
+                    .sum::<f32>()
+            })
+            .sum()
+    };
+    let flux = |k: usize| -> f32 {
+        if k == 0 || k <= from {
+            return 0.0;
+        }
+        at(k)
+            .iter()
+            .zip(at(k - 1))
+            .map(|(a, b)| (a.ln_1p() - b.ln_1p()).max(0.0))
+            .sum()
+    };
+    let mean = |a: usize, b: usize, f: &dyn Fn(usize) -> f32| {
+        (a..b).map(f).sum::<f32>() / (b - a).max(1) as f32
+    };
+    let before = mean(i.saturating_sub(6), i.saturating_sub(1), &harmonics);
+    let after = mean(i + 1, i + AFTER, &harmonics);
+    let louder_db = 10.0 * ((after + 1e-9) / (before + 1e-9)).log10();
+    let peak = (i.saturating_sub(2)..=i + 2).map(flux).fold(0.0f32, f32::max);
+    let typical = mean(i.saturating_sub(BEFORE - 1), i.saturating_sub(3), &flux);
+    louder_db >= 1.0 || peak >= 2.0 * (typical + 1e-6)
+}
+
+/// Merges back sustained notes that the model re-started without a new
+/// attack. Distortion makes the CRNN fire weak onsets inside long notes
+/// (GuitarSet solos through "Metal High Gain": 3.5x the false re-attacks
+/// of the clean recordings), so one held note became several struck ones.
+/// A note is folded into the previous note of its pitch when that one
+/// still sounds (ended at most 150 ms before), nothing else is struck
+/// with it (35 ms), the model's activity stayed at 0.5 or more over the
+/// 60 ms before, and the audio shows no attack ([`audio_attack`]).
+/// `audio` is the input of [`posteriors`] (16 kHz).
+pub fn merge_unstruck_repeats(
+    mut notes: Vec<NoteEstimate>,
+    post: &Posteriors,
+    audio: &[f32],
+) -> Vec<NoteEstimate> {
+    let n = post.len();
+    if n == 0 {
+        return notes;
+    }
+    notes.sort_by(|a, b| a.start.total_cmp(&b.start).then(a.pitch.cmp(&b.pitch)));
+    let mut alive = vec![true; notes.len()];
+    // Latest kept note of each MIDI pitch.
+    let mut last: [Option<usize>; 128] = [None; 128];
+    for j in 0..notes.len() {
+        let e = notes[j];
+        let p = e.pitch as usize;
+        let previous = last[p].filter(|&d| {
+            notes[d].start < e.start - 0.03 && notes[d].end >= e.start - 0.15
+        });
+        let Some(d) = previous else {
+            last[p] = Some(j);
+            continue;
+        };
+        let isolated = !notes
+            .iter()
+            .any(|o| o.pitch != e.pitch && (o.start - e.start).abs() < 0.035);
+        let i = ((e.start * FRAME_RATE).round().max(0.0) as usize).min(n - 1);
+        let q = p - LOWEST_MIDI as usize;
+        let held = (i.saturating_sub(6)..i).all(|k| post.frame[k][q] >= 0.5);
+        if isolated && held && !audio_attack(audio, i, e.pitch) {
+            alive[j] = false;
+            notes[d].end = notes[d].end.max(e.end);
+            notes[d].amplitude = notes[d].amplitude.max(e.amplitude);
+        } else {
+            last[p] = Some(j);
+        }
+    }
+    notes
+        .into_iter()
+        .zip(alive)
+        .filter_map(|(note, keep)| keep.then_some(note))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -478,5 +608,56 @@ mod tests {
         assert!((notes[0].end - 0.80).abs() < 1e-6, "{}", notes[0].end);
         assert!((notes[1].start - 1.50).abs() < 1e-6);
         assert!((notes[1].end - 2.00).abs() < 1e-6, "{}", notes[1].end);
+    }
+
+    /// A decaying A3 (harmonics included) plucked at `plucks` seconds.
+    fn plucked(plucks: &[f64], secs: f64) -> Vec<f32> {
+        let rate = SAMPLE_RATE as f64;
+        let f = 220.0;
+        (0..(secs * rate) as usize)
+            .map(|i| {
+                let t = i as f64 / rate;
+                let since = plucks
+                    .iter()
+                    .filter(|&&p| p <= t)
+                    .map(|p| t - p)
+                    .fold(f64::MAX, f64::min);
+                if since == f64::MAX {
+                    return 0.0;
+                }
+                let env = 0.3 * (-since * 2.0).exp();
+                let tone: f64 = (1..=6)
+                    .map(|h| (std::f64::consts::TAU * f * h as f64 * t).sin() / h as f64)
+                    .sum();
+                (env * tone) as f32
+            })
+            .collect()
+    }
+
+    fn held(start: f64, end: f64) -> NoteEstimate {
+        NoteEstimate {
+            start,
+            end,
+            pitch: 57,
+            amplitude: 0.6,
+        }
+    }
+
+    #[test]
+    fn a_held_note_restarted_without_an_attack_is_merged() {
+        let p = 57 - LOWEST_MIDI as usize;
+        let mut post = empty(300);
+        for f in &mut post.frame[20..290] {
+            f[p] = 0.9;
+        }
+        // One pluck at 0.2 s; the model split the note at 1.2 s.
+        let audio = plucked(&[0.2], 3.0);
+        let notes = vec![held(0.2, 1.19), held(1.2, 2.9)];
+        let merged = merge_unstruck_repeats(notes.clone(), &post, &audio);
+        assert_eq!(merged.len(), 1, "{merged:?}");
+        assert!((merged[0].end - 2.9).abs() < 1e-9);
+        // Picked again at 1.2 s: both notes stay.
+        let audio = plucked(&[0.2, 1.2], 3.0);
+        assert_eq!(merge_unstruck_repeats(notes, &post, &audio).len(), 2);
     }
 }

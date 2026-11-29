@@ -19,13 +19,13 @@ missing.
   \node[box, below=of in] (dec) {Decode + SHA-256};
   \node[opt, below=of dec] (sep) {Separation\\BS-RoFormer / Demucs};
   \node[opt, right=12mm of sep] (beat) {Beats, bars, meter\\Beat This! / DSP};
-  \node[box, below=of sep] (pan) {Pan split\\(left / centre / right)};
+  \node[box, below=of sep] (pan) {Guitar parts: lead/rhythm\\model, else pan split};
   \node[box, below=of pan] (notes) {Guitar notes per part\\GAPS / v2 / Basic Pitch};
   \node[box, below=of notes] (tech) {Techniques\\(Basic Pitch contour)};
-  \node[box, left=12mm of notes] (bass) {Bass notes\\Basic Pitch};
+  \node[box, left=12mm of notes] (bass) {Bass; piano, strings,\\vocals (optional)\\Basic Pitch};
   \node[box, below=of tech] (arr) {Arrange: quantise,\\fingering, tuning, notation};
-  \node[box, below=of arr] (out) {GP5 tab + \code{.gvtab.json}\\in the tab repository};
-  \node[opt, right=12mm of out] (tone) {Tone estimate per guitar\\(in progress, optional)};
+  \node[box, below=of arr] (out) {GP5 tab + \code{.gvtab.json}\\+ isolated track audio};
+  \node[opt, right=12mm of out] (tone) {Tone estimate per guitar\\(experimental, optional)};
   \draw[arr] (in) -- (dec);
   \draw[arr] (dec) -- (sep);
   \draw[arr] (dec.east) -| (beat.north);
@@ -56,30 +56,46 @@ Stage & Default & File & Without the optional part \\
 \midrule
 Source & file (mp3, flac, ogg, wav, m4a) or YouTube & \file{transcribe/youtube.rs} & -- \\
 Separation & BS-RoFormer SW (MSST, Python) & \file{transcribe/separation.rs} & Demucs \code{htdemucs_6s}; else the full mix, one guitar track \\
-Guitar parts & pan split & \file{transcribe/stereo.rs} & one guitar track (mono input or no separation) \\
+Lead/rhythm split & listra92's Mel-Band RoFormer (\code{install_lead_rhythm.sh}) & \file{transcribe/separation.rs}, \file{transcribe/mod.rs} & pan split \\
+Guitar parts & rhythm stem as one part, plus the lead stem when it holds a part & \file{transcribe/mod.rs} (\code{transcribe_guitars}), \file{transcribe/stereo.rs} & pan split; one guitar track with mono input or no separation \\
+Lead/backing vocals & aufr33/viperx karaoke Mel-Band RoFormer (\code{install_lead_backing_vocals.sh}); backing kept at 6\% of the vocal power & \file{transcribe/mod.rs} (\code{split_vocals}), \file{transcribe/separation.rs} & one vocal track \\
+Other instruments & piano, strings/synth and vocal tracks (Basic Pitch) & \file{transcribe/others.rs} & none with \cmd{--no-others} or without separation \\
 Beats and bars & Beat This! final0 (small0) & \file{transcribe/beat_net.rs} & DSP tracker, 4/4 only (\file{beats.rs}) \\
 Guitar notes & GAPS CRNN; v2 if chosen & \file{transcribe/guitar_crnn.rs} & Basic Pitch \\
 Bass notes & Basic Pitch & \file{transcribe/basic_pitch.rs} & -- \\
 Techniques & contour rules & \file{transcribe/techniques.rs} & -- \\
 Fingering & learned tagger (6 strings) & \file{transcribe/fingering_net.rs} & Viterbi (\file{arrange.rs}) \\
 Notation & quantise, tuplets, ties, tuning & \file{transcribe/arrange.rs} & -- \\
-Output & GP5 + sidecar & \file{shared/tab/export.rs}, \file{repository.rs} & -- \\
+Output & GP5 + sidecar + track audio & \file{shared/tab/export.rs}, \file{repository.rs} & no track audio without separation \\
+Tone & off (``Estimar o timbre'', \cmd{--tone}) & \file{tone/} & -- \\
 \bottomrule
 \end{tabularx}
 \end{table}
 
 \subsection{Entry points}
 
-\begin{itemize}
+\begin{itemize}\setlength{\emergencystretch}{2em}
 \item \textbf{Tabs page}, button ``Transcrever áudio'', and the Spotify page
   for a track without a tab (\file{frontend/ui/transcribe.rs}). The form lets
-  the user pick a file or search YouTube, and choose the guitar model and the
-  fingering engine.
-\item \textbf{Batch CLI}, which skips audio already in the repository (also
-  \code{--youtube}):
+  the user pick a file or search YouTube, choose the guitar model and the
+  fingering engine, and tick the optional stages: ``Teclados, cordas e voz''
+  (piano, strings/synth and vocal tracks, on by default) and ``Estimar o timbre
+  (experimental)''. There is no option for the number of tracks: the pipeline
+  decides per song how many guitar and vocal parts there are
+  (Section~\ref{sec:lead-rhythm}). With tone estimation on, the ``My guitar'' row records
+  about a minute of the player's guitar, or takes a DI file, so tone estimates
+  are fitted for that guitar (\file{frontend/ui/guitar_calibration.rs}).
+\item \textbf{Batch CLI} (\file{guitar_desktop/src/transcribe.rs}), which skips
+  audio already in the repository unless given \cmd{--force}:
 \begin{verbatim}
 cargo run --release -p guitar_desktop --bin transcribe -- <paths>
 \end{verbatim}
+  Options: \cmd{--youtube <query>}, \cmd{--guitar-model gaps|electric},
+  \cmd{--fingering learned|viterbi}, \cmd{--no-separation},
+  \cmd{--no-guitar}, \cmd{--no-bass}, \cmd{--no-others},
+  \cmd{--tone},
+  \cmd{--guitar-di <wav>} (the player's guitar for the tone estimate; else the
+  app's saved calibration), \cmd{--artist}, \cmd{--title}, \cmd{--repo}.
 \item \textbf{YouTube} (\file{transcribe/youtube.rs}): wraps the external
   \code{yt-dlp}; searches without an API key, ranks results by title words,
   ``Artist -- Topic'' channels, penalties for live/cover/karaoke and closeness
@@ -97,11 +113,31 @@ The result goes to the local tab repository
   rounded per bar, as GP5 requires.
 \item \file{Artist - Title.gvtab.json}, the \term{sidecar} (\code{TabMetadata}):
   the source audio's SHA-256 (to skip or replace repeats), the engines used
-  (separator, note model, beat model, fingering), the YouTube ID when there is
-  one, and the time in the audio of every bar (\code{bar_audio_secs}). The tab
-  player uses the bar times (\code{TabMetadata::sync_map}) to play the original
+  (separator and second-stage models, note model, beat model, fingering), the
+  YouTube ID when there is one, the time in the audio of every bar
+  (\code{bar_audio_secs}), and per track the stem it was transcribed from
+  (\code{TrackInfo::stem}, for example \cmd{guitar (solo)}). The tab player
+  uses the bar times (\code{TabMetadata::sync_map}) to play the original
   recording in exact sync, whatever the GP5 tempo rounding.
+\item \file{Artist - Title.tracks/trackN.flac}, with separation: each track's
+  isolated audio (the guitar part's own audio, the bass stem, the piano, other
+  or vocals stem) as mono 16-bit FLAC (\code{audio_file::write_flac_mono};
+  \code{repository::save_with_audio}, \code{write_track_audio}; the file is
+  recorded in \code{TrackInfo::audio}). For a tab transcribed before this
+  existed, \code{transcribe::separate_tab_tracks} separates the recording again
+  and rebuilds each track's audio from its \code{TrackInfo::stem}.
 \end{itemize}
+
+\subsection{The Tabs page}
+
+The Tabs page (\file{frontend/ui/tab_player.rs}) shows a tab as tablature, as
+standard notation (\file{frontend/ui/notation.rs}) or both, with chord names
+above the beats (\file{shared/tab/chords.rs}). Its Tracks card has a checkbox
+and a Solo button per track, and for each track with isolated audio a choice
+between ``synth'' (the tab's notes played by the synth) and ``original'' (the
+isolated audio, played on the recording's clock with the transcription's
+sync). A ``Separate tracks'' button runs \code{separate_tab_tracks} for a
+transcribed tab that has no isolated audio yet.
 
 \subsection{Cost}
 
@@ -109,14 +145,21 @@ On the laptop (RTX 4070, 8\,GB): a 4.4-minute song takes about 70\,s and
 2.4\,GB of RAM \measured; BS-RoFormer separation alone is 34\,s on a 261\,s
 song. The CRNN windows are the memory peak (about 600\,MB each in tract, so at
 most 4 at a time). The tract crates are built with \cmd{opt-level = 3} even in
-debug builds, otherwise transcription takes minutes.
+debug builds, otherwise transcription takes minutes. The lead/rhythm model
+needs about 2\,GB of free GPU memory and takes about 20\,s on a 5-minute guitar
+stem; the karaoke model about 2.5\,GB and 30\,s on a 5-minute vocal stem (as
+stated in the install scripts).
 
 \begin{inapp}[: tone estimate, experimental \done]
 An optional last stage: with
 ``Estimar o timbre (experimental)'' checked in the Transcribe form (setting
-\code{AppSettings::transcription_tone}), each guitar part's audio and notes go
-to \code{tone::estimate_from_transcription}, and the estimated chain is saved as
-a user preset tagged with the song and the track (\code{tone::save_preset}), so
-the Tabs page can suggest it. It needs separation. The method is the subject of
-the companion document \file{docs/papers/tone-estimation/}.
+\code{AppSettings::transcription_tone}, \cmd{--tone} in the CLI), each guitar
+part's audio and notes go to \code{tone::estimate_from_transcription}; with the
+lead/rhythm model, the solo is estimated on the lead stem. Two user presets are
+saved per track, tagged with the song and the track (\code{tone::save_presets}):
+the search result and the nearest factory preset with a matching filter, so
+the Tabs page can suggest them. It needs separation. The ``My guitar''
+calibration, when present, fits the estimates for the player's guitar. The
+method is the subject of the companion document
+\file{docs/papers/tone-estimation/}.
 \end{inapp}

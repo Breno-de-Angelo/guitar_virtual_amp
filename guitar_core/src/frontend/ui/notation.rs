@@ -17,7 +17,7 @@ use eframe::epaint::{CubicBezierShape, QuadraticBezierShape};
 use super::music_glyphs::{self, flag_count};
 use super::tab_view::{BarLayout, NoteMarks, Palette};
 use crate::frontend::lib::practice::NoteKey;
-use crate::shared::tab::model::{MasterBar, Score, ScoreTrack, TabBeat, TrackBar, TICKS_PER_QUARTER};
+use crate::shared::tab::model::{Harmonic, MasterBar, Score, ScoreTrack, TabBeat, TrackBar, TICKS_PER_QUARTER};
 
 /// Distance between two staff lines.
 pub const SPACE: f32 = 9.0;
@@ -380,7 +380,7 @@ fn prepare_voice(
                     } else {
                         let string = (note.string as usize).clamp(1, track.string_count());
                         let open = track.tuning.get(string - 1).copied().unwrap_or(40) as i32;
-                        let midi = open + track.capo + note.fret as i32 + WRITTEN_OCTAVE;
+                        let midi = open + track.capo + note.semitones() + WRITTEN_OCTAVE;
                         let (step, alter) = spell(midi, key);
                         let current = in_force.get(&step).copied().unwrap_or(alters[step.rem_euclid(7) as usize]);
                         in_force.insert(step, alter);
@@ -388,7 +388,9 @@ fn prepare_voice(
                         let accidental = (alter != current && !note.tie).then_some((alter, 0));
                         let kind = if note.dead {
                             HeadKind::Cross
-                        } else if note.harmonic {
+                        } else if note.harmonic.is_some_and(|h| h != Harmonic::Pinch) {
+                            // Pinch harmonics are written as the fretted
+                            // note with "P.H." over it.
                             HeadKind::Diamond
                         } else {
                             HeadKind::Normal

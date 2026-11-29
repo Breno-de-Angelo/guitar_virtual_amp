@@ -76,8 +76,10 @@ string and merges all guitars of one class. Its weights are non-commercial.
   fine-tune (``v2'', below), chosen in the Transcribe form or with
   \cmd{--guitar-model electric}. Local file only, because EGDB has no licence.
 \item \textbf{Fallback and bass}: Basic Pitch (\file{transcribe/basic_pitch.rs},
-  bundled, Apache-2.0; 22.05\kHz, 2\,s windows). It always transcribes the bass,
-  and the guitar when the CRNN is not installed. With the CRNN it still runs on
+  bundled, Apache-2.0; 22.05\kHz, 2\,s windows). It always transcribes the bass
+  and the separator's piano, other and vocals stems (with per-stem thresholds,
+  Section~\ref{sec:other-stems}), and the guitar when the CRNN is not
+  installed. With the CRNN it still runs on
   the guitar audio, only for its pitch contour (Section~\ref{sec:techniques}).
 \item \code{prune_weak} removes weak simultaneous detections and, for Basic
   Pitch, likely overtones.

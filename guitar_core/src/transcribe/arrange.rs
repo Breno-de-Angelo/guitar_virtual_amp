@@ -8,7 +8,7 @@
 use super::basic_pitch::NoteEstimate;
 use super::techniques::Technique;
 use crate::shared::tab::model::{
-    MasterBar, Score, ScoreTrack, TICKS_PER_QUARTER, TabBeat, TabNote, TrackBar,
+    Harmonic, MasterBar, Score, ScoreTrack, SlideOut, TICKS_PER_QUARTER, TabBeat, TabNote, TrackBar,
 };
 
 /// Widest fretted-note stretch inside one chord.
@@ -446,9 +446,12 @@ pub fn quantize(
     for event in &mut events {
         event.pitches.sort_by(|a, b| b.1.total_cmp(&a.1));
         event.pitches.truncate(max_notes.max(1));
-        // Techniques belong to single notes.
+        // Most techniques belong to single notes.
         if event.pitches.len() != 1 {
-            event.techniques.clear();
+            for (_, t) in &mut event.techniques {
+                *t = t.in_chord();
+            }
+            event.techniques.retain(|(_, t)| !t.is_none());
         }
     }
     events.sort_by_key(|e| e.tick);
@@ -720,6 +723,14 @@ pub fn fret_events_with(
         loop {
             let ps: Vec<u8> = pitches.iter().map(|p| p.0).collect();
             let mut found = candidates(&ps, &spec.tuning, spec.max_fret);
+            // A natural harmonic above the last fret is touched lower down.
+            if let [p] = ps[..]
+                && found.is_empty()
+                && event.technique(p).harmonic == Some(Harmonic::Natural)
+                && let Some(at) = natural_harmonic_at(p, &spec.tuning, 1)
+            {
+                found.push(vec![at]);
+            }
             if !found.is_empty() || pitches.len() <= 1 {
                 found.sort_by(|a, b| event_cost(a, &pitches).total_cmp(&event_cost(b, &pitches)));
                 found.truncate(MAX_CANDIDATES);
@@ -918,6 +929,27 @@ fn push_rest(
     }
 }
 
+/// Natural harmonics: semitones above the open string, and the fret
+/// touched for them (the octave first: it is the one played most).
+const NATURAL_HARMONICS: [(i16, i16); 5] = [(12, 12), (19, 7), (24, 5), (28, 4), (31, 3)];
+
+/// `(string, fret)` where a natural harmonic sounding at `pitch` is
+/// touched, on string `prefer` when it can be.
+fn natural_harmonic_at(pitch: u8, tuning: &[u8], prefer: u8) -> Option<(u8, i16)> {
+    let on = |string: u8| {
+        let open = *tuning.get(string as usize - 1)? as i16;
+        NATURAL_HARMONICS
+            .iter()
+            .find(|(up, _)| open + up == pitch as i16)
+            .map(|(_, fret)| (string, *fret))
+    };
+    on(prefer).or_else(|| {
+        NATURAL_HARMONICS.iter().find_map(|(up, fret)| {
+            (1..=tuning.len() as u8).find(|&s| tuning[s as usize - 1] as i16 + up == pitch as i16).map(|s| (s, *fret))
+        })
+    })
+}
+
 /// Lays fretted events out as bars of `grid.bar_beats` quarter notes.
 pub fn build_track(
     spec: &InstrumentSpec,
@@ -966,32 +998,58 @@ pub fn build_track(
             let tab_notes: Vec<(TabNote, Technique)> = notes
                 .iter()
                 .map(|(pitch, string, fret, amp)| {
+                    let mut t = event.technique(*pitch);
+                    let (mut string, mut fret) = (*string, *fret);
+                    if t.harmonic == Some(Harmonic::Natural) {
+                        // Written where it is touched; a pitch no open
+                        // string has as a harmonic wasn't one.
+                        match natural_harmonic_at(*pitch, &spec.tuning, string) {
+                            Some(at) => (string, fret) = at,
+                            None => t.harmonic = None,
+                        }
+                    }
                     let note = TabNote {
-                        string: *string,
-                        fret: *fret,
+                        string,
+                        fret,
                         velocity: (60.0 + 67.0 * amp.clamp(0.0, 1.0)) as u8,
                         ..Default::default()
                     };
-                    (note, event.technique(*pitch))
+                    (note, t)
                 })
                 .collect();
             let pieces = notate(*tick, note_len, subs);
             let notated_end = pieces.last().map(|p| p.0 + p.1).unwrap_or(*tick);
             let last_piece = pieces.len().saturating_sub(1);
             for (i, (at, ticks, value, dotted, tuplet)) in pieces.into_iter().enumerate() {
-                // Bends start on the struck piece, links to the next note
-                // leave from the last tied piece, vibrato lasts throughout.
-                let notes = tab_notes
+                // Bends, slides in, taps and harmonics are on the struck
+                // piece, slides and links out of the note on the last tied
+                // piece; vibrato and palm muting last throughout.
+                let notes: Vec<TabNote> = tab_notes
                     .iter()
-                    .map(|(n, t)| TabNote {
-                        tie: i > 0,
-                        bend: i == 0 && t.bend > 0,
-                        bend_value: if i == 0 { t.bend } else { 0 },
-                        bend_release: i == 0 && t.release,
-                        vibrato: t.vibrato,
-                        slide: i == last_piece && t.slide_out,
-                        hammer: i == last_piece && t.legato_out,
-                        ..n.clone()
+                    .map(|(n, t)| {
+                        let first = i == 0;
+                        let last = i == last_piece;
+                        let slide = if !last {
+                            None
+                        } else if t.slide_out {
+                            Some(if t.slide_legato { SlideOut::Legato } else { SlideOut::Shift })
+                        } else if t.slide_off {
+                            Some(SlideOut::Down)
+                        } else {
+                            None
+                        };
+                        TabNote {
+                            tie: !first,
+                            bend: if first { t.bend_shape() } else { None },
+                            slide_in: if first { t.slide_in } else { None },
+                            vibrato: t.vibrato,
+                            slide,
+                            hammer: last && t.legato_out,
+                            tap: first && t.tap,
+                            harmonic: if first { t.harmonic } else { None },
+                            palm_mute: t.palm_mute,
+                            ..n.clone()
+                        }
                     })
                     .collect();
                 beats.push(TabBeat {
@@ -1000,6 +1058,7 @@ pub fn build_track(
                     value,
                     dotted,
                     tuplet,
+                    palm_mute: notes.iter().any(|n| n.palm_mute),
                     notes,
                     ..Default::default()
                 });
@@ -1349,5 +1408,45 @@ mod tests {
         ));
         let frets = fret_events(&[bent], &spec);
         assert_ne!(frets[0][0].2, 0, "{frets:?}");
+    }
+
+    #[test]
+    fn natural_harmonics_are_written_where_they_are_touched() {
+        let e = [64, 59, 55, 50, 45, 40];
+        assert_eq!(natural_harmonic_at(76, &e, 1), Some((1, 12)));
+        assert_eq!(natural_harmonic_at(83, &e, 1), Some((1, 7)));
+        // On the string the fingering chose when it can be.
+        assert_eq!(natural_harmonic_at(64, &e, 6), Some((6, 5)));
+        assert_eq!(natural_harmonic_at(64, &e, 1), Some((5, 7)));
+        // 61 is no open string's harmonic.
+        assert_eq!(natural_harmonic_at(61, &e, 1), None);
+        // Above the last fret, it is still placed.
+        let mut high = event(0, 960, &[(92, 0.8)]);
+        high.techniques.push((
+            92,
+            Technique {
+                harmonic: Some(Harmonic::Natural),
+                ..Default::default()
+            },
+        ));
+        let spec = guitar_spec(&[note(40, 0.0, 1.0)]);
+        assert_eq!(fret_events(&[high], &spec)[0], vec![(92, 1, 4, 0.8)]);
+    }
+
+    #[test]
+    fn chords_keep_only_their_palm_mute() {
+        let t = Technique {
+            palm_mute: true,
+            vibrato: true,
+            slide_out: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            t.in_chord(),
+            Technique {
+                palm_mute: true,
+                ..Default::default()
+            }
+        );
     }
 }

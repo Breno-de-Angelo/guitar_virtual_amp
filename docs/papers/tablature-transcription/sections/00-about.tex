@@ -52,8 +52,8 @@ agents), \file{scripts/train/README.md} (training and Python benchmarks). The
 companion document on estimating a recording's guitar tone is
 \file{docs/papers/tone-estimation/}.
 
-\paragraph{Snapshot.} Numbers and code descriptions are as of 25 November 2026
-(commit \code{25afb6d} plus the uncommitted work described where relevant).
+\paragraph{Snapshot.} Numbers and code descriptions are as of 28 November 2026
+(commit \code{05d6a02}).
 When the code changes, the ``In Guitar Virtual Amp'' boxes and Part~III are the
 parts to update.
 
@@ -75,12 +75,12 @@ model. All numbers in the last two columns are \measured{} unless marked.}
 \toprule
 Stage & Best published & App uses & Our best number & Main gap \\
 \midrule
-Separation (\S\ref{sec:separation}) & Band-split transformers (BS-RoFormer) & BS-RoFormer SW, else Demucs \code{htdemucs_6s} & Real songs: F50 0.41 (mix) $\to$ 0.70 (stem) & All guitars in one stem \\
+Separation (\S\ref{sec:separation}) & Band-split transformers (BS-RoFormer) & BS-RoFormer SW, else Demucs \code{htdemucs_6s}; lead/rhythm model & Real songs: F50 0.41 (mix) $\to$ 0.70 (stem) & Two rhythm guitars in the same spot \\
 Note transcription (\S\ref{sec:notes}) & Guitar CRNNs (GAPS); MuScriptor on mixes & GAPS CRNN; v2 as local option & EGSet12 (real amp) 0.89; GOAT amp renders 0.71 & Distorted guitar in real mixes: 0.56 \\
 Rhythm (\S\ref{sec:rhythm}) & Beat This! & Beat This! final0 + bar Viterbi & Beat F 0.97 (accompaniment), 0.55 (solo) & Solo lines; compound meters \\
 Fingering (\S\ref{sec:fingering}) & Learned seq2seq, audio-conditioned (TART) & Learned tagger (local), else Viterbi & String accuracy, true notes: 0.62 solo, 0.81 EGDB & Few players in training data \\
 Techniques (\S\ref{sec:techniques}) & Learned per-note classifier (TART) & Rules on the pitch contour & Bends found 35--56\%, vibrato 20--40\% & No palm mute, harmonics; distortion \\
-Whole tab (\S\ref{sec:benchmark}) & TART: 54\% Tab F1, solo guitar \reported{} & All of the above & Tab F1 0.65 on separated mixes (tagger) & No real-song benchmark yet \\
+Whole tab (\S\ref{sec:benchmark}) & TART: 54\% Tab F1, solo guitar \reported{} & All of the above & Tab F1 0.65 on separated mixes (tagger) & Real-song benchmark only started \\
 \bottomrule
 \end{tabularx}
 \end{table}

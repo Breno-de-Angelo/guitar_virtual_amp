@@ -19,9 +19,11 @@ this description.
 \item \code{tone::estimate_from_notes(target, notes, &Options)} \done: renders the
   stand-in dry signal from notes with the plucked-string model, then calls
   \code{estimate}.
-\item \code{tone::estimate_from_transcription(audio, notes, &Options)} \done: the
-  same, from the transcriber's notes (the model's mean posterior stands in for
-  velocity: $v = 0.4 + 0.6\,a$, clamped to $[0.05, 1]$).
+\item \code{tone::estimate_from_transcription(audio, notes, guitar, &Options)}
+  \done: the same, from the transcriber's notes (the model's mean posterior
+  stands in for velocity: $v = 0.4 + 0.6\,a$, clamped to $[0.05, 1]$).
+  \code{guitar} is an \code{Option<&GuitarColour>}: the player's calibrated
+  colour, applied to the stand-in when present (Section~\ref{sec:impl-colour}).
 \item \code{tone::save_presets(estimate, title, artist, track)} \done: writes
   two user presets per track with their match IRs (Section~\ref{sec:impl-save}).
 \end{itemize}
@@ -122,6 +124,28 @@ transcribed notes is 0.85\dB{} (mean absolute, per band) from the colour from
 labelled notes, against 2.48\dB{} between two recordings \measured{}
 (\code{eval::calibration_from_transcription}): transcription errors are a small
 part of the measurement's noise.
+
+The calibration also sets the input gain (commit \code{1d62d52}). Every saved
+chain assumes the guitar reaches it at $-20$\,dBFS RMS (\code{REFERENCE_LEVEL} =
+0.1, Section~\ref{sec:impl-save}), and real interfaces deliver guitars well
+below or above that. So \code{GuitarCalibration::level} stores the playing
+level, measured by \code{tone::played_level}: the recording is cut into
+100\ms{} frames, a frame counts as played when its RMS is above the larger of
+12\dB{} over the quietest tenth of the frames (the noise floor) and 40\dB{}
+under the loudest twentieth, and the level is the RMS from the first to the last
+played frame (silence at the ends is left out, pauses in between stay in). When
+the measurement finishes, the panel sets \code{UiPrefs::input_gain_db} to the
+gain that brings that level to \code{REFERENCE_LEVEL}
+(\code{calibrated_input_gain_db}, from \code{tone::gain_to_reference_db}). An
+in-app take already went through the input gain set at the time, so that gain
+is added back; a DI file is taken as recorded at 0\dB. The result is clamped to
+$\pm$24\dB, the range of the Settings page's control; when the guitar would need
+more, the panel says by how many decibels it is still short and suggests the
+interface's own gain. \code{AudioApp::update} copies the setting to the audio
+thread every frame, where \code{controls::MAX_INPUT_GAIN} (15.85, +24\dB) caps
+it again. The gain is set once, when a calibration finishes; calibrations saved
+before \code{1d62d52} have no level (\code{None}) and set nothing until the
+player calibrates again.
 \end{inapp}
 
 \subsection{The distance}
@@ -317,10 +341,15 @@ When the player's guitar is calibrated, both are fitted for it.
 \code{Candidate::chain_with_ir} builds the saved chain:
 \begin{enumerate}
 \item a clean gain stage (a Compressor at ratio 1 whose make-up gain is the
-  estimated input level divided by \code{REFERENCE_LEVEL} = 0.1) when the
+  estimated input level divided by \code{REFERENCE_LEVEL} = 0.1, clamped to
+  \code{tone::MAX_INPUT_GAIN} = 5, the top of the make-up knob) when the
   estimate plays the guitar more than 1\dB{} away from the $-20$\,dBFS RMS
   the renderer assumes for a live DI, so the pedals are driven as in the
-  estimate (a unit test checks this);
+  estimate (a unit test checks this). This holds only if the live guitar really
+  arrives at $-20$\,dBFS, which is what the calibrated input gain
+  (Section~\ref{sec:impl-colour}) is for. The cap of 5 (+14\dB) is a separate
+  constant from \code{controls::MAX_INPUT_GAIN}, which caps the app's input
+  gain;
 \item the pedals;
 \item the match IR in a Cabinet pedal.
 \end{enumerate}
@@ -328,5 +357,25 @@ When the player's guitar is calibrated, both are fitted for it.
 from being suggested for another. In the Transcribe form, ``Estimar o timbre
 (experimental)'' (\code{AppSettings::transcription_tone}, off by default, needs
 separation) adds a last stage to \code{transcribe::run} that estimates each
-guitar part from its own audio (its pan region of the stem) and notes; the form
-says it takes about 30\,s per guitar.
+guitar part from its own audio (\code{GuitarPart::audio}) and notes, with the
+calibrated colour when there is one; the form says it takes about 30\,s per
+guitar. Which audio a part has depends on how \code{transcribe_guitars} found
+the parts:
+\begin{itemize}
+\item \textbf{With the lead/rhythm model installed}
+  (\code{separation::split_lead}, a Mel-Band RoFormer for local use only): the
+  rhythm part gets the rhythm stem, which is the guitar stem minus the lead stem,
+  mixed to mono and not split by pan. The lead part, ``Guitarra solo (IA)'', gets
+  the lead stem, also in mono.
+\item \textbf{Without the lead/rhythm model}: each part gets its pan region of
+  the guitar stem, or the whole stem when the pan split finds a single part.
+\end{itemize}
+
+\begin{caution}[: the lead part's window can hold bleed]
+The lead stem also holds some of the other guitars where no solo plays. So
+\code{gate_lead_notes} keeps only the lead notes that start in 0.5\,s windows
+where the lead stem is within 12\dB{} of the rhythm stem. The tone stage still
+gets the whole lead stem as audio. The 12\,s window the estimator picks can
+therefore contain bleed where the stand-in, which plays only the kept notes, is
+silent. This is a known limitation, not yet measured.
+\end{caution}

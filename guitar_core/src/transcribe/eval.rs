@@ -110,7 +110,7 @@ fn tab_notes(score: &Score, track: usize, map: &dyn Fn(f64) -> f64) -> Vec<(f64,
             for beat in voice {
                 for n in beat.notes.iter().filter(|n| !n.tie && !n.dead) {
                     let open = t.tuning.get(n.string as usize - 1).copied().unwrap_or(40) as i32;
-                    let pitch = (open + t.capo + n.fret as i32).clamp(0, 127) as u8;
+                    let pitch = (open + t.capo + n.semitones()).clamp(0, 127) as u8;
                     out.push((map(occ.tick_to_secs(beat.start)), pitch, n.string, n.fret));
                 }
             }
@@ -923,7 +923,7 @@ fn tab_flags(score: &Score, track: usize, map: &dyn Fn(f64) -> f64) -> Vec<(f64,
             for beat in voice {
                 for n in beat.notes.iter().filter(|n| !n.tie && !n.dead) {
                     let open = t.tuning.get(n.string as usize - 1).copied().unwrap_or(40) as i32;
-                    let pitch = (open + t.capo + n.fret as i32).clamp(0, 127) as u8;
+                    let pitch = (open + t.capo + n.semitones()).clamp(0, 127) as u8;
                     // Links to the next note may sit on the last tied piece.
                     let linked = |f: fn(&crate::shared::tab::model::TabNote) -> bool| {
                         f(n) || voice.iter().any(|b| {
@@ -933,7 +933,12 @@ fn tab_flags(score: &Score, track: usize, map: &dyn Fn(f64) -> f64) -> Vec<(f64,
                                     .any(|m| m.tie && m.string == n.string && f(m))
                         })
                     };
-                    let flags = [n.bend, linked(|m| m.slide), linked(|m| m.hammer), n.vibrato];
+                    let flags = [
+                        n.bend.is_some(),
+                        linked(|m| m.slide.is_some_and(|s| s.to_next())),
+                        linked(|m| m.hammer),
+                        n.vibrato,
+                    ];
                     out.push((map(occ.tick_to_secs(beat.start)), pitch, flags));
                 }
             }
@@ -1574,11 +1579,11 @@ fn manifest_notes(path: &Path) -> Option<Vec<LabelledNote>> {
 /// `scripts/train/prepare_data.py` writes both. Reports per group the
 /// median F1 of the final tab (80 ms) and of the raw model notes (50 ms),
 /// octave errors, and, for recordings labelled with a technique (`bend`,
-/// `vibrato`, `slide`, `legato`, or `none`), the share of matched notes of
+/// `vibrato`, `slide`, `legato`, `palm`, `harmonic`, or `none`), the share of matched notes of
 /// 0.3 s or more that our pipeline marks with each technique. Notes files
 /// with a technique per note (IDMT) are scored note by note instead
 /// ("NOTA" lines): a slide counts when the note or the one before it
-/// slides. `GVA_EVAL_GROUP=<substring>` runs
+/// slides, or it slides in or off. `GVA_EVAL_GROUP=<substring>` runs
 /// only matching groups; `GVA_EVAL_SECS` cuts long recordings;
 /// `GVA_EVAL_DEMUCS=1` separates first (for band mixes).
 #[test]
@@ -1600,10 +1605,12 @@ fn eval_manifest() {
     // Per group: (final F1s, raw F1s, octave errors).
     type Scores = (Vec<f64>, Vec<f64>, Vec<f64>);
     let mut groups: std::collections::BTreeMap<String, Scores> = Default::default();
-    // Per (group, labelled technique): (matched notes, bend, vibrato, slide, legato).
-    let mut techs: std::collections::BTreeMap<(String, String), [usize; 5]> = Default::default();
-    // Per (group, note label): (labelled, found, bend, vibrato, slide, legato).
-    let mut note_techs: std::collections::BTreeMap<(String, String), [usize; 6]> =
+    // Per (group, labelled technique): (matched notes, bend, vibrato, slide,
+    // legato, palm mute, harmonic, tap).
+    let mut techs: std::collections::BTreeMap<(String, String), [usize; 8]> = Default::default();
+    // Per (group, note label): (labelled, found, bend, vibrato, slide,
+    // legato, palm mute, harmonic, tap).
+    let mut note_techs: std::collections::BTreeMap<(String, String), [usize; 9]> =
         Default::default();
     let text = std::fs::read_to_string(&manifest).expect("manifest");
     for line in text
@@ -1684,8 +1691,11 @@ fn eval_manifest() {
             entry[1] += 1;
             entry[2] += (tech.bend > 0) as usize;
             entry[3] += tech.vibrato as usize;
-            entry[4] += (tech.slide_out || before) as usize;
+            entry[4] += (tech.slide_out || before || tech.slide_in.is_some() || tech.slide_off) as usize;
             entry[5] += tech.legato_out as usize;
+            entry[6] += tech.palm_mute as usize;
+            entry[7] += tech.harmonic.is_some() as usize;
+            entry[8] += tech.tap as usize;
         }
         let duration = super::Mono::load(&audio_path)
             .map(|a| a.duration())
@@ -1736,6 +1746,9 @@ fn eval_manifest() {
                 t[2] += tech.vibrato as usize;
                 t[3] += tech.slide_out as usize;
                 t[4] += tech.legato_out as usize;
+                t[5] += tech.palm_mute as usize;
+                t[6] += tech.harmonic.is_some() as usize;
+                t[7] += tech.tap as usize;
             }
         }
     }
@@ -1756,25 +1769,210 @@ fn eval_manifest() {
     for ((group, label), t) in &note_techs {
         let pct = |k: usize| 100.0 * t[k] as f64 / t[1].max(1) as f64;
         eprintln!(
-            "NOTA {group:24} rótulo {label:8} {} notas, {} achadas: bend {:.0}%, vibrato {:.0}%, slide {:.0}%, ligado {:.0}%",
+            "NOTA {group:24} rótulo {label:8} {} notas, {} achadas: bend {:.0}%, vibrato {:.0}%, slide {:.0}%, ligado {:.0}%, P.M. {:.0}%, harmônico {:.0}%, tapping {:.0}%",
             t[0],
             t[1],
             pct(2),
             pct(3),
             pct(4),
-            pct(5)
+            pct(5),
+            pct(6),
+            pct(7),
+            pct(8)
         );
     }
     for ((group, label), t) in &techs {
         let pct = |k: usize| 100.0 * t[k] as f64 / t[0].max(1) as f64;
         eprintln!(
-            "TÉCNICA {group:24} rótulo {label:8} {} notas: bend {:.0}%, vibrato {:.0}%, slide {:.0}%, ligado {:.0}%",
+            "TÉCNICA {group:24} rótulo {label:8} {} notas: bend {:.0}%, vibrato {:.0}%, slide {:.0}%, ligado {:.0}%, P.M. {:.0}%, harmônico {:.0}%, tapping {:.0}%",
             t[0],
             pct(1),
             pct(2),
             pct(3),
-            pct(4)
+            pct(4),
+            pct(5),
+            pct(6),
+            pct(7)
         );
     }
     let _ = std::fs::remove_dir_all(&work);
+}
+
+/// The recording at `path`, through the factory preset `GVA_EVAL_TONE`
+/// when set.
+fn eval_audio(path: &Path) -> Option<super::Mono> {
+    let audio = super::Mono::load(path).ok()?;
+    match std::env::var("GVA_EVAL_TONE").ok().filter(|t| !t.is_empty()) {
+        Some(name) => Some(super::Mono {
+            samples: through_preset(&audio, &name),
+            rate: RENDER_RATE,
+        }),
+        None => Some(audio),
+    }
+}
+
+/// Posteriors of the guitar CRNN for `audio_path` (see [`eval_audio`]), kept in
+/// `GVA_EVAL_CACHE` (when set) as raw little-endian floats.
+fn cached_crnn_posteriors(
+    audio_path: &Path,
+    model: &Path,
+) -> Option<super::guitar_crnn::Posteriors> {
+    use std::hash::{Hash, Hasher};
+    const P: usize = 88;
+    let tone = std::env::var("GVA_EVAL_TONE").ok().filter(|t| !t.is_empty());
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    audio_path.hash(&mut h);
+    model.hash(&mut h);
+    tone.hash(&mut h);
+    let file = std::env::var("GVA_EVAL_CACHE")
+        .ok()
+        .map(|d| PathBuf::from(d).join(format!("{:016x}.crnn", h.finish())));
+    if let Some(bytes) = file.as_ref().and_then(|f| std::fs::read(f).ok()) {
+        let floats: Vec<f32> = bytes
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        let n = floats.len() / (4 * P);
+        let curve = |k: usize| -> Vec<[f32; P]> {
+            (0..n)
+                .map(|i| std::array::from_fn(|p| floats[(k * n + i) * P + p]))
+                .collect()
+        };
+        return Some(super::guitar_crnn::Posteriors {
+            onset: curve(0),
+            offset: curve(1),
+            frame: curve(2),
+            velocity: curve(3),
+        });
+    }
+    let audio = eval_audio(audio_path)?;
+    let post = super::guitar_crnn::posteriors(
+        model,
+        &audio.at(super::guitar_crnn::SAMPLE_RATE),
+        &mut |_| {},
+        &AtomicBool::new(false),
+    )
+    .ok()?;
+    if let Some(f) = file {
+        let _ = std::fs::create_dir_all(f.parent().unwrap());
+        let mut bytes = Vec::new();
+        for curve in [&post.onset, &post.offset, &post.frame, &post.velocity] {
+            for frame in curve {
+                for v in frame {
+                    bytes.extend_from_slice(&v.to_le_bytes());
+                }
+            }
+        }
+        let _ = std::fs::write(f, bytes);
+    }
+    Some(post)
+}
+
+/// Estimated notes that start inside a labelled note of the same pitch,
+/// away from any labelled onset of that pitch: one sustained note written
+/// as several attacks.
+fn false_restrikes(truth: &[LabelledNote], est: &[super::NoteEstimate], tol: f64) -> usize {
+    est.iter()
+        .filter(|e| {
+            let inside = truth
+                .iter()
+                .any(|t| t.2 == e.pitch && e.start > t.0 + tol && e.start < t.1 - 0.05);
+            let struck = truth
+                .iter()
+                .any(|t| t.2 == e.pitch && (t.0 - e.start).abs() <= tol);
+            inside && !struck
+        })
+        .count()
+}
+
+/// Sustained notes split into several attacks by the guitar CRNN's note
+/// reading, on the recordings of `GVA_EVAL_MANIFEST` (`GVA_EVAL_GROUP`
+/// filters groups, `GVA_EVAL_LIMIT` caps recordings per group,
+/// `GVA_EVAL_TONE` plays them through a factory preset first): raw note
+/// precision/recall/F1 (50 ms) and false re-attacks (estimated onsets
+/// inside a labelled note of the same pitch, see [`false_restrikes`]),
+/// before and after [`super::guitar_crnn::merge_unstruck_repeats`].
+#[test]
+#[ignore]
+fn eval_sustains() {
+    let Ok(manifest) = std::env::var("GVA_EVAL_MANIFEST") else {
+        eprintln!("set GVA_EVAL_MANIFEST");
+        return;
+    };
+    let only = std::env::var("GVA_EVAL_GROUP").ok();
+    let limit: usize = std::env::var("GVA_EVAL_LIMIT")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(usize::MAX);
+    let (model, name) = super::guitar_crnn::find_model_for(eval_guitar_model()).expect("CRNN");
+    eprintln!("modelo: {name}");
+    let params = super::guitar_crnn::CrnnParams::guitar();
+    // Per group, without and with the merge: (labelled, estimated, matched,
+    // false re-attacks).
+    let mut groups: std::collections::BTreeMap<String, [[usize; 4]; 2]> = Default::default();
+    let mut per_group: std::collections::BTreeMap<String, usize> = Default::default();
+    let text = std::fs::read_to_string(&manifest).expect("manifest");
+    for line in text.lines().filter(|l| !l.trim().is_empty()) {
+        let cols: Vec<&str> = line.split('\t').collect();
+        let (Some(audio), Some(notes), Some(group)) = (cols.first(), cols.get(1), cols.get(2))
+        else {
+            continue;
+        };
+        if only.as_ref().is_some_and(|o| !group.contains(o.as_str())) {
+            continue;
+        }
+        let count = per_group.entry(group.to_string()).or_default();
+        if *count >= limit {
+            continue;
+        }
+        *count += 1;
+        let Some(truth) = manifest_notes(Path::new(notes)) else {
+            continue;
+        };
+        let Some(post) = cached_crnn_posteriors(Path::new(audio), &model) else {
+            eprintln!("{audio}: ERRO");
+            continue;
+        };
+        let samples = eval_audio(Path::new(audio))
+            .unwrap()
+            .at(super::guitar_crnn::SAMPLE_RATE);
+        let duration = post.len() as f64 / super::guitar_crnn::FRAME_RATE;
+        let truth: Vec<LabelledNote> = truth.into_iter().filter(|t| t.0 < duration - 0.3).collect();
+        let t: Vec<_> = truth.iter().map(|n| (n.0, n.2, 0u8, 0i16)).collect();
+        let raw = super::guitar_crnn::extract_notes(&post, &params);
+        let merged = super::guitar_crnn::merge_unstruck_repeats(raw.clone(), &post, &samples);
+        let g = groups.entry(group.to_string()).or_default();
+        let mut line = String::new();
+        for (k, notes) in [raw, merged].into_iter().enumerate() {
+            let notes = super::prune_weak(notes, 0.1, 0.0);
+            let e: Vec<_> = notes.iter().map(|n| (n.start, n.pitch, 0u8, 0i16)).collect();
+            let (p, r, f, _) = compare(&t, &e, 0.05);
+            let fr = false_restrikes(&truth, &notes, 0.05);
+            line += &format!("  P {p:.2} R {r:.2} F1 {f:.2} re-ataques falsos {fr:3}/{:4}", notes.len());
+            g[k][0] += truth.len();
+            g[k][1] += notes.len();
+            g[k][2] += (r * truth.len() as f64).round() as usize;
+            g[k][3] += fr;
+        }
+        eprintln!(
+            "{group:20} {:28}{line}",
+            Path::new(audio).file_name().unwrap().to_string_lossy()
+        );
+    }
+    for (group, g) in &groups {
+        let stats = |g: &[usize; 4]| {
+            let p = g[2] as f64 / g[1].max(1) as f64;
+            let r = g[2] as f64 / g[0].max(1) as f64;
+            format!(
+                "P {p:.3} R {r:.3} F1 {:.3}, re-ataques falsos {} ({:.1}% de {})",
+                2.0 * p * r / (p + r).max(1e-9),
+                g[3],
+                100.0 * g[3] as f64 / g[1].max(1) as f64,
+                g[1]
+            )
+        };
+        eprintln!("SUSTAIN {group:20} {} rotuladas", g[0][0]);
+        eprintln!("  antes:  {}", stats(&g[0]));
+        eprintln!("  depois: {}", stats(&g[1]));
+    }
 }

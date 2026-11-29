@@ -23,7 +23,7 @@ use rustysynth::SoundFont;
 use crate::frontend::lib::tunings::{Tuning, label as tuning_label};
 use crate::frontend::style::{self, Palette};
 use crate::frontend::ui::soundfont::{self, CardAction};
-use crate::frontend::ui::tab_start::{push_recent, TabStartPage};
+use crate::frontend::ui::tab_start::{drop_zone, push_recent, TabStartPage};
 use crate::frontend::ui::tab_view::TabOverlay;
 
 use crate::backend::audio_file::{self, DecodedAudio, AUDIO_EXTENSIONS};
@@ -38,7 +38,7 @@ use crate::shared::factory_presets::factory_presets;
 use crate::shared::pedals::PedalInstance;
 use crate::shared::preset::{self, Preset};
 use crate::shared::settings::{save_settings, AppSettings, PracticePrefs, PresetRef, StaffView, TabSyncSettings};
-use crate::shared::tab::tone::{ESTIMATED_TAG, guess_tone, preset_fits_song, preset_fits_track};
+use crate::shared::tab::tone::{guess_tone, preset_fits_song, preset_fits_track};
 use crate::shared::tab::import::{load_score_file, SUPPORTED_EXTENSIONS};
 use crate::shared::tab::repository;
 use crate::shared::tab::model::Score;
@@ -552,6 +552,18 @@ impl TabPlayerPanel {
         duration_secs: Option<f64>,
     ) {
         self.transcriber.show_form(Some(title), Some(artist), spotify_track_id, duration_secs);
+    }
+    /// Transcribes a list of songs one after another (Spotify's "Transcribe all").
+    pub fn start_batch_transcription(
+        &mut self,
+        items: Vec<crate::frontend::ui::transcribe_batch::BatchItem>,
+        settings: &AppSettings,
+    ) -> Result<(), String> {
+        self.transcriber.start_batch(items, settings)
+    }
+    /// Work that must go on whatever page is open (the batch's results).
+    pub fn poll_background(&mut self, settings: &mut AppSettings) {
+        self.transcriber.poll_batch(settings);
     }
 
     fn on_transcribed(&mut self, output: crate::transcribe::Output, settings: &mut AppSettings) {
@@ -1087,14 +1099,29 @@ impl TabPlayerPanel {
             self.toggle_play();
         }
 
+        self.transcriber.set_query_on_page(self.tab.is_none());
         if self.tab.is_none() {
+            self.start.poll(ui.ctx(), settings);
             let mut open = None;
             egui::ScrollArea::vertical().id_salt("tab_start_scroll").auto_shrink([false, false]).show(ui, |ui| {
-                self.file_row(ui, settings);
+                ui.horizontal(|ui| {
+                    style::section_title(ui, "Tabs");
+                    if self.loading_tab.is_some() {
+                        ui.spinner();
+                    }
+                });
+                self.transcriber.search_bar(ui);
+                self.start_actions(ui);
+                drop_zone(ui);
                 self.info_row(ui);
+                let query = self.transcriber.query().to_string();
+                open = self.start.matches_ui(ui, &query, self.transcriber.can_search_youtube());
+                ui.add_space(style::space::S);
                 self.transcriber_ui(ui, settings);
-                ui.add_space(style::space::M);
-                open = self.start.ui(ui, settings);
+                if query.trim().is_empty() {
+                    ui.add_space(style::space::S);
+                    open = open.take().or(self.start.lists_ui(ui, settings));
+                }
             });
             if let Some(path) = open {
                 self.load_tab(path);
@@ -1215,8 +1242,10 @@ impl TabPlayerPanel {
         let tab = self.tab.as_ref()?;
         let track = tab.score.tracks.get(self.selected_track);
         let track_name = track.map(|t| t.name.as_str()).unwrap_or_default();
-        let presets: Vec<&(Preset, PathBuf)> =
+        // The user's own presets first, then the estimated tones.
+        let mut presets: Vec<&(Preset, PathBuf)> =
             self.song_presets.iter().filter(|(p, _)| preset_fits_track(p, track_name)).collect();
+        presets.sort_by_key(|(p, _)| p.is_estimated());
         if guess.is_none() && presets.is_empty() {
             return None;
         }
@@ -1233,7 +1262,7 @@ impl TabPlayerPanel {
             "Ponto de partida para o timbre. Não há como copiar o timbre exato da gravação.",
         ));
         for (preset, path) in presets {
-            let estimated = preset.tags.iter().any(|t| t == ESTIMATED_TAG);
+            let estimated = preset.is_estimated();
             let (label, hover) = if estimated {
                 (
                     format!("✨ {}", preset.name),
@@ -1250,7 +1279,8 @@ impl TabPlayerPanel {
             }
         }
         if let Some(guess) = &guess {
-            let response = chip(ui, trf!("Apply \"{}\"", "Aplicar \"{}\"", guess.factory_preset)).on_hover_text(guess.reason.as_str());
+            let response = chip(ui, trf!("Apply \"{}\" (factory)", "Aplicar \"{}\" (fábrica)", guess.factory_preset))
+                .on_hover_text(trf!("{}. A factory preset: save your edits as a preset of yours.", "{}. Um preset de fábrica: salve suas mudanças como um preset seu.", guess.reason));
             if response.clicked()
                 && let Some(preset) = factory_presets().into_iter().find(|p| p.name == guess.factory_preset)
             {
@@ -1284,14 +1314,14 @@ impl TabPlayerPanel {
         }
     }
 
-    fn file_row(&mut self, ui: &mut Ui, settings: &mut AppSettings) {
+    /// The rarely used ways in, under the search bar: open a Guitar Pro
+    /// file, transcribe an audio file, or drop one on the window.
+    fn start_actions(&mut self, ui: &mut Ui) {
         let palette = Palette::of(ui.ctx());
-        let mut close = false;
-        let narrow = ui.ctx().screen_rect().width() < style::NARROW_WIDTH;
-        let close_hint = tr("Close the tab (back to the list of tabs)", "Fechar a tab (volta para a lista de tabs)");
         ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new(tr("Or:", "Ou:")).small().color(palette.text_dim));
             #[cfg(not(target_os = "android"))]
-            if ui.button(tr("📂 Open tab...", "📂 Abrir tab...")).clicked()
+            if ui.small_button(tr("📂 Open a Guitar Pro file...", "📂 Abrir arquivo Guitar Pro...")).clicked()
                 && let Some(path) = rfd::FileDialog::new()
                     .add_filter("Guitar Pro", SUPPORTED_EXTENSIONS)
                     .pick_file()
@@ -1300,27 +1330,52 @@ impl TabPlayerPanel {
             }
             #[cfg(target_os = "android")]
             {
-                ui.label(tr("File:", "Arquivo:"));
                 ui.text_edit_singleline(&mut self.path_input);
-                if ui.button(tr("Open tab", "Abrir tab")).clicked() {
+                if ui.small_button(tr("Open tab", "Abrir tab")).clicked() {
                     self.load_tab(PathBuf::from(self.path_input.trim()));
                 }
             }
             if ui
-                .add_enabled(!self.transcriber.is_running(), egui::Button::new(tr("⚡ Transcribe audio...", "⚡ Transcrever áudio...")))
+                .add_enabled(
+                    !self.transcriber.is_running(),
+                    egui::Button::new(tr("⚡ Transcribe an audio file...", "⚡ Transcrever arquivo de áudio...")).small(),
+                )
                 .on_hover_text(tr(
-                    "Makes a tab (guitar and bass) from a music file",
-                    "Gera uma tab (guitarra e baixo) a partir de um arquivo de música",
+                    "Makes a tab from a recording you have (mp3, flac, wav...)",
+                    "Gera uma tab a partir de uma gravação que você tem (mp3, flac, wav...)",
                 ))
                 .clicked()
             {
-                self.transcriber.show_form(None, None, None, None);
+                self.transcriber.transcribe_file();
             }
+            #[cfg(not(target_os = "android"))]
+            if ui.ctx().screen_rect().width() >= style::NARROW_WIDTH {
+                ui.label(
+                RichText::new(tr("· or drop a file on the window", "· ou arraste um arquivo para a janela"))
+                    .small()
+                    .color(palette.text_dim),
+                );
+            }
+        });
+    }
+
+    fn file_row(&mut self, ui: &mut Ui, settings: &mut AppSettings) {
+        let palette = Palette::of(ui.ctx());
+        let mut close = false;
+        let narrow = ui.ctx().screen_rect().width() < style::NARROW_WIDTH;
+        let close_hint = tr(
+            "Back to your songs and the search (closes this tab; it stays under Recent)",
+            "Volta para suas músicas e a busca (fecha esta tab; ela fica em Recentes)",
+        );
+        if self.tab.is_none() {
+            return;
+        }
+        ui.horizontal_wrapped(|ui| {
+            close = ui.button(tr("◀ Tabs", "◀ Tabs")).on_hover_text(close_hint).clicked();
             if self.loading_tab.is_some() {
                 ui.spinner();
             }
             if let Some(tab) = self.tab.as_ref().filter(|_| !narrow) {
-                row_separator(ui);
                 let s = &tab.score;
                 let title = if s.title.is_empty() { tr("(untitled)", "(sem título)") } else { &s.title };
                 // Whole labels move to the next row instead of breaking
@@ -1340,21 +1395,13 @@ impl TabPlayerPanel {
                     )
                     .extend(),
                 );
-                close = ui.button("✖").on_hover_text(close_hint).clicked();
             }
         });
         // Phones: the title gets its own line, with the close button.
         if let Some(tab) = self.tab.as_ref().filter(|_| narrow) {
             let s = &tab.score;
             let title = if s.title.is_empty() { tr("(untitled)", "(sem título)") } else { &s.title };
-            ui.horizontal(|ui| {
-                let close_width = text_width(ui, "✖") + 2.0 * ui.spacing().button_padding.x + ui.spacing().item_spacing.x;
-                ui.scope(|ui| {
-                    ui.set_max_width(ui.available_width() - close_width);
-                    ui.add(egui::Label::new(RichText::new(title).size(style::text::HEADING).strong().color(palette.text)).truncate());
-                });
-                close = ui.button("✖").on_hover_text(close_hint).clicked();
-            });
+            ui.add(egui::Label::new(RichText::new(title).size(style::text::HEADING).strong().color(palette.text)).truncate());
             let mut details = trf!("{:.0} bpm · {} bars", "{:.0} bpm · {} compassos", s.initial_tempo, s.bars.len());
             if !s.artist.is_empty() {
                 details = format!("{} · {details}", s.artist);

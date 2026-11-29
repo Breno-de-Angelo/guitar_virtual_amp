@@ -2,7 +2,9 @@
 
 Renders every page of the app offscreen to PNG files, at desktop (1280 × 820) and phone
 (390 × 844) sizes, in dark and light themes, plus a few interactions (the add-pedal menu, a knob
-drag, the F1 shortcuts window). Use it to look at UI changes without running the app with live
+drag, the F1 shortcuts window), and the Tabs and Presets pages with a seeded library
+(`tabs_library`, `tabs_search`, `presets_library`: own, estimated and factory presets, a tab folder
+and a transcribed tab). Use it to look at UI changes without running the app with live
 audio. It uses `egui_kittest` with wgpu, so it needs a GPU driver (Vulkan or GL) but no window.
 
 ```bash

@@ -133,7 +133,7 @@ pub fn beat_chord(track: &ScoreTrack, beat: &TabBeat) -> Option<Chord> {
         .filter(|n| !n.dead)
         .filter_map(|n| {
             let open = *track.tuning.get((n.string as usize).checked_sub(1)?)? as i32;
-            Some(open + track.capo + n.fret as i32)
+            Some(open + track.capo + n.semitones())
         })
         .collect();
     if pitches.len() < 2 { None } else { identify(&pitches) }

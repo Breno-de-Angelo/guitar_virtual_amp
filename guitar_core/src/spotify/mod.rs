@@ -31,7 +31,7 @@ use crate::shared::i18n::tr;
 use crate::trf;
 
 pub use client::{PendingSignIn, SpotifyClient};
-pub use types::{Device, PlaybackState, Playlist, Track};
+pub use types::{Context, Device, PlayHistory, PlaybackState, Playlist, Track};
 
 pub const ACCOUNTS_BASE: &str = "https://accounts.spotify.com";
 pub const API_BASE: &str = "https://api.spotify.com/v1";
@@ -43,11 +43,21 @@ pub const DEFAULT_REDIRECT_PORT: u16 = 47824;
 ///   user's playlists and read the tracks of the ones they own or share.
 /// - `user-read-playback-state`: what's playing, on which device.
 /// - `user-modify-playback-state`: play/pause/skip.
+/// - `user-read-currently-playing`: the queue (`GET /me/player/queue`
+///   needs it besides `user-read-playback-state`).
+/// - `user-read-recently-played`: the last songs played.
+///
+/// The queue and the recently played songs are the only way to reach the
+/// songs of Daily Mixes and artist radios: since November 2024 the Web API
+/// doesn't give development-mode apps Spotify's algorithmic playlists, and
+/// since February 2026 it only lists the items of the user's own playlists.
 pub const SCOPES: &[&str] = &[
     "playlist-read-private",
     "playlist-read-collaborative",
     "user-read-playback-state",
     "user-modify-playback-state",
+    "user-read-currently-playing",
+    "user-read-recently-played",
 ];
 
 pub fn client_id() -> Option<String> {
@@ -93,6 +103,17 @@ impl SpotifyError {
     pub fn is_no_active_device(&self) -> bool {
         matches!(self, SpotifyError::Api { status: 404, reason, message }
             if reason.as_deref() == Some("NO_ACTIVE_DEVICE") || message.to_lowercase().contains("no active device"))
+    }
+
+    pub fn is_premium_required(&self) -> bool {
+        matches!(self, SpotifyError::Api { reason: Some(reason), .. } if reason == "PREMIUM_REQUIRED")
+    }
+
+    /// The token lacks a permission the request needs (a session from
+    /// before the app asked for it).
+    pub fn is_missing_scope(&self) -> bool {
+        matches!(self, SpotifyError::Api { status: 401 | 403, message, .. }
+            if { let m = message.to_lowercase(); m.contains("scope") || m.contains("permissions missing") })
     }
 }
 

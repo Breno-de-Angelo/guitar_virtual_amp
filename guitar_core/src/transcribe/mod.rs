@@ -416,13 +416,10 @@ fn transcribe_stem_uncached(
             Ok((notes, Some(post)))
         }
         Engine::GuitarCrnn(path, params, _) => {
-            let post = guitar_crnn::posteriors(
-                path,
-                &audio.at(guitar_crnn::SAMPLE_RATE),
-                &mut report,
-                cancel,
-            )?;
-            Ok((guitar_crnn::extract_notes(&post, params), None))
+            let samples = audio.at(guitar_crnn::SAMPLE_RATE);
+            let post = guitar_crnn::posteriors(path, &samples, &mut report, cancel)?;
+            let notes = guitar_crnn::extract_notes(&post, params);
+            Ok((guitar_crnn::merge_unstruck_repeats(notes, &post, &samples), None))
         }
     }
 }

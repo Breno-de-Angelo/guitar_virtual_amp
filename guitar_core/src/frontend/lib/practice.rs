@@ -89,11 +89,11 @@ pub fn expected_beats(track: &ScoreTrack, timeline: &Timeline) -> Vec<ExpectedBe
                     .notes
                     .iter()
                     .enumerate()
-                    .filter(|(_, n)| !n.tie && !n.dead && !n.ghost && !n.harmonic)
+                    .filter(|(_, n)| !n.tie && !n.dead && !n.ghost && n.harmonic.is_none())
                     .filter_map(|(note_index, n)| {
                         let string = (n.string as usize).clamp(1, track.string_count());
                         let open = *track.tuning.get(string - 1)? as i32;
-                        let pitch = open + track.capo + n.fret as i32;
+                        let pitch = open + track.capo + n.semitones();
                         (0..=127).contains(&pitch).then(|| {
                             let key = NoteKey {
                                 bar: occ.bar,

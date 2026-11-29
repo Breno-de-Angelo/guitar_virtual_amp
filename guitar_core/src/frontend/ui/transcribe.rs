@@ -19,8 +19,10 @@ use eframe::egui::{self, Color32, Key, RichText, Ui, Vec2};
 
 use crate::backend::audio_file::{AUDIO_EXTENSIONS, DecodedAudio, decode_file};
 use crate::backend::song_player::SongPlayer;
+use crate::frontend::style;
 use crate::frontend::ui::guitar_calibration::GuitarCalibrationPanel;
 use crate::frontend::ui::tone3000::remote_image;
+use crate::frontend::ui::transcribe_batch::{BatchItem, BatchJob};
 use crate::shared::i18n::{self, Language, tr};
 use crate::shared::settings::{AppSettings, save_settings};
 use crate::shared::tab::library::{clean_title, words};
@@ -35,7 +37,7 @@ use crate::trf;
 const SEARCH_RESULTS: usize = 10;
 /// A result whose length differs from the expected one (e.g. Spotify's) by
 /// more than this is flagged: likely a live take or a video with an intro.
-const DURATION_WARNING_SECS: f64 = 10.0;
+pub(crate) const DURATION_WARNING_SECS: f64 = 10.0;
 
 /// One page of search results, plus the tabs already made from YouTube.
 struct SearchPage {
@@ -113,7 +115,13 @@ pub struct TranscribePanel {
     /// Optional models installed.
     models: InstalledModels,
     ytdlp: Option<PathBuf>,
+    /// `ytdlp` was looked for (the page's search bar needs it before the
+    /// form is ever opened).
+    ytdlp_checked: bool,
     query: String,
+    /// The query field is drawn by the Tabs page (`search_bar`), not by
+    /// the form.
+    query_on_page: bool,
     /// The query behind `results` (for loading more of them).
     results_query: String,
     searching: Option<Search>,
@@ -138,6 +146,8 @@ pub struct TranscribePanel {
     error: Option<String>,
     /// "My guitar": the player's guitar for tone estimates.
     calibration: GuitarCalibrationPanel,
+    /// "Transcribe all" from a Spotify list, running or showing its summary.
+    batch: Option<BatchJob>,
     #[cfg(target_os = "android")]
     path_input: String,
 }
@@ -279,7 +289,9 @@ impl TranscribePanel {
             separator: None,
             models: InstalledModels::default(),
             ytdlp: None,
+            ytdlp_checked: false,
             query: String::new(),
+            query_on_page: false,
             results_query: String::new(),
             searching: None,
             results: Vec::new(),
@@ -297,13 +309,62 @@ impl TranscribePanel {
             job: None,
             error: None,
             calibration: GuitarCalibrationPanel::default(),
+            batch: None,
             #[cfg(target_os = "android")]
             path_input: String::new(),
         }
     }
 
     pub fn is_running(&self) -> bool {
-        self.job.is_some()
+        self.job.is_some() || self.batch.as_ref().is_some_and(BatchJob::is_running)
+    }
+
+    /// Transcribes `items` one after another from YouTube with the form's
+    /// options (see `transcribe_batch`). Refused while a transcription runs
+    /// or when yt-dlp or the repository folder is missing.
+    pub fn start_batch(&mut self, items: Vec<BatchItem>, settings: &AppSettings) -> Result<(), String> {
+        if self.is_running() {
+            return Err(tr("Wait for the current transcription to finish.", "Espere a transcrição atual terminar.").into());
+        }
+        if items.is_empty() {
+            return Err(tr("No songs without a tab to transcribe.", "Nenhuma música sem tab para transcrever.").into());
+        }
+        let ytdlp = youtube::find_ytdlp().ok_or(tr(
+            "Transcribing from YouTube needs yt-dlp: run scripts/install_ytdlp.sh",
+            "Transcrever do YouTube precisa do yt-dlp: rode scripts/install_ytdlp.sh",
+        ))?;
+        let output_dir = repository_dir(settings)
+            .ok_or(tr("No folder for the tab repository.", "Sem pasta para o repositório de tabs."))?;
+        let separating = self.separate && separation::find_separator().is_some();
+        if !(self.guitar || self.bass || (self.others && separating)) {
+            return Err(tr("Choose at least one instrument in the transcription options.", "Escolha pelo menos um instrumento nas opções de transcrição.").into());
+        }
+        let template = Request {
+            audio_path: PathBuf::new(),
+            title: String::new(),
+            artist: String::new(),
+            separate: separating,
+            guitar_model: settings.transcription_guitar_model,
+            fingering: settings.transcription_fingering,
+            tone: settings.transcription_tone && separating,
+            guitar_colour: settings.tone_guitar.as_ref().map(|g| g.colour.clone()),
+            guitar: self.guitar,
+            bass: self.bass,
+            others: self.others && separating,
+            output_dir,
+            spotify_track_id: None,
+            youtube_video_id: None,
+        };
+        self.batch = Some(BatchJob::start(ytdlp, template, items));
+        Ok(())
+    }
+
+    /// Collects the batch's results (links each new tab to its Spotify
+    /// track). Call every frame, whatever page is open.
+    pub fn poll_batch(&mut self, settings: &mut AppSettings) {
+        if let Some(batch) = &mut self.batch {
+            batch.poll(settings);
+        }
     }
 
     /// A tab the user chose to open from the results (already transcribed).
@@ -325,6 +386,7 @@ impl TranscribePanel {
         self.separator = separation::find_separator();
         self.models = crate::transcribe::installed_models();
         self.ytdlp = youtube::find_ytdlp();
+        self.ytdlp_checked = true;
         if !self.has_preview() {
             // Leftovers from a session that ended without closing the form.
             if let Some(cache) = youtube::audio_cache_dir() {
@@ -333,6 +395,89 @@ impl TranscribePanel {
         }
         self.pending_search = self.prefill(title, artist, spotify_track_id, duration_hint);
         self.focus_query = !self.pending_search && self.source == Source::YouTube;
+    }
+
+    /// Whether the Tabs page draws the query field (with no tab open) or
+    /// the form does.
+    pub fn set_query_on_page(&mut self, on_page: bool) {
+        self.query_on_page = on_page;
+    }
+
+    /// Whether yt-dlp is installed (as last looked for).
+    pub fn can_search_youtube(&self) -> bool {
+        self.ytdlp.is_some()
+    }
+
+    /// What's typed in the search field.
+    pub fn query(&self) -> &str {
+        &self.query
+    }
+
+    /// The Tabs page's search bar: the query field (shared with the form)
+    /// and "Search YouTube", which opens the form with the results.
+    pub fn search_bar(&mut self, ui: &mut Ui) {
+        if !self.ytdlp_checked {
+            self.ytdlp = youtube::find_ytdlp();
+            self.ytdlp_checked = true;
+        }
+        let narrow = ui.ctx().screen_rect().width() < style::NARROW_WIDTH;
+        // Phones: an icon button, so the field gets the width.
+        let button = if narrow { "🔎" } else { tr("🔎 Search YouTube", "🔎 Buscar no YouTube") };
+        let reserve = if narrow { 120.0 } else { 240.0 };
+        let width = (ui.available_width() - reserve).max(140.0);
+        self.query_row(
+            ui,
+            width,
+            tr("Find a song: artist and name, or a YouTube link", "Buscar música: artista e nome, ou link do YouTube"),
+            button,
+        );
+    }
+
+    /// Opens the form for a search typed on the page: YouTube, nothing
+    /// carried over from an earlier song.
+    fn open_for_search(&mut self) {
+        self.show_form(None, None, None, None);
+        self.spotify_track_id = None;
+        self.title.clear();
+        self.artist.clear();
+        self.source = Source::YouTube;
+        self.focus_query = false;
+    }
+
+    /// Empties the search and its results; on the page (no tab open) it
+    /// also closes the form unless a file was picked to transcribe.
+    pub fn clear_search(&mut self) {
+        self.query.clear();
+        if self.job.is_none() && self.open && self.source == Source::YouTube && self.query_on_page {
+            self.close();
+        } else {
+            self.stop_preview();
+        }
+        self.results.clear();
+        self.results_query.clear();
+        self.selected = None;
+        self.more_results = false;
+        self.error = None;
+    }
+
+    /// "Transcribe an audio file": picks the file (desktop), then opens the
+    /// form with it.
+    pub fn transcribe_file(&mut self) {
+        #[cfg(not(target_os = "android"))]
+        {
+            let Some(path) = rfd::FileDialog::new().add_filter(tr("Audio", "Áudio"), AUDIO_EXTENSIONS).pick_file() else {
+                return;
+            };
+            self.show_form(None, None, None, None);
+            self.spotify_track_id = None;
+            self.title.clear();
+            self.artist.clear();
+            self.set_audio(path);
+        }
+        #[cfg(target_os = "android")]
+        self.show_form(None, None, None, None);
+        self.source = Source::File;
+        self.focus_query = false;
     }
 
     fn has_preview(&self) -> bool {
@@ -681,6 +826,21 @@ impl TranscribePanel {
     /// Draws the form (when open) and returns a finished transcription.
     pub fn ui(&mut self, ui: &mut Ui, settings: &mut AppSettings) -> Option<Output> {
         let finished = self.poll();
+        self.poll_batch(settings);
+        let batch_running = match &mut self.batch {
+            Some(batch) => {
+                let close = batch.ui(ui);
+                let running = batch.is_running();
+                if close {
+                    self.batch = None;
+                }
+                running
+            }
+            None => false,
+        };
+        if batch_running {
+            return finished;
+        }
         self.repo_dir = repository_dir(settings);
         if std::mem::take(&mut self.pending_search) {
             self.start_search(false);
@@ -740,158 +900,25 @@ impl TranscribePanel {
                 ui.label(tr("Song:", "Música:"));
                 ui.add(egui::TextEdit::singleline(&mut self.title).desired_width(220.0));
             });
-            ui.horizontal_wrapped(|ui| {
-                ui.checkbox(&mut self.guitar, tr("Guitar", "Guitarra"));
-                ui.checkbox(&mut self.bass, tr("Bass", "Baixo"));
-                ui.add_enabled_ui(self.separate && self.separator.is_some(), |ui| {
-                    ui.checkbox(&mut self.others, tr("Keys, strings and vocals", "Teclados, cordas e voz"))
-                        .on_hover_text(tr(
-                            "Tracks for the separated piano, other instruments and vocal melody, when the song has them. With scripts/install_lead_backing_vocals.sh, backing vocals get a track of their own when the song has them. Needs separation.",
-                            "Faixas para o piano, outros instrumentos e a melodia da voz separados, quando a música tem. Com scripts/install_lead_backing_vocals.sh, as vozes de apoio ganham uma faixa própria quando a música tem. Precisa da separação.",
-                        ));
-                });
-                ui.separator();
-                let label = match &self.separator {
-                    Some(separator) => trf!("Separate instruments ({})", "Separar instrumentos ({})", separator.label()),
-                    None => tr("Separate instruments", "Separar instrumentos").to_string(),
-                };
-                ui.add_enabled_ui(self.separator.is_some(), |ui| {
-                    ui.checkbox(&mut self.separate, label)
-                        .on_hover_text(tr(
-                            "Isolates guitar and bass before transcribing. Better for recordings with a band.",
-                            "Isola guitarra e baixo antes de transcrever. Melhor em gravações com banda.",
-                        ));
-                });
-                match &self.separator {
-                    None => {
-                        ui.label(
-                            RichText::new(tr(
-                                "Separator not installed: run scripts/install_bs_roformer.sh (or install_demucs.sh)",
-                                "Separador não instalado: rode scripts/install_bs_roformer.sh (ou install_demucs.sh)",
-                            ))
-                                .color(Color32::YELLOW),
-                        )
-                        .on_hover_text(tr(
-                            "Without separation, guitar and bass are transcribed from the whole mix (worse with a band).",
-                            "Sem separação, guitarra e baixo são transcritos da mixagem inteira (pior com banda).",
-                        ));
-                    }
-                    Some(Separator::Demucs(_)) => {
-                        ui.label(
-                            RichText::new(tr(
-                                "scripts/install_bs_roformer.sh separates the guitar better",
-                                "scripts/install_bs_roformer.sh separa melhor a guitarra",
-                            ))
-                            .small()
-                            .weak(),
-                        )
-                            .on_hover_text(tr(
-                                "BS-RoFormer SW (6 instruments) isolates the guitar better than Demucs; \
-                                 the app uses it once it's installed. Needs ~4 GB of video card memory.",
-                                "O BS-RoFormer SW (6 instrumentos) isola a guitarra melhor que o Demucs; \
-                                 o app passa a usá-lo quando está instalado. Precisa de ~4 GB de memória na placa de vídeo.",
-                            ));
-                    }
-                    Some(Separator::BsRoformer(_)) => {}
-                }
-            });
-            if self.models.electric_crnn {
-                ui.horizontal(|ui| {
-                    ui.label(tr("Note model:", "Modelo de notas:"));
-                    let mut choice = settings.transcription_guitar_model;
-                    ui.selectable_value(&mut choice, GuitarModel::Gaps, tr("GAPS (default)", "GAPS (padrão)"))
-                        .on_hover_text(tr(
-                            "The guitar model from install_transcription_models.sh (Riley et al., classical guitar).",
-                            "O modelo de guitarra do install_transcription_models.sh (Riley et al., violão clássico).",
-                        ));
-                    ui.selectable_value(&mut choice, GuitarModel::Electric, tr("Electric (local fine-tune)", "Elétrica (ajuste local)"))
-                        .on_hover_text(tr(
-                            "guitar_electric_crnn.onnx from the models folder: the same model fine-tuned on amplified \
-                             electric guitar. Trained on unlicensed data: for local use only.",
-                            "guitar_electric_crnn.onnx da pasta de modelos: o mesmo modelo ajustado em guitarra \
-                             elétrica com amplificador. Treinado com dados sem licença: só para uso local.",
-                        ));
-                    if choice != settings.transcription_guitar_model {
-                        settings.transcription_guitar_model = choice;
-                        save_settings(settings);
-                    }
-                });
-            }
-            if self.models.fingering_tagger {
-                ui.horizontal(|ui| {
-                    ui.label(tr("Fingering:", "Dedilhado:"));
-                    let mut choice = settings.transcription_fingering;
-                    ui.selectable_value(&mut choice, Fingering::Learned, tr("Learned (default)", "Aprendido (padrão)"))
-                        .on_hover_text(tr(
-                            "fingering_tagger.onnx from the models folder: picks each note's string the way \
-                             guitarists play it (more hits on solos and electric guitar). Trained on unlicensed \
-                             data: for local use only.",
-                            "fingering_tagger.onnx da pasta de modelos: escolhe a corda de cada nota como \
-                             guitarristas tocam (mais acertos em solos e guitarra elétrica). Treinado com dados \
-                             sem licença: só para uso local.",
-                        ));
-                    ui.selectable_value(&mut choice, Fingering::Viterbi, "Viterbi")
-                        .on_hover_text(tr(
-                            "The old method: fewer stretches and position shifts.",
-                            "O método antigo: menos esticadas e mudanças de posição.",
-                        ));
-                    if choice != settings.transcription_fingering {
-                        settings.transcription_fingering = choice;
-                        save_settings(settings);
-                    }
-                });
-            }
-            ui.horizontal(|ui| {
-                let can = self.guitar && self.separate && self.separator.is_some();
-                let mut tone = settings.transcription_tone;
-                ui.add_enabled(can, egui::Checkbox::new(&mut tone, tr("Estimate the tone (experimental)", "Estimar o timbre (experimental)")))
-                    .on_hover_text(tr(
-                        "After the tab, searches the app's pedals for a tone close to each guitar in the \
-                         recording and saves it as a preset for this song (shown under 💡 Tone on the tabs page). \
-                         Needs instrument separation; takes ~30 s per guitar. It's a starting point: \
-                         adjust by ear.",
-                        "Depois da tab, procura nos pedais do app um timbre parecido com cada guitarra da \
-                         gravação e salva como preset desta música (aparece em 💡 Timbre na página de tabs). \
-                         Precisa da separação de instrumentos; leva ~30 s por guitarra. É um ponto de \
-                         partida: ajuste de ouvido.",
-                    ));
-                if tone != settings.transcription_tone {
-                    settings.transcription_tone = tone;
-                    save_settings(settings);
-                }
-            });
-            if settings.transcription_tone || self.calibration.is_busy() {
-                self.calibration.ui(ui, settings);
-            }
-            ui.label(
-                RichText::new(engines_summary(
-                    i18n::language(),
-                    self.separate.then_some(self.separator.as_ref()).flatten(),
-                    &self.models,
-                    settings.transcription_guitar_model,
-                    settings.transcription_fingering,
-                ))
-                .small()
-                .weak(),
+            // Collapsed, the header says what will be made and with what.
+            let (summary, missing) = self.options_summary(settings);
+            let mut header = egui::text::LayoutJob::default();
+            let body_font = egui::TextStyle::Body.resolve(ui.style());
+            header.append(
+                tr("⚙ Options", "⚙ Opções"),
+                0.0,
+                egui::TextFormat::simple(body_font, ui.visuals().text_color()),
             );
-            if !self.models.complete() {
-                ui.label(
-                    RichText::new(tr(
-                        "Guitar/beat models not installed: run scripts/install_transcription_models.sh",
-                        "Modelos de guitarra/tempo não instalados: rode scripts/install_transcription_models.sh",
-                    ))
-                        .color(Color32::YELLOW),
-                )
-                .on_hover_text(tr(
-                    "A model trained on guitar only (more accurate notes) and the Beat This! beat detector \
-                     (tempo, bars and 3/4). Without them the transcription uses Basic Pitch and the simple detector.",
-                    "Um modelo treinado só com guitarra (notas mais precisas) e o detector de tempos Beat This! \
-                     (andamento, compassos e 3/4). Sem eles a transcrição usa o Basic Pitch e o detector simples.",
-                ));
-            }
-            if let Some(dir) = repository_dir(settings) {
-                ui.label(RichText::new(trf!("Saved in {}", "Salva em {}", dir.display())).small().weak());
-            }
+            let summary_color = if missing { Color32::YELLOW } else { ui.visuals().weak_text_color() };
+            header.append(
+                &summary,
+                8.0,
+                egui::TextFormat::simple(egui::FontId::proportional(style::text::SMALL), summary_color),
+            );
+            egui::CollapsingHeader::new(header)
+                .id_salt("transcribe_options")
+                .default_open(false)
+                .show(ui, |ui| self.options_ui(ui, settings));
             if let Some(error) = &self.error {
                 ui.colored_label(Color32::LIGHT_RED, error);
             }
@@ -917,16 +944,248 @@ impl TranscribePanel {
             });
             ui.label(
                 RichText::new(tr(
-                    "First version: 4/4 time, no triplets or techniques (bends, slides). Review the tab: \
-                     wrong notes and string choices that differ from the original are expected.",
-                    "Primeira versão: compasso 4/4, sem tercinas nem técnicas (bends, slides). Revise a tab: \
-                     notas erradas e escolhas de corda diferentes do original são esperadas.",
+                    "Review the tab: some wrong notes, and strings other than the original's, are expected.",
+                    "Revise a tab: algumas notas erradas, e cordas diferentes das do original, são esperadas.",
                 ))
                 .small()
                 .weak(),
             );
         });
         finished
+    }
+
+    /// One line saying what a transcription will make and with what, for
+    /// the collapsed options; `true` when something isn't installed.
+    fn options_summary(&self, settings: &AppSettings) -> (String, bool) {
+        let separating = self.separate && self.separator.is_some();
+        let mut parts: Vec<&str> = Vec::new();
+        if self.guitar {
+            parts.push(tr("guitar", "guitarra"));
+        }
+        if self.bass {
+            parts.push(tr("bass", "baixo"));
+        }
+        if self.others && separating {
+            parts.push(tr("keys/vocals", "teclados/voz"));
+        }
+        let mut summary = parts.join(", ");
+        match (&self.separator, separating) {
+            (Some(separator), true) => summary.push_str(&trf!(" · separation {}", " · separação {}", separator.label())),
+            _ => summary.push_str(tr(" · no separation", " · sem separação")),
+        }
+        if settings.transcription_tone && self.guitar && separating {
+            summary.push_str(tr(" · estimated tone", " · timbre estimado"));
+        }
+        let missing = self.separator.is_none() || !self.models.complete();
+        if missing {
+            summary.push_str(tr(" · ⚠ models missing", " · ⚠ faltam modelos"));
+        }
+        (summary, missing)
+    }
+
+    /// The transcription options: what to transcribe, separation, models,
+    /// tone estimate and where the tab is saved.
+    fn options_ui(&mut self, ui: &mut Ui, settings: &mut AppSettings) {
+        ui.horizontal_wrapped(|ui| {
+            ui.checkbox(&mut self.guitar, tr("Guitar", "Guitarra"));
+            ui.checkbox(&mut self.bass, tr("Bass", "Baixo"));
+            ui.add_enabled_ui(self.separate && self.separator.is_some(), |ui| {
+                ui.checkbox(&mut self.others, tr("Keys, strings and vocals", "Teclados, cordas e voz"))
+                    .on_hover_text(tr(
+                        "Tracks for the separated piano, other instruments and vocal melody, when the song has them. With scripts/install_lead_backing_vocals.sh, backing vocals get a track of their own when the song has them. Needs separation.",
+                        "Faixas para o piano, outros instrumentos e a melodia da voz separados, quando a música tem. Com scripts/install_lead_backing_vocals.sh, as vozes de apoio ganham uma faixa própria quando a música tem. Precisa da separação.",
+                    ));
+            });
+            ui.separator();
+            let label = match &self.separator {
+                Some(separator) => trf!("Separate instruments ({})", "Separar instrumentos ({})", separator.label()),
+                None => tr("Separate instruments", "Separar instrumentos").to_string(),
+            };
+            ui.add_enabled_ui(self.separator.is_some(), |ui| {
+                ui.checkbox(&mut self.separate, label)
+                    .on_hover_text(tr(
+                        "Isolates guitar and bass before transcribing. Better for recordings with a band.",
+                        "Isola guitarra e baixo antes de transcrever. Melhor em gravações com banda.",
+                    ));
+            });
+            match &self.separator {
+                None => {
+                    ui.label(
+                        RichText::new(tr(
+                            "Separator not installed: run scripts/install_bs_roformer.sh (or install_demucs.sh)",
+                            "Separador não instalado: rode scripts/install_bs_roformer.sh (ou install_demucs.sh)",
+                        ))
+                            .color(Color32::YELLOW),
+                    )
+                    .on_hover_text(tr(
+                        "Without separation, guitar and bass are transcribed from the whole mix (worse with a band).",
+                        "Sem separação, guitarra e baixo são transcritos da mixagem inteira (pior com banda).",
+                    ));
+                }
+                Some(Separator::Demucs(_)) => {
+                    ui.label(
+                        RichText::new(tr(
+                            "scripts/install_bs_roformer.sh separates the guitar better",
+                            "scripts/install_bs_roformer.sh separa melhor a guitarra",
+                        ))
+                        .small()
+                        .weak(),
+                    )
+                        .on_hover_text(tr(
+                            "BS-RoFormer SW (6 instruments) isolates the guitar better than Demucs; \
+                             the app uses it once it's installed. Needs ~4 GB of video card memory.",
+                            "O BS-RoFormer SW (6 instrumentos) isola a guitarra melhor que o Demucs; \
+                             o app passa a usá-lo quando está instalado. Precisa de ~4 GB de memória na placa de vídeo.",
+                        ));
+                }
+                Some(Separator::BsRoformer(_)) => {}
+            }
+        });
+        if self.models.electric_crnn {
+            ui.horizontal(|ui| {
+                ui.label(tr("Note model:", "Modelo de notas:"));
+                let mut choice = settings.transcription_guitar_model;
+                ui.selectable_value(&mut choice, GuitarModel::Gaps, tr("GAPS (default)", "GAPS (padrão)"))
+                    .on_hover_text(tr(
+                        "The guitar model from install_transcription_models.sh (Riley et al., classical guitar).",
+                        "O modelo de guitarra do install_transcription_models.sh (Riley et al., violão clássico).",
+                    ));
+                ui.selectable_value(&mut choice, GuitarModel::Electric, tr("Electric (local fine-tune)", "Elétrica (ajuste local)"))
+                    .on_hover_text(tr(
+                        "guitar_electric_crnn.onnx from the models folder: the same model fine-tuned on amplified \
+                         electric guitar. Trained on unlicensed data: for local use only.",
+                        "guitar_electric_crnn.onnx da pasta de modelos: o mesmo modelo ajustado em guitarra \
+                         elétrica com amplificador. Treinado com dados sem licença: só para uso local.",
+                    ));
+                if choice != settings.transcription_guitar_model {
+                    settings.transcription_guitar_model = choice;
+                    save_settings(settings);
+                }
+            });
+        }
+        if self.models.fingering_tagger {
+            ui.horizontal(|ui| {
+                ui.label(tr("Fingering:", "Dedilhado:"));
+                let mut choice = settings.transcription_fingering;
+                ui.selectable_value(&mut choice, Fingering::Learned, tr("Learned (default)", "Aprendido (padrão)"))
+                    .on_hover_text(tr(
+                        "fingering_tagger.onnx from the models folder: picks each note's string the way \
+                         guitarists play it (more hits on solos and electric guitar). Trained on unlicensed \
+                         data: for local use only.",
+                        "fingering_tagger.onnx da pasta de modelos: escolhe a corda de cada nota como \
+                         guitarristas tocam (mais acertos em solos e guitarra elétrica). Treinado com dados \
+                         sem licença: só para uso local.",
+                    ));
+                ui.selectable_value(&mut choice, Fingering::Viterbi, "Viterbi")
+                    .on_hover_text(tr(
+                        "The old method: fewer stretches and position shifts.",
+                        "O método antigo: menos esticadas e mudanças de posição.",
+                    ));
+                if choice != settings.transcription_fingering {
+                    settings.transcription_fingering = choice;
+                    save_settings(settings);
+                }
+            });
+        }
+        ui.horizontal(|ui| {
+            let can = self.guitar && self.separate && self.separator.is_some();
+            let mut tone = settings.transcription_tone;
+            ui.add_enabled(can, egui::Checkbox::new(&mut tone, tr("Estimate the tone (experimental)", "Estimar o timbre (experimental)")))
+                .on_hover_text(tr(
+                    "After the tab, searches the app's pedals for a tone close to each guitar in the \
+                     recording and saves it as a preset for this song (shown under 💡 Tone on the tabs page). \
+                     Needs instrument separation; takes ~30 s per guitar. It's a starting point: \
+                     adjust by ear.",
+                    "Depois da tab, procura nos pedais do app um timbre parecido com cada guitarra da \
+                     gravação e salva como preset desta música (aparece em 💡 Timbre na página de tabs). \
+                     Precisa da separação de instrumentos; leva ~30 s por guitarra. É um ponto de \
+                     partida: ajuste de ouvido.",
+                ));
+            if tone != settings.transcription_tone {
+                settings.transcription_tone = tone;
+                save_settings(settings);
+            }
+        });
+        if settings.transcription_tone || self.calibration.is_busy() {
+            self.calibration.ui(ui, settings);
+        }
+        ui.label(
+            RichText::new(engines_summary(
+                i18n::language(),
+                self.separate.then_some(self.separator.as_ref()).flatten(),
+                &self.models,
+                settings.transcription_guitar_model,
+                settings.transcription_fingering,
+            ))
+            .small()
+            .weak(),
+        );
+        if !self.models.complete() {
+            ui.label(
+                RichText::new(tr(
+                    "Guitar/beat models not installed: run scripts/install_transcription_models.sh",
+                    "Modelos de guitarra/tempo não instalados: rode scripts/install_transcription_models.sh",
+                ))
+                    .color(Color32::YELLOW),
+            )
+            .on_hover_text(tr(
+                "A model trained on guitar only (more accurate notes) and the Beat This! beat detector \
+                 (tempo, bars and 3/4). Without them the transcription uses Basic Pitch and the simple detector.",
+                "Um modelo treinado só com guitarra (notas mais precisas) e o detector de tempos Beat This! \
+                 (andamento, compassos e 3/4). Sem eles a transcrição usa o Basic Pitch e o detector simples.",
+            ));
+        }
+        if let Some(dir) = repository_dir(settings) {
+            ui.label(RichText::new(trf!("Saved in {}", "Salva em {}", dir.display())).small().weak());
+        }
+    }
+
+    /// The YouTube search field and its button, on the form or (with no tab
+    /// open) at the top of the Tabs page. `width` is the field's.
+    fn query_row(&mut self, ui: &mut Ui, width: f32, hint: &str, button: &str) {
+        ui.horizontal(|ui| {
+            let field = ui.add(
+                egui::TextEdit::singleline(&mut self.query)
+                    .hint_text(hint)
+                    .desired_width(width)
+                    .min_size(egui::vec2(0.0, ui.spacing().interact_size.y))
+                    .vertical_align(egui::Align::Center),
+            );
+            if std::mem::take(&mut self.focus_query) {
+                field.request_focus();
+            }
+            let enter = field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+            // A pasted link needs no extra click.
+            let pasted_link = field.changed() && youtube::parse_video_id(&self.query).is_some();
+            if !self.query.is_empty() && ui.small_button("✖").on_hover_text(tr("Clear", "Limpar")).clicked() {
+                self.clear_search();
+            }
+            let new_search = self.searching.as_ref().is_some_and(|s| !s.append);
+            if new_search {
+                ui.spinner();
+                ui.label(RichText::new(tr("searching YouTube...", "buscando no YouTube...")).weak());
+                return;
+            }
+            let can = self.ytdlp.is_some() && !self.query.trim().is_empty();
+            let clicked = ui
+                .add_enabled(can, egui::Button::new(button))
+                .on_hover_text(tr("Search YouTube for recordings to transcribe", "Buscar no YouTube gravações para transcrever"))
+                .on_disabled_hover_text(if self.ytdlp.is_none() {
+                    tr(
+                        "Searching YouTube needs yt-dlp: run scripts/install_ytdlp.sh",
+                        "Buscar no YouTube precisa do yt-dlp: rode scripts/install_ytdlp.sh",
+                    )
+                } else {
+                    tr("Type an artist and song", "Digite artista e música")
+                })
+                .clicked();
+            if can && (clicked || enter || pasted_link) {
+                if !self.open {
+                    self.open_for_search();
+                }
+                self.start_search(false);
+            }
+        });
     }
 
     fn file_source_ui(&mut self, ui: &mut Ui) {
@@ -973,26 +1232,14 @@ impl TranscribePanel {
             );
             return;
         }
-        ui.horizontal(|ui| {
-            let field = ui.add(
-                egui::TextEdit::singleline(&mut self.query)
-                    .hint_text(tr("artist and song, or paste a YouTube link", "artista e música, ou cole um link do YouTube"))
-                    .desired_width(320.0),
+        if !self.query_on_page {
+            self.query_row(
+                ui,
+                320.0,
+                tr("artist and song, or paste a YouTube link", "artista e música, ou cole um link do YouTube"),
+                tr("🔎 Search", "🔎 Buscar"),
             );
-            if std::mem::take(&mut self.focus_query) {
-                field.request_focus();
-            }
-            let enter = field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-            // A pasted link needs no extra click.
-            let pasted_link = field.changed() && youtube::parse_video_id(&self.query).is_some();
-            let new_search = self.searching.as_ref().is_some_and(|s| !s.append);
-            if new_search {
-                ui.spinner();
-                ui.label(RichText::new(tr("searching YouTube...", "buscando no YouTube...")).weak());
-            } else if ui.button(tr("🔎 Search", "🔎 Buscar")).clicked() || enter || pasted_link {
-                self.start_search(false);
-            }
-        });
+        }
         let mut action = None;
         egui::ScrollArea::vertical()
             .id_salt("yt_results")
@@ -1445,5 +1692,37 @@ mod tests {
             ..Default::default()
         });
         assert!(!panel.is_running());
+    }
+
+    #[test]
+    fn clearing_the_page_search_closes_the_youtube_form_but_not_a_file_one() {
+        let mut panel = new_panel();
+        panel.set_query_on_page(true);
+        panel.open = true;
+        panel.source = Source::YouTube;
+        panel.query = "metallica one".into();
+        panel.results = vec![yt("aaaaaaaaaaa", "One")];
+        panel.selected = Some(0);
+        panel.clear_search();
+        assert!(!panel.open);
+        assert!(panel.query().is_empty() && panel.results.is_empty() && panel.selected.is_none());
+
+        panel.open = true;
+        panel.source = Source::File;
+        panel.query = "x".into();
+        panel.clear_search();
+        assert!(panel.open, "a file picked to transcribe stays");
+    }
+
+    #[test]
+    fn options_summary_names_what_will_be_made() {
+        let mut panel = new_panel();
+        panel.separator = None;
+        let (summary, missing) = panel.options_summary(&AppSettings::default());
+        assert!(summary.starts_with("guitar, bass · no separation"), "{summary}");
+        assert!(missing);
+        panel.bass = false;
+        let (summary, _) = panel.options_summary(&AppSettings::default());
+        assert!(summary.starts_with("guitar · "), "{summary}");
     }
 }

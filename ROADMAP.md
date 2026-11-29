@@ -6,7 +6,12 @@ player and automatic tablature. There is no product launch, hosted service or ac
 planned (see "Out of scope"). This document breaks the remaining work into phases and tasks
 sized for delegating to parallel coding agents.
 
-Status snapshot as of 2026-11-25 (see CLAUDE.md for full architecture):
+Status snapshot as of 2026-11-28 (see CLAUDE.md for full architecture):
+- Since 2026-11-25: a lead/rhythm guitar split (a local Mel-Band RoFormer), piano, strings/synth
+  and vocal tracks from the separator's other stems, each track's isolated audio saved with the
+  tab and playable on the Tabs page, standard notation on the Tabs page, an opt-in split of
+  doubled parts (rhythm guitars by pan, lead/backing vocals), and the guitar calibration
+  ("My guitar"), which also sets the input gain to the guitar's playing level.
 - Since the July snapshot below: an 18th pedal (NAM captures, with TONE3000 browsing and
   downloads), the Guitar Pro tab player with synth and backing track, practice mode, tone
   suggestions, the Spotify page, and automatic tablature from audio files or YouTube (Phase 7).
@@ -199,50 +204,59 @@ apps: Premium owner, 5 allow-listed users, `GET /search` capped at 10 results.
   DI) by fitting the app's chain through `backend::offline::render_at` with gradient-free search, a
   pseudo-DI played from the transcribed notes, and a final match IR. Saved as a user preset tagged
   with the song and track, offered on the Tabs page. Literature, design and evaluation protocol:
-  `docs/papers/tone-estimation/` (Section 10). Spotify audio stays out of scope (policy).
+  `docs/papers/tone-estimation/` (Part III; the design is Section 12). Spotify audio stays out of
+  scope (policy).
   - Built: pluck-model pseudo-DI fitted on Guitar-TECHS DI; CMA-ES per amp voicing over
     compressor / distortion / amp gain / delay / reverb / input level; delay time measured first
     from echoes (onset-envelope autocorrelation against the pseudo-DI); distance with an EQ
     allowance; minimum-phase match IR in a final Cabinet pedal; factory-preset baseline.
   - `eval_tone` on the 12 EGDB items that have a BS-RoFormer stem (Marshall render mixed over
-    MUSDB18 backing, then separated), ~25 s per estimate. Mean log-band distance of the true DI
-    through each estimate to the target, dB (lower is better); "sep-Marshall" is estimated from the
-    stem and scored against the clean render:
+    MUSDB18 backing, then separated), committed defaults (`9939922`: preset prior weight 1,
+    measured delay, 30 generations), 12 s excerpts, about 8 s per estimate on 28 threads (run of
+    2026-11-26, `docs/papers/tone-estimation/` Section 14). Mean log-band distance of the true DI
+    through each estimate to the target, dB (lower is better); "separated stem" is estimated from
+    the stem and scored against the clean render; in brackets, items where the search from notes
+    beats preset + match:
     | target | dry DI | best factory preset | preset + match | search + match, notes | same, true DI |
     |---|---|---|---|---|---|
-    | random app chain + cab EQ (half with delay) | 7.34 | 8.25 | 6.45 | 5.65 | 1.52 |
-    | EGDB Marshall | 6.82 | 7.02 | 6.16 | 6.32 | 2.91 |
-    | EGDB Mesa | 7.71 | 8.15 | 5.84 | 5.43 | 2.38 |
-    | EGDB Plexi | 6.77 | 8.84 | 6.86 | 6.38 | 2.52 |
-    | EGDB Marshall, separated stem | 6.84 | 7.07 | **5.79** | 6.21 | 5.25 |
-    The search beats "preset + match" on 8-10 of 12 Mesa, Plexi and chain items, ties on Marshall
-    (6/12) and loses on separated stems (4/12): unconstrained, it fits separation artefacts, which a
-    factory preset can't. Even with the true DI the stem costs 2.3 dB (2.91 -> 5.25). 10 instead of 30
-    CMA-ES generations changes the means by < 0.4 dB. Delay: right time (within 5%) in 7/8 chain
-    targets with a delay, no false delay in 47/52 targets without (threshold set from 64 EGDB clips,
-    `echo_scores`). The pluck model is still 9.9 dB from real DI with an EQ allowed; a sampler of
-    real single-note DI (Guitar-TECHS) did worse (e.g. Marshall 7.6 vs 6.3), as did raising the
-    distance floor to 45 dB.
+    | random app chain + cab EQ (half with delay) | 7.34 | 8.25 | 6.45 | **5.55** (10) | 1.73 |
+    | EGDB Marshall | 6.82 | 7.02 | **6.16** | 6.20 (6) | 3.07 |
+    | EGDB Mesa | 7.71 | 8.15 | 5.84 | **5.79** (5) | 2.44 |
+    | EGDB Plexi | 6.77 | 8.84 | 6.86 | **6.45** (7) | 2.66 |
+    | EGDB Marshall, separated stem | 6.84 | 7.07 | **5.79** | 5.91 (6) | 5.33 |
+    The search clearly wins only on targets made with the app's own chain (10/12). On the amp
+    renders and the separated stems it is within 0.4 dB of preset + match and wins about half the
+    items (5-7/12; stems 6/12). Even with the true DI the stem costs 2.3 dB (3.07 -> 5.33).
+    Run-to-run noise is up to 0.4 dB (10 instead of 30 CMA-ES generations, or runs before the
+    prior), so the item counts are a better guide than tenths of a dB. Delay: right time (within
+    5%) in 7/8 chain targets with a delay, no false delay in 47/52 targets without (threshold set
+    from 64 EGDB clips, `echo_scores`). Earlier runs: the pluck model is still 9.9 dB from real DI
+    with an EQ allowed; a sampler of real single-note DI (Guitar-TECHS) did worse (e.g. Marshall
+    7.6 vs 6.3), as did raising the distance floor to 45 dB.
   - Preset prior (diagonal Gaussian over the factory presets, weight 1, now the default; MAP-ITO
-    idea): separated stems 6.63 -> 6.12 dB and wins 6/12 instead of 3/12 against preset + match;
-    Marshall 6.42 / Mesa 5.70 / Plexi 6.57 / chain 5.84 (+0.0 to +0.34 dB). Weight 3 was worse
-    except on stems (5.96). Because neither result wins reliably on stems, the app saves both as
-    presets for each track: the search result and the nearest factory preset + match IR.
+    idea), in the run that added it: separated stems 6.63 -> 6.12 dB and 6/12 wins instead of 3/12
+    against preset + match, the other groups +0.0 to +0.34 dB. Without it the search fitted
+    separation artefacts, which a factory preset can't. Weight 3 was worse except on stems (5.96).
+    Because neither result wins reliably on stems, the app saves both as presets for each track:
+    the search result and the nearest factory preset + match IR.
   - Where the error comes from (`GVA_TONE_ABLATE=1`, oracle stand-ins, same 12 items, committed
     defaults): pluck 6.20 / 5.79 / 6.45 / 5.55 / 5.92 dB (Marshall / Mesa / Plexi / chain / stem);
     with the true DI's long-term colour 4.65 / 4.26 / 4.42 / 4.28 / 5.10, with its level envelope
     5.66 / 4.96 / 6.27 / 5.06 / 6.00, both 4.09 / 3.59 / 3.98 / 3.65 / 5.54, true DI 3.07 / 2.44 /
     2.66 / 1.73 / 5.33. The stand-in's colour is most of the gap. Searching that colour with the
     chain (5 EQ points before the pedals) was 0.1-0.4 dB worse and was removed.
-  - Colour calibration (`tone::colour_from_di`, `mean_colour`, `apply_colour`; benchmark only,
-    `GVA_TONE_CALIBRATE=1`): the stand-in's colour measured on 3 other EGDB recordings of the same
-    guitar, kept within 250 Hz-8 kHz and ±9 dB: 5.95 / 5.31 / 5.92 / 4.99 / 6.00 dB, better on
+  - Colour calibration (`tone::colour_from_di`, `mean_colour`, `apply_colour`; in the benchmark
+    with `GVA_TONE_CALIBRATE=1`, in the app through the guitar calibration below): the stand-in's
+    colour measured on 3 other EGDB recordings of the same guitar, kept within 250 Hz-8 kHz and ±9 dB: 5.95 / 5.31 / 5.92 / 4.99 / 6.00 dB, better on
     8-11 of 12 items on clean targets, a tie on stems. Without the limits (one recording) stems got
     worse (6.72): the colour boosted the top octave by up to 18 dB (`eval::colour_spread`: recordings
     differ by 6-9 dB SD per band below 300 Hz and above 9 kHz, 2-4 dB in between).
   - Built: calibration in the app ("🎸 My guitar" in the Transcribe form: record about a minute in
     the app before the pedals, or pick a DI file; notes by the guitar model, `tone::calibrate`, saved in
-    `AppSettings::tone_guitar`, applied to the stand-in for both saved presets; CLI `--guitar-di`). On
+    `AppSettings::tone_guitar`, applied to the stand-in for both saved presets; CLI `--guitar-di`). It
+    also measures the playing level (`tone::played_level`) and sets the input gain so the guitar
+    reaches the chain at `tone::REFERENCE_LEVEL` (-20 dBFS RMS, what presets and estimates assume;
+    `calibrated_input_gain_db` in `frontend/ui/guitar_calibration.rs`, capped at +24 dB). On
     10 EGDB DI recordings the colour from transcribed notes is 0.85 dB from the one from labels, against
     2.48 dB between two recordings (`calibration_from_transcription`).
   - Next: the benchmark with transcribed notes end to end and the calibrated preset + match; separated stems
@@ -299,6 +313,20 @@ apps: Premium owner, 5 allow-listed users, `GET /search` capped at 10 results.
     split bends merged back), exported to GP5. Checked on synthetic tones only: GuitarSet has
     19 annotated glides in the 60-excerpt set, too few to score. GuitarSet F1 unchanged (0.83);
     on the crunch render, techniques on or off give the same 0.76.
+  - Technique detail (built: `shared::tab::model::{Bend, SlideOut, SlideIn, Harmonic}`,
+    `tab_view::paint_bend`/`paint_slides`/`paint_row_labels`, `techniques::Timbre`): bends
+    kept as Guitar Pro points and drawn as arrows with their height (¼, ½, full, 1½...),
+    pre-bends and releases; slides into, between (shift or legato) and off notes; P.M./L.R.
+    runs with dashes; harmonic kinds (natural, artificial, pinch, tapped, semi) and tapping,
+    read from GP3-8 (GPIF bend-and-release and tapping re-read from the XML) and written to
+    GP5. Transcription: bend heights snapped to ¼/½/full/1½/2, released pre-bends, legato vs
+    shift slides, slides in and off, tapping in legato runs, and from the spectrum after the
+    attack palm mutes (chords too) and natural harmonics (logistic rules fitted on GOAT and
+    IDMT, `eval_technique_features`). Whole pipeline: palm mutes found on 74% of IDMT's muted
+    notes and 85% (DI) / 47% (amp) of GOAT's, 0-3% of plain notes marked on held-out songs
+    (7% on the amp render of palm-mute-heavy songs); natural harmonics 50% on IDMT, 44-46% on
+    Guitar-TECHS, 2% of plain notes; pinch harmonics none found; tapping never marked
+    (no labels to measure recall).
   - Bars of 2-7 beats from Beat This!'s downbeats by a bar-pointer Viterbi, so the meter can
     change mid-song: GuitarSet bar lines aligned 56/60 -> 57/60.
   - Pan split of the Demucs guitar stem (ADRess-style soft masks), parts that play the same
@@ -337,11 +365,20 @@ apps: Premium owner, 5 allow-listed users, `GET /search` capped at 10 results.
   (`scripts/train/align_tabs.py`); collect 30-50 song + human tab pairs and hand-check them, or
   GP8 files with embedded audio for `eval_real`. GOAT (DI electric guitar with
   technique-annotated tabs, ISMIR 2025, non-commercial) is on hand and is now the technique
-  benchmark.
+  benchmark. RWC-P is prepared as a real-song note benchmark (89 of its 100 songs have guitar;
+  labels from the aligned MIDI by `scripts/train/prepare_rwc.py`, note F1 and octave errors, no
+  strings), and MulTTiPop's labels are prepared (`prepare_multtipop.py`, 406 segments; the audio
+  is on YouTube and not downloaded). RWC-P result: GAPS on the BS-RoFormer stem scores 0.28-0.46
+  F50, but three different models agree with each other (0.58-0.75) much more than with the labels
+  (0.37-0.40), so its MIDI follows the rhythm, not the notes: rhythm and coarse rankings only
+  (`docs/transcription_roadmap.md`). An aligned-tab set from free Guitar Pro tabs and the studio
+  recordings (45 songs, `~/gva_real`, personal research use, never committed) is being built.
 - **Rhythm**: compound meters are written as 2/4 or 6/4 with triplets, not 6/8; 16th-note
   triplets and 32nds.
-- **Techniques**: palm mute and harmonics; tune the hammer-on attack threshold and the bend
-  rules on GOAT / Guitar-TECHS; a learned technique classifier (TART, 2026) if rules plateau.
+- **Techniques**: dead notes; pinch harmonics that work (the rule finds none on
+  Guitar-TECHS); tapping labels to measure the tapping rule; palm mutes through amps (half
+  missed); tune the hammer-on attack threshold and the bend rules on GOAT / Guitar-TECHS; a
+  learned technique classifier (TART, 2026) if rules plateau.
 - **Several guitar tracks**: a lead/rhythm Mel-Band RoFormer (listra92, license unknown:
   local use only, `scripts/install_lead_rhythm.sh`) now takes the solo out of the guitar stem
   (MoisesDB, 111 songs with 2+ guitars, held-out half, Python mirror of the pipeline: F1 per

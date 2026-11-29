@@ -52,7 +52,8 @@ stays on for 2 s.
 
 - Knobs (`widgets::Knob`): 270° sweep, value arc in the pedal's family color (bipolar ranges
   fill from the center), label below; the value replaces the label while hovering or dragging.
-  Drag up/down to turn (Shift: 5× finer), double-click resets, right-click to type a value.
+  Drag up/down or scroll the wheel over it to turn (Shift: 5× finer; integer knobs move one
+  step per notch), double-click resets, right-click to type a value.
   Frequencies and times use a logarithmic taper.
 - Bypass: a red LED (lit = on) in the card header plus a footswitch at the bottom; both toggle.
   A bypassed card is dimmed and its family stripe fades.

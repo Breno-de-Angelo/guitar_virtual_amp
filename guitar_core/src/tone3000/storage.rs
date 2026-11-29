@@ -93,6 +93,7 @@ mod tests {
             access_token: "a".into(),
             refresh_token: "r".into(),
             expires_at: 123,
+            scope: None,
         };
         save_session(&path, &session).unwrap();
         assert_eq!(load_session(&path), Some(session));

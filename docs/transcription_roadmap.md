@@ -55,8 +55,10 @@ Splits must stay fixed: any set used for training (Phase 2) keeps its test part 
 | GOAT test | DI + 5 amp renders | Guitar Pro tabs with techniques | Yes (7 x 6 tones) | Tab F1, techniques. Small: report per item |
 | Mixes (`make_mixes.py`) | Labelled guitar over MUSDB drums/bass/vocals | Notes | Yes (77) | Separation, full mix |
 | MoisesDB (`prepare_moisesdb.py`) | 222 real multitrack songs, 60 s each, mix + isolated guitars | None (references from the isolated guitars) | Yes | Separation and mix robustness on real productions |
+| RWC-P (`fetch_rwc.py`, `prepare_rwc.py`) | 100 real band recordings (RWC 2.0, CC BY-NC 4.0), 89 with guitar | Guitar notes from the community-aligned MIDI (checked by hand), no strings | Labels prepared | Guitar notes in real mixes: F50 and octave errors, not Tab F1 |
+| MulTTiPop (`prepare_multtipop.py`) | 572 segments of commercial songs, audio on YouTube (CC BY 4.0, evaluation only) | Guitar notes from fan MIDI, beat-aligned, no strings | Labels prepared (406 segments); audio not downloaded | Guitar notes in varied real songs, weaker reference |
 | GP SoundFont renders (`eval_transcription`) | User's Guitar Pro files, synthesized | Tabs | Yes | Whole pipeline, multi-track |
-| **Real songs (new, 0.3)** | Commercial recordings | User's GP tabs aligned to the audio | No | The actual use case |
+| **Real songs (new, 0.3)** | Commercial recordings | User's GP tabs aligned to the audio | One song ("So Far Away") | The actual use case |
 
 ### 0.3 New: real-song benchmark by tab-to-audio alignment
 
@@ -73,14 +75,15 @@ works here:
 
 The aligned set doubles as **training data** for Phase 2 (keep the hand-checked songs for test).
 
-**Status (tooling done, no real pairs yet).** `scripts/train/align_tabs.py` aligns a user's GP tab
+**Status (tooling done; one real song, "So Far Away", has an aligned reference tab).** `scripts/train/align_tabs.py` aligns a user's GP tab
 (GP3-8) to their recording with synctoolbox MrMsDTW (quantized chroma + DLNCO from the tab's notes,
 all pitched tracks; best chroma transposition on 1 Hz CENS, ±2 semitones applied to the labels).
 It writes per-guitar-track notes in recording time (`onset offset pitch velocity technique string
 fret`), a hand-check copy of the tab (repeats written out) with a `.gvtab.json` sidecar so the Tabs
 page plays the recording in sync, a checklist, and the manifests `eval_real.tsv` (hand-checked
 pairs only), `eval_real_tracks.tsv` and `train_real_unchecked.tsv`.
-`guitar_core/examples/tab_sync_check.rs` checks a copy and sidecar through the app's own loader.
+The copy and sidecar are checked by playing them on the Tabs page (`guitar_core/examples/tab_sync_check.rs`,
+which loaded them through the app's own code, was removed).
 Validation on recordings with known note times (`validate_tab_align.py`): note F1 at 50 ms between
 aligned tab and labels is 0.92 on EGSet12 (median onset error 12 ms) and 0.80 on the GOAT test
 split (18 ms), 0.84 / 0.73 with per-bar tempo drift plus an intro, and 0.48-0.54 over unrelated
@@ -286,7 +289,16 @@ writes guitar notes **with string and fret**, conditioned on guitar type.
 
 ### T5. Separating two guitars in the same spot of the mix (research, lowest priority)
 
-Targets: rhythm and lead panned together stay one track today.
+Status (2026-11-28): lead vs rhythm is done with a community checkpoint (listra92's lead/rhythm
+Mel-Band RoFormer, `scripts/install_lead_rhythm.sh`, no stated license: local use only); results
+under "Several guitars: lead/rhythm model" below. Still open: two rhythm guitars playing different
+parts in the same spot, counting the guitars (fixed rules get the count right in 57% of the 222
+MoisesDB songs and add a false solo track to about half of the songs with one guitar; see "How many
+guitars" below), acoustic vs electric
+(MDX "acoustic/electric guitar" models exist, unmeasured), and a checkpoint with a license that
+allows shipping. The plan below now targets those.
+
+Original target: rhythm and lead panned together stayed one track.
 - Data: pairs of different labelled performances (EGDB, Guitar-TECHS, GOAT DI) rendered through
   different tones and summed at the same pan, plus MoisesDB guitar sub-stems.
 - Model: Banquet-style query separator queried by "rhythm"/"lead" or by tone embedding, or a
@@ -425,7 +437,8 @@ validation at step 1000). Not worth pursuing: the full TF32 run takes ~1 h alone
 
 Scripts: `bench_notes.py` (notes), `bench_separation.py` (separators, scored by the transcription
 of their stem), `bench_beats.py` (beats), `bench_tab.py` (fingering, modular vs end-to-end tab;
-runs the app's Viterbi through `cargo run --release --example fingering`). Up to 12 items per
+ran the app's Viterbi through `cargo run --release --example fingering`; that example was later
+removed, so `bench_tab.py` needs a replacement binary for `--fingering-bin` before it runs again). Up to 12 items per
 group, mean per item, mir_eval F50 (onset 50 ms + pitch). Mixes: labelled guitar over MUSDB18
 drums/bass/vocals (`make_mixes.py`), 41 mixes.
 
@@ -620,7 +633,9 @@ notes, all test items, mean of 3 seeds:
 - The ONNX (2.3 MB, standard ops) runs in tract 0.23 with a dynamic note count, ~6-10 ms per
   128-note window on the CPU. Checkpoints: `~/.cache/gva_test/runs/fingering_runs/`.
 - In the app (`transcribe/fingering_net.rs`, ship_s3 as `fingering_tagger.onnx`): the Rust port
-  puts 99.94% of 41,293 true test notes on the same string as the Python model (string accuracy
+  puts 99.94% of 41,293 true test notes on the same string as the Python model (checked once,
+  with `guitar_core/examples/fingering.rs --learned`, since removed: there is no in-repo parity
+  check now) (string accuracy
   0.844 / 0.621 / 0.805 / 0.698 / 0.658 on comp / solo / EGDB / EGSet12 / GOAT). It needs each
   note's own onset: giving every chord note the chord's onset costs 0.02 on comp and EGDB.
   `eval_guitarset` players 03-05, final-tab string/fret median, Viterbi -> tagger: GAPS clean 68% ->
@@ -711,6 +726,96 @@ each with both on the GPU.
   songs instead of 60 s (4x the data), and a better teacher on distorted guitar (notes where v2
   and MuScriptor-large agree, at the cost of recall).
 
+### Several guitars: lead/rhythm model (2026-11-28)
+
+A second separation stage (`separation::LeadRhythm`, `split_lead`) runs listra92's lead/rhythm
+guitar Mel-Band RoFormer on the separator's guitar stem; the rhythm stem is the guitar stem minus
+the lead stem. `transcribe_guitars` makes the rhythm stem one part and adds the lead stem as
+"Guitarra solo (IA)" when it has `MIN_LEAD_SHARE` (3%) of the guitar power, `MIN_LEAD_NOTES` (20)
+notes starting in 0.5 s windows where it is within `LEAD_GATE_DB` (12 dB) of the rhythm stem, and
+its notes don't agree with the rhythm part (note F1 < 0.5). The pan split is the fallback without
+the model (or with `GVA_LEAD_RHYTHM=0`).
+
+Per-note timbre features first (pan, harmonics, inharmonic floor, decay on the mixed stem): an
+unsupervised GMM could not tell MoisesDB's guitars apart (below the majority guess), which is why
+this is a model.
+
+`eval_guitar_split` (MoisesDB songs with 2+ guitars at >= 15% of the guitar energy, 111 songs;
+each isolated guitar transcribed as its reference, one-to-one assignment of guitars to tracks)
+on the held-out half of the songs, Python mirror of the guitar stage:
+
+| Guitar parts from | F1 per guitar | Right number of tracks |
+|---|---|---|
+| Pan split alone | 0.337 | 35% |
+| Lead/rhythm model, rhythm stem as one part (default) | 0.417 | **69%** |
+| Lead/rhythm model + rhythm stem pan split | **0.426** | 48% |
+
+- The model is the gain: +0.08 F1 per guitar and twice as many songs with the right track count.
+- Pan-splitting the rhythm stem adds a wrong extra track to a third of the songs for +0.009 F1.
+  It was an opt-in ("Split doubled parts", removed 2026-11-29); the app never does it now.
+- The vocals always go through aufr33/viperx's karaoke Mel-Band RoFormer when it is installed
+  (`scripts/install_lead_backing_vocals.sh`, local use only): Voz 1 (lead) and Voz 2 (backing,
+  kept at 6% of the vocal power); its target is the lead vocal (0.95 correlation with the vocal
+  stem on So Far Away's mix).
+- "So Far Away" against an aligned 6-guitar reference tab: solo F1 0.09 -> 0.40, all guitars
+  0.32 -> 0.56.
+- `eval_guitar_pairs` now runs the model when it is installed and has a both-centred layout; its
+  recorded numbers (10/11 and 11/11 tracks, lead F1 0.85 / 0.88) are with the pan split only.
+- Still open: two rhythm guitars playing different parts in the same spot (see T5).
+
+### How many guitars and voices (2026-11-29, laptop)
+Python mirror of the guitar stage on all 222 MoisesDB windows (scripts and data in
+`~/.cache/gva_test/split_work/auto/`): 111 with one guitar part, 91 with two, 20 with three
+(double-tracked guitars counted as one). Right number of guitar tracks:
+
+| Guitar tracks from | 1 part | 2 parts | 3 parts | All |
+| --- | --- | --- | --- | --- |
+| Rhythm stem only | **99%** | 0% | 0% | 50% |
+| Rhythm stem + gated lead stem (app) | 45% | **85%** | 0% | **57%** |
+| Rhythm stem pan-split + lead stem (removed) | 20% | 45% | **50%** | 33% |
+
+- No signal tried tells when to pan-split the rhythm stem (pan-part pairs: note agreement, onset
+  and spectral correlation, AUC 0.56-0.72 for "same guitar"; thresholds on share 0.12-0.3 and
+  agreement 0.1-0.5 stay below the app's choice).
+- No signal tells a real solo from one guitarist's fills split off by the lead/rhythm model: lead
+  share is the same with one guitar or several (0.205 / 0.211), best single feature AUC 0.61,
+  logistic regression and gradient boosting over 24 stem and note features don't beat the fixed
+  rule, nor do other lead-gate thresholds on held-out halves. Needs a model trained to count guitars.
+- Backing vocals (218 windows with vocals; truth = background tracks >= 10% of the isolated vocal
+  power, 90 songs): the share of the vocal power left after the karaoke model's lead vocal has AUC
+  0.85; threshold 0.06 picked on each half gets 83% / 82% of the other half right (0.03: 77-78%,
+  never splitting: 59%); on all songs 34 false backing tracks and 5 missed. Sultans of Swing: 0.047.
+
+### RWC-P real songs, first run (2026-11-27, `spark-ef6b`)
+
+`~/gva/run_rwc.sh`: BS-RoFormer SW stems of all 89 songs with guitar (`bench_separation.py`), then
+`bench_notes.py` with GAPS (v2 stopped after 10 items). Labels from `prepare_rwc.py`; F50 mean
+per song, notes cached in `~/gva/bench_rwc/notes/`.
+
+| Kind (songs) | GAPS, mix | GAPS, BS-RoFormer stem | F50+offset, stem | octave low, stem |
+|---|---|---|---|---|
+| acoustic (27) | 0.34 | 0.46 | 0.19 | 0.08 |
+| clean (34) | 0.21 | 0.32 | 0.08 | 0.04 |
+| distorted (28) | 0.23 | 0.28 | 0.08 | 0.07 |
+
+Far below MoisesDB (0.71 on stems against model notes from the isolated guitars) and labelled solo
+guitar (0.88-0.92). Diagnosis (`~/gva/rwc_diag*.py`, stem results):
+- Not timing: F at 200 ms 0.42 vs 0.35 at 50 ms; best global shift -20 ms (+0.02); best shift
+  per 20 s window has a 47 ms SD.
+- Not mainly octaves: pitch-class F 0.40.
+- Rhythm agrees, pitches don't: onset-only F (chords merged) 0.75 / 0.62 / 0.59 (acoustic /
+  clean / distorted); recall of isolated single notes 0.49 / 0.33 / 0.41, of chord notes
+  0.42 / 0.26 / 0.24.
+- Separation is part of it: 31% of reference notes (47% on clean songs) start where the stem is
+  > 20 dB below the mix; recall there 0.22-0.34, but only 0.28-0.40 where the stem is loud, and
+  the raw mix does no better.
+- Labels or pipeline? `~/gva/run_rwc2.sh`: MuScriptor large on 4 stems per kind, v2 on all items;
+  `~/gva/rwc_ms.py` compares them. On those 12 songs, F50 against the labels: MuScriptor 0.40, GAPS
+  0.38, v2 0.37; between models: MuScriptor-GAPS 0.61, MuScriptor-v2 0.58, GAPS-v2 0.75. On P002 and
+  P042 the models agree at 0.67-0.90 and score 0.18-0.25 against the labels. The RWC-P guitar MIDI
+  follows the recording's rhythm but not its notes: keep RWC-P for rhythm and coarse model
+  rankings, not as the real-song note reference. That is the job of the aligned-tab set (0.3).
+
 ## Order of work
 
 Two tracks can run at once now: evaluation and data generation on the Sparks, benchmark code and
@@ -727,7 +832,8 @@ the real-song set on the laptop.
 6. T2: tagger integrated; request DadaGP, then audio conditioning. T3 in parallel.
 7. T4 small, then T4 large if small wins. With the Sparks this no longer waits on a rented GPU,
    so it moves up from "only if needed" to the main bet for full mixes.
-8. T5 only if multi-guitar songs remain the main error source.
+8. T5: lead vs rhythm done with a community checkpoint (2026-11-28); two rhythm guitars in the
+   same spot only if multi-guitar songs remain the main error source.
 
 ## Licenses (non-commercial use)
 
@@ -742,6 +848,9 @@ the real-song set on the laptop.
 | GuitarSet, Guitar-TECHS | CC BY 4.0 | |
 | GAPS weights, Beat This!, Demucs | MIT | |
 | BS-RoFormer SW checkpoint | Unclear (mirror of a deleted account) | Use locally only |
+| Lead/rhythm guitar Mel-Band RoFormer (listra92), karaoke Mel-Band RoFormer (aufr33, viperx) | None stated (noblebarkrr/mvsepless_resources) | Use locally only, never bundle |
+| RWC 2.0 audio and aligned MIDI | CC BY-NC 4.0 | Real-song note benchmark |
+| MulTTiPop | CC BY 4.0; authors ask for evaluation only and only the labelled audio segments | Audio on YouTube |
 | YouTube audio | YouTube ToS forbid downloading | Unchanged from `ROADMAP.md`: personal use only |
 | TONE3000 captures | API terms: no bulk download or caching of the catalog | Use only captures the user downloaded for playing |
 
@@ -767,6 +876,10 @@ the real-song set on the laptop.
 - GuitarFlow: CMMR 2025, [arXiv 2510.21872](https://arxiv.org/abs/2510.21872).
 - Banquet: Watcharasupat & Lerch, ISMIR 2024, [arXiv 2406.18747](https://arxiv.org/abs/2406.18747).
 - MoisesDB: Pereira et al., ISMIR 2023, [arXiv 2307.15913](https://arxiv.org/abs/2307.15913).
+- RWC Music Database: Goto et al., ISMIR 2002; RWC 2.0 and the aligned annotations: Balke et al.,
+  TISMIR 2026, [doi 10.5334/tismir.326](https://doi.org/10.5334/tismir.326).
+- MulTTiPop: Pruyne et al., 2026, [arXiv 2607.08756](https://arxiv.org/abs/2607.08756),
+  [dataset](https://huggingface.co/datasets/gclef-cmu/multtipop).
 - MSST: 2026, [arXiv 2607.23395](https://arxiv.org/abs/2607.23395).
 - Beat This!: Foscarin et al., ISMIR 2024, [arXiv 2407.21658](https://arxiv.org/abs/2407.21658);
   AlignBeat [arXiv 2510.14391](https://arxiv.org/abs/2510.14391);

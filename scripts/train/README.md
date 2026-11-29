@@ -77,9 +77,10 @@ $PY bench_separation.py --data prepared --out stems --separator bsrofo_sw \
 # Beats and downbeats on GuitarSet 03-05.
 $PY bench_beats.py --guitarset ~/.cache/gva_test/guitarset --tracker beat_this:final0 --limit 0
 # Fingering and tablature: the app's Viterbi, lowest fret, modular notes + Viterbi, TabCNN.
-cargo build --release --example fingering
+# Needs the removed `fingering` example binary (--fingering-bin is required): unavailable
+# until it is replaced.
 $PY bench_tab.py --data prepared --guitarset ~/.cache/gva_test/guitarset --egdb ~/.cache/gva_test/egdb \
-    --bench bench --fingering-bin target/release/examples/fingering --tabcnn DIR
+    --bench bench --fingering-bin FINGERING_BIN --tabcnn DIR
 # Training speed of the CRNN recipe on a machine (synthetic or real batches).
 $PY probe_throughput.py --init guitar-gaps.pth --batch 4 --accum 2 [--real DATA] [--bf16]
 ```
@@ -118,7 +119,10 @@ single guitar tracks of songs with several guitars, for multi-guitar work.
 ## Real-song benchmark: aligning your own tabs to your own recordings
 
 `align_tabs.py` turns (recording, Guitar Pro tab of that song) pairs into labelled test data
-(roadmap Phase 0.3). Use only recordings and tabs you own; don't download tabs from tab sites.
+(roadmap Phase 0.3). Tabs come from your own files or from free tab sites whose terms allow
+private study and research (gprotab.net's download disclaimer does), never from sites whose terms
+forbid it (Ultimate Guitar, Songsterr). Recordings, tabs and the aligned labels are for personal
+research: keep them outside the repo and never redistribute them.
 The tab (GP3-5, GPX or GP7/8, read by `gp_tabs.py`) is aligned to the recording with
 synctoolbox's MrMsDTW on chroma + DLNCO onset features computed from the tab's notes (all
 pitched tracks), so no rendering is needed. Each guitar track's notes are written in recording
@@ -137,8 +141,6 @@ $AL align_tabs.py align --pairs ~/gva_real/pairs.tsv --out ~/gva_real
 # 3. Hand-check: open ~/gva_real/check/<id>.* in the app's Tabs page (it plays the recording
 #    from the sidecar), listen around the bars the checklist names as the worst fit, then set
 #    the first word of the line in ~/gva_real/checklist.txt: todo, checked or rejected.
-#    Optional: load the copy and sidecar through the app's own code and compare its notes.
-cargo run --release --example tab_sync_check -- ~/gva_real/check/song_a.gp5 0 ~/gva_real/pairs/song_a/notes/1_<track>.txt
 # 4. Manifests: eval_real.tsv (checked pairs, union of the guitar tracks, group `real`),
 #    eval_real_tracks.tsv (checked, one row per guitar track, `real/guitar<k>`),
 #    train_real_unchecked.tsv (accepted by the aligner, not checked yet).
@@ -148,8 +150,10 @@ GVA_EVAL_MANIFEST=~/gva_real/eval_real.tsv GVA_EVAL_DEMUCS=1 \
     cargo test --release --workspace --exclude guitar_android eval_manifest -- --ignored --nocapture
 $PY bench_notes.py run --data ~/gva_real --manifests eval_real.tsv --out ~/gva_real/bench --engine crnn:gaps=guitar-gaps.pth --limit 0
 $PY bench_notes.py score --data ~/gva_real --manifests eval_real.tsv --out ~/gva_real/bench --limit 0
+# String accuracy and Tab F1 (bench_tab.py's metrics). Needs the removed `fingering` example
+# binary (--fingering-bin is required): unavailable until it is replaced.
 $AL align_tabs.py score-tab --out ~/gva_real --bench ~/gva_real/bench --notes-engines crnn-gaps \
-    --fingering-bin target/release/examples/fingering   # string accuracy and Tab F1 (bench_tab.py's metrics)
+    --fingering-bin FINGERING_BIN
 ```
 
 Notes files have `onset offset pitch velocity technique string fret` per line (the first five
@@ -208,11 +212,12 @@ for s in 1 2 3; do
   $PY fingering/train.py --data fingering_data/data.json --out runs/full_s$s --variant full --seed $s \
       --goat-weight 0.1 --transpose 0 --steps 3000 --fixed-steps --decode 1.0,0.5,0.0
 done   # ~4 min each on the GB10; train.py also exports model.onnx (export.py) and checks it
-# 4. Benchmark (laptop: the Viterbi binary is x86). --limit 12 = bench_tab.py's item lists.
-cargo build --release --example fingering
+# 4. Benchmark against the app's Viterbi. --limit 12 = bench_tab.py's item lists.
+#    Needs the removed `fingering` example binary (--fingering-bin is required): unavailable
+#    until it is replaced.
 $PY fingering/bench.py --data ~/.cache/gva_test/prepared --guitarset ~/.cache/gva_test/guitarset \
     --egdb ~/.cache/gva_test/egdb --egset12 ~/.cache/gva_test/egset12 --bench ~/.cache/gva_test/bench \
-    --fingering-bin target/release/examples/fingering --fing-data fingering_data/data.json \
+    --fingering-bin FINGERING_BIN --fing-data fingering_data/data.json \
     --model ship=runs/ship_s1/model.onnx,runs/ship_s2/model.onnx,runs/ship_s3/model.onnx --limit 0
 ```
 
@@ -234,5 +239,6 @@ $PY fingering/bench.py --data ~/.cache/gva_test/prepared --guitarset ~/.cache/gv
 - To use a model in the app, copy its `model.onnx` to
   `~/.local/share/guitar_virtual_amp/tools/models/fingering_tagger.onnx` (or point
   `GVA_FINGERING_MODEL` at it). `guitar_core/src/transcribe/fingering_net.rs` is a port of
-  `common.py`'s `features`, `windowed` and `decode`: change both together, and check with
-  `cargo run --release --example fingering -- --learned model.onnx` against `Model.place`.
+  `common.py`'s `features`, `windowed` and `decode`: change both together. Parity with
+  `Model.place` was checked once (99.94% of 41k true notes placed the same); the checker was
+  the removed `fingering` example, so there is no in-repo check now.

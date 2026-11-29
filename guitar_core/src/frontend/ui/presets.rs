@@ -2,15 +2,21 @@
 //! the tab player's tone suggestions), load, rename, delete, import and
 //! export presets, search them, and arrange a setlist for quick switching
 //! (top-bar arrows, PageUp/PageDown, MIDI program changes).
+//!
+//! Presets come in three kinds ([`PresetKind`]), listed apart: the user's
+//! own, the tones estimated from transcribed songs (grouped by song), and
+//! the factory ones. Where kinds are mixed (setlist, top bar, Tabs page)
+//! factory and estimated presets carry a badge ([`kind_badge`]).
 
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use eframe::egui::{self, RichText, Ui};
+use eframe::egui::{self, Color32, RichText, Ui};
 
 use crate::frontend::style::{self, Palette};
 use crate::shared::i18n::tr;
 use crate::trf;
+use crate::shared::tab::tone::ESTIMATED_TAG;
 use crate::shared::{
     factory_presets::factory_presets,
     pedals::PedalInstance,
@@ -37,12 +43,14 @@ pub fn preset_ref_name(preset_ref: &PresetRef) -> String {
 }
 
 /// The order next/previous preset walks: the setlist, or when it's empty,
-/// every user preset then every factory preset.
+/// the user's own presets then every factory preset. Estimated tones are
+/// left out: they belong to one song and are offered on the Tabs page.
 pub fn preset_order(prefs: &UiPrefs, user: &[PresetListing]) -> Vec<PresetRef> {
     if !prefs.setlist.is_empty() {
         return prefs.setlist.clone();
     }
     user.iter()
+        .filter(|l| !l.estimated)
         .map(|l| PresetRef::User(l.path.clone()))
         .chain(factory_presets().into_iter().map(|p| PresetRef::Factory(p.name)))
         .collect()
@@ -71,11 +79,120 @@ pub enum PresetFileEvent {
     Deleted(PathBuf),
 }
 
+/// Where a preset comes from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PresetKind {
+    /// Saved by the user.
+    Own,
+    /// Made by a transcription's tone estimate ([`Preset::is_estimated`]).
+    Estimated,
+    /// Built into the app (read-only).
+    Factory,
+}
+
+impl PresetKind {
+    pub fn of(preset_ref: &PresetRef, preset: &Preset) -> Self {
+        match preset_ref {
+            PresetRef::Factory(_) => PresetKind::Factory,
+            PresetRef::User(_) if preset.is_estimated() => PresetKind::Estimated,
+            PresetRef::User(_) => PresetKind::Own,
+        }
+    }
+
+    /// The badge text, `None` for the user's own presets.
+    pub fn badge_text(self) -> Option<&'static str> {
+        match self {
+            PresetKind::Own => None,
+            PresetKind::Estimated => Some(tr("estimated", "estimado")),
+            PresetKind::Factory => Some(tr("factory", "fábrica")),
+        }
+    }
+
+    fn badge_hover(self) -> &'static str {
+        match self {
+            PresetKind::Own => "",
+            PresetKind::Estimated => tr(
+                "Tone estimated from a song's recording when it was transcribed. Transcribing the song again replaces it: save a copy as yours to keep your edits.",
+                "Timbre estimado da gravação de uma música ao transcrevê-la. Transcrever a música de novo o substitui: salve uma cópia como sua para guardar suas mudanças.",
+            ),
+            PresetKind::Factory => tr(
+                "Comes with the app and can't be changed: save your edits as a preset of your own.",
+                "Vem com o app e não pode ser alterado: salve suas mudanças como um preset seu.",
+            ),
+        }
+    }
+}
+
+/// Color of the estimated-tone badge (the ✨ of the Tabs page).
+fn estimated_color(palette: &Palette) -> Color32 {
+    if palette.dark { Color32::from_rgb(175, 150, 240) } else { Color32::from_rgb(115, 80, 200) }
+}
+
+/// The "factory"/"estimated" badge of a preset (nothing for the user's own).
+pub fn kind_badge(ui: &mut Ui, kind: PresetKind) {
+    let palette = Palette::of(ui.ctx());
+    let color = match kind {
+        PresetKind::Own => return,
+        PresetKind::Estimated => estimated_color(&palette),
+        PresetKind::Factory => palette.text_dim,
+    };
+    if let Some(text) = kind.badge_text() {
+        style::badge(ui, text, color).on_hover_text(kind.badge_hover());
+    }
+}
+
+/// The name an estimated preset gets when saved as the user's own: without
+/// the "(timbre estimado)" label `crate::tone::save_presets` adds.
+fn own_copy_name(name: &str) -> String {
+    name.trim().trim_end_matches("(timbre estimado)").trim().to_string()
+}
+
+/// `preset`'s name without a leading "<song> - " (estimated presets are
+/// listed under their song).
+fn name_under_song(name: &str, song: Option<&str>) -> String {
+    song.filter(|s| !s.trim().is_empty())
+        .and_then(|s| name.strip_prefix(s.trim()))
+        .and_then(|rest| rest.strip_prefix(" - "))
+        .filter(|rest| !rest.trim().is_empty())
+        .unwrap_or(name)
+        .to_string()
+}
+
+/// "Artist — Song" heading of a group of estimated presets.
+fn song_heading(song: Option<&str>, artist: Option<&str>) -> String {
+    let clean = |s: Option<&str>| s.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+    match (clean(artist), clean(song)) {
+        (Some(a), Some(s)) => format!("{a} — {s}"),
+        (None, Some(s)) => s,
+        (Some(a), None) => a,
+        (None, None) => tr("Unknown song", "Música sem nome").to_string(),
+    }
+}
+
 /// A preset the user picked this frame.
 pub struct LoadedPreset {
     pub pedals: Vec<PedalInstance>,
     pub preset_ref: PresetRef,
     pub name: String,
+    pub kind: PresetKind,
+}
+
+impl LoadedPreset {
+    pub fn new(preset: Preset, preset_ref: PresetRef) -> Self {
+        let kind = PresetKind::of(&preset_ref, &preset);
+        Self { pedals: preset.pedals, preset_ref, name: preset.name, kind }
+    }
+}
+
+/// What a click in a user preset row asked for.
+#[derive(Default)]
+struct RowOutcome {
+    load: Option<LoadedPreset>,
+    delete: Option<PathBuf>,
+    rename: Option<(PathBuf, String)>,
+    /// Load it and open the save form to keep it as the user's own.
+    save_as_own: Option<LoadedPreset>,
+    prefs_changed: bool,
 }
 
 /// A user preset file as last read from disk.
@@ -92,10 +209,14 @@ pub struct PresetPanel {
     save_name: String,
     save_song: String,
     save_artist: String,
+    /// Tags the saved preset gets (the track tag of a preset it copies).
+    save_tags: Vec<String>,
     search: String,
     status: Option<(String, bool)>,
     renaming: Option<(PathBuf, String)>,
     confirm_delete: Option<PathBuf>,
+    /// Heading of the song whose estimated tones are about to be deleted.
+    confirm_delete_song: Option<String>,
     confirm_overwrite: Option<PathBuf>,
     /// Whether the "Save current chain" form is shown.
     save_open: bool,
@@ -108,6 +229,9 @@ pub struct PresetPanel {
     /// File changes the app must reflect in its "current preset"
     /// (see [`PresetPanel::take_file_events`]).
     events: Vec<PresetFileEvent>,
+    /// Frame the page was last drawn in: the listing is read again when the
+    /// page is opened (a transcription may have saved estimated tones).
+    last_frame: Option<u64>,
     /// Manual path entry, used in place of a native file dialog on platforms
     /// (Android) where `rfd` has no backend.
     #[cfg(target_os = "android")]
@@ -127,15 +251,18 @@ impl PresetPanel {
             save_name: String::new(),
             save_song: String::new(),
             save_artist: String::new(),
+            save_tags: Vec::new(),
             search: String::new(),
             status: None,
             renaming: None,
             confirm_delete: None,
+            confirm_delete_song: None,
             confirm_overwrite: None,
             save_open: false,
             focus_save_name: false,
             saved_copy: None,
             events: Vec::new(),
+            last_frame: None,
             #[cfg(target_os = "android")]
             manual_path: String::new(),
         };
@@ -159,9 +286,38 @@ impl PresetPanel {
         &self.user_presets
     }
 
-    /// Prefills the save form (e.g. with the name of the loaded preset).
-    pub fn set_save_name(&mut self, name: &str) {
-        self.save_name = name.to_string();
+    /// Prefills the save form from the loaded preset, so saving after an
+    /// edit starts from its name, song and artist. An estimated tone is
+    /// saved as the user's own (no estimated tag, its track tag kept); a
+    /// factory preset only lends its name.
+    pub fn prefill_from(&mut self, preset_ref: &PresetRef) {
+        let Some(preset) = load_preset_ref(preset_ref) else { return };
+        let kind = PresetKind::of(preset_ref, &preset);
+        self.save_name = if kind == PresetKind::Estimated { own_copy_name(&preset.name) } else { preset.name.clone() };
+        if kind == PresetKind::Factory {
+            self.save_song.clear();
+            self.save_artist.clear();
+            self.save_tags.clear();
+        } else {
+            self.save_song = preset.song.clone().unwrap_or_default();
+            self.save_artist = preset.artist.clone().unwrap_or_default();
+            self.save_tags = preset.tags.iter().filter(|t| t.as_str() != ESTIMATED_TAG).cloned().collect();
+        }
+    }
+
+    /// Kind of the user preset at `path` per the cached listing (own when
+    /// it isn't listed, e.g. an imported file).
+    pub fn kind_of(&self, preset_ref: &PresetRef) -> PresetKind {
+        match preset_ref {
+            PresetRef::Factory(_) => PresetKind::Factory,
+            PresetRef::User(path) => {
+                if self.user_presets.iter().any(|l| &l.path == path && l.estimated) {
+                    PresetKind::Estimated
+                } else {
+                    PresetKind::Own
+                }
+            }
+        }
     }
 
     /// Shows the "Save current chain" form with the name field focused (for
@@ -211,7 +367,7 @@ impl PresetPanel {
             name: self.save_name.trim().to_string(),
             author: None,
             pedals: pedals.to_vec(),
-            tags: Vec::new(),
+            tags: self.save_tags.clone(),
             song: opt(&self.save_song),
             artist: opt(&self.save_artist),
         }
@@ -260,14 +416,20 @@ impl PresetPanel {
         let palette = Palette::of(ui.ctx());
         let mut loaded = None;
         let mut prefs_changed = false;
+        let frame = ui.ctx().cumulative_frame_nr();
+        if self.last_frame.is_some_and(|last| frame > last + 1) {
+            self.refresh();
+        }
+        self.last_frame = Some(frame);
 
-        // "Save changes to <name>" when the chain came from a user preset
-        // and was edited since.
+        // "Save changes to <name>" when the chain came from one of the
+        // user's presets and was edited since; an edited estimated tone is
+        // saved as a new preset instead (a new transcription replaces it).
         let edited_user_preset = match current {
             Some(PresetRef::User(path)) => self
                 .saved_copy(path)
                 .filter(|saved| saved.pedals.as_slice() != current_pedals)
-                .map(|saved| (path.clone(), saved.name.clone())),
+                .map(|saved| (path.clone(), saved.name.clone(), saved.is_estimated())),
             _ => None,
         };
 
@@ -283,18 +445,30 @@ impl PresetPanel {
                         self.open_save_form();
                     }
                 }
-                if let Some((path, name)) = &edited_user_preset {
-                    let label = trf!("💾 Save changes to {}", "💾 Salvar alterações em {}", ellipsize(name, 28));
-                    if ui.button(label).on_hover_text(tr("Overwrite this preset with the current chain (Ctrl+S)", "Substitui este preset pela cadeia atual (Ctrl+S)")).clicked() {
-                        self.save_changes(path, current_pedals);
+                match &edited_user_preset {
+                    Some((path, name, false)) => {
+                        let label = trf!("💾 Save changes to {}", "💾 Salvar alterações em {}", ellipsize(name, 28));
+                        if ui.button(label).on_hover_text(tr("Overwrite this preset with the current chain (Ctrl+S)", "Substitui este preset pela cadeia atual (Ctrl+S)")).clicked() {
+                            self.save_changes(&path.clone(), current_pedals);
+                        }
                     }
+                    Some((_, _, true))
+                        if !self.save_open
+                            && ui
+                                .button(tr("💾 Save as my preset...", "💾 Salvar como meu preset..."))
+                                .on_hover_text(PresetKind::Estimated.badge_hover())
+                                .clicked() =>
+                    {
+                        self.open_save_form();
+                    }
+                    _ => {}
                 }
                 self.export_button(ui, current_pedals);
                 if let Some(found) = self.import_button(ui) {
                     loaded = Some(found);
                 }
                 ui.add_space(style::space::M);
-                ui.add(text_field(ui, &mut self.search, tr("🔍 Search presets", "🔍 Buscar presets"), 200.0));
+                ui.add(text_field(ui, &mut self.search, tr("🔍 Search name, song or artist", "🔍 Buscar nome, música ou artista"), 240.0));
                 if !self.search.is_empty() && ui.small_button("✖").on_hover_text(tr("Clear the search", "Limpar a busca")).clicked() {
                     self.search.clear();
                 }
@@ -306,7 +480,10 @@ impl PresetPanel {
                 ui.colored_label(if *error { palette.danger } else { palette.text_dim }, status);
             }
             let query = self.search.trim().to_lowercase();
-            let matches = |name: &str| query.is_empty() || name.to_lowercase().contains(&query);
+            let searching = !query.is_empty();
+            let matches = |texts: &[Option<&str>]| {
+                !searching || texts.iter().flatten().any(|t| t.to_lowercase().contains(&query))
+            };
             ui.add_space(style::space::M);
 
             // Setlist.
@@ -323,8 +500,9 @@ impl PresetPanel {
                         if ui.selectable_label(is_current, text).on_hover_text(tr("Load", "Carregar")).clicked()
                             && let Some(p) = load_preset_ref(entry)
                         {
-                            loaded = Some(LoadedPreset { pedals: p.pedals, preset_ref: entry.clone(), name });
+                            loaded = Some(LoadedPreset::new(p, entry.clone()));
                         }
+                        kind_badge(ui, self.kind_of(entry));
                         if ui.small_button("⬆").clicked() {
                             action = Some((i, -1));
                         }
@@ -348,70 +526,46 @@ impl PresetPanel {
                 ui.add_space(style::space::M);
             }
 
-            // User presets.
+            let mut outcome = RowOutcome::default();
+            let (own, estimated): (Vec<PresetListing>, Vec<PresetListing>) =
+                self.user_presets.iter().cloned().partition(|l| !l.estimated);
+
+            // The user's own presets.
             style::section_title(ui, tr("Your presets", "Seus presets"));
-            if self.user_presets.is_empty() {
+            if own.is_empty() {
                 ui.label(RichText::new(tr(
                     "None saved yet. Build a chain and press 💾 Save current chain above.",
                     "Nenhum salvo ainda. Monte uma cadeia e clique em 💾 Salvar cadeia atual, acima.",
                 )).color(palette.text_dim));
             }
-            let mut to_delete: Option<PathBuf> = None;
-            let mut to_rename: Option<(PathBuf, String)> = None;
-            for listing in self.user_presets.clone() {
-                if !matches(&listing.name) {
+            let mut own_shown = 0;
+            for listing in &own {
+                if !matches(&[Some(&listing.name), listing.song.as_deref(), listing.artist.as_deref()]) {
                     continue;
                 }
-                let preset_ref = PresetRef::User(listing.path.clone());
-                ui.horizontal(|ui| {
-                    prefs_changed |= setlist_star(ui, prefs, &preset_ref);
-                    let is_renaming = self.renaming.as_ref().is_some_and(|(path, _)| path == &listing.path);
-                    if is_renaming {
-                        let (_, new_name) = self.renaming.as_mut().expect("checked above");
-                        ui.text_edit_singleline(new_name);
-                        if ui.button("✔").clicked() {
-                            let new_name = self.renaming.take().expect("checked above").1;
-                            to_rename = Some((listing.path.clone(), new_name));
-                        }
-                        if ui.button("✖").clicked() {
-                            self.renaming = None;
-                        }
-                    } else if self.confirm_delete.as_ref() == Some(&listing.path) {
-                        ui.colored_label(palette.danger, trf!("Delete \"{}\"?", "Excluir \"{}\"?", listing.name));
-                        if ui.button(tr("Delete", "Excluir")).clicked() {
-                            to_delete = Some(listing.path.clone());
-                        }
-                        if ui.button(tr("Cancel", "Cancelar")).clicked() {
-                            self.confirm_delete = None;
-                        }
-                    } else {
-                        let is_current = current == Some(&preset_ref);
-                        let text = if is_current {
-                            RichText::new(&listing.name).strong().color(palette.accent)
-                        } else {
-                            RichText::new(&listing.name)
-                        };
-                        if ui.selectable_label(is_current, text).on_hover_text(tr("Load", "Carregar")).clicked()
-                            && let Ok(p) = preset::load_from_file(&listing.path)
-                        {
-                            self.save_song = p.song.clone().unwrap_or_default();
-                            self.save_artist = p.artist.clone().unwrap_or_default();
-                            self.save_name = p.name.clone();
-                            loaded = Some(LoadedPreset { pedals: p.pedals, preset_ref, name: p.name });
-                        }
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.small_button("🗑").on_hover_text(tr("Delete", "Excluir")).clicked() {
-                                self.confirm_delete = Some(listing.path.clone());
-                            }
-                            if ui.small_button("✏").on_hover_text(tr("Rename", "Renomear")).clicked() {
-                                self.renaming = Some((listing.path.clone(), listing.name.clone()));
-                            }
-                        });
-                    }
-                });
+                own_shown += 1;
+                let name = listing.name.clone();
+                self.user_row(ui, listing, &name, current, prefs, &mut outcome);
+            }
+            if searching && !own.is_empty() && own_shown == 0 {
+                ui.label(RichText::new(tr("None of yours matches the search.", "Nenhum seu corresponde à busca.")).color(palette.text_dim));
             }
 
-            if let Some(path) = to_delete {
+            // Tones estimated from transcribed songs, by song.
+            if !estimated.is_empty() {
+                ui.add_space(style::space::M);
+                self.estimated_section(ui, &estimated, current, prefs, searching, &matches, &mut outcome);
+            }
+            prefs_changed |= outcome.prefs_changed;
+            if let Some(found) = outcome.load {
+                loaded = Some(found);
+            }
+            if let Some(found) = outcome.save_as_own {
+                loaded = Some(found);
+                self.open_save_form();
+            }
+
+            if let Some(path) = outcome.delete {
                 if let Err(e) = preset::delete_file(&path) {
                     self.set_status(trf!("Delete failed: {e}", "Falha ao excluir: {e}"), true);
                 }
@@ -422,7 +576,7 @@ impl PresetPanel {
                 self.refresh();
             }
 
-            if let Some((old_path, new_name)) = to_rename {
+            if let Some((old_path, new_name)) = outcome.rename {
                 if new_name.trim().is_empty() {
                     self.set_status(tr("Enter a name before renaming", "Digite um nome antes de renomear"), true);
                 } else if let Ok(mut preset) = preset::load_from_file(&old_path) {
@@ -454,11 +608,22 @@ impl PresetPanel {
             }
 
             ui.add_space(style::space::M);
-            style::section_title(ui, tr("Factory presets", "Presets de fábrica"));
+            ui.horizontal(|ui| {
+                style::section_title(ui, tr("Factory presets", "Presets de fábrica"));
+                kind_badge(ui, PresetKind::Factory);
+            });
+            ui.label(
+                RichText::new(tr(
+                    "They come with the app and stay as they are: after editing one, save it as yours.",
+                    "Vêm com o app e não mudam: depois de editar um, salve como seu.",
+                ))
+                .small()
+                .color(palette.text_dim),
+            );
             if prefs.setlist.is_empty() {
                 ui.label(RichText::new(setlist_hint()).small().color(palette.text_dim));
             }
-            let groups = group_factory_presets(factory_presets().into_iter().filter(|p| matches(&p.name)).collect());
+            let groups = group_factory_presets(factory_presets().into_iter().filter(|p| matches(&[Some(&p.name)])).collect());
             if groups.is_empty() {
                 ui.label(RichText::new(tr("No factory preset matches the search.", "Nenhum preset de fábrica corresponde à busca.")).color(palette.text_dim));
             }
@@ -472,17 +637,170 @@ impl PresetPanel {
                     let (clicked, star_changed) = factory_tile(ui, &palette, prefs, preset, &preset_ref, is_current, width);
                     prefs_changed |= star_changed;
                     if clicked {
-                        loaded = Some(LoadedPreset {
-                            pedals: preset.pedals.clone(),
-                            preset_ref,
-                            name: preset.name.clone(),
-                        });
+                        loaded = Some(LoadedPreset::new(preset.clone(), preset_ref));
                     }
                 });
             }
         });
 
         (loaded, prefs_changed)
+    }
+
+    /// One row of a user preset (own or estimated): setlist star, name to
+    /// load it, and on the right rename/delete (own) or "save as mine" and
+    /// delete (estimated), with inline rename and delete confirmation.
+    fn user_row(
+        &mut self,
+        ui: &mut Ui,
+        listing: &PresetListing,
+        shown_name: &str,
+        current: Option<&PresetRef>,
+        prefs: &mut UiPrefs,
+        outcome: &mut RowOutcome,
+    ) {
+        let palette = Palette::of(ui.ctx());
+        let preset_ref = PresetRef::User(listing.path.clone());
+        ui.horizontal(|ui| {
+            outcome.prefs_changed |= setlist_star(ui, prefs, &preset_ref);
+            let is_renaming = self.renaming.as_ref().is_some_and(|(path, _)| path == &listing.path);
+            if is_renaming {
+                let (_, new_name) = self.renaming.as_mut().expect("checked above");
+                ui.text_edit_singleline(new_name);
+                if ui.button("✔").clicked() {
+                    let new_name = self.renaming.take().expect("checked above").1;
+                    outcome.rename = Some((listing.path.clone(), new_name));
+                }
+                if ui.button("✖").clicked() {
+                    self.renaming = None;
+                }
+            } else if self.confirm_delete.as_ref() == Some(&listing.path) {
+                ui.colored_label(palette.danger, trf!("Delete \"{}\"?", "Excluir \"{}\"?", listing.name));
+                if ui.button(tr("Delete", "Excluir")).clicked() {
+                    outcome.delete = Some(listing.path.clone());
+                }
+                if ui.button(tr("Cancel", "Cancelar")).clicked() {
+                    self.confirm_delete = None;
+                }
+            } else {
+                let is_current = current == Some(&preset_ref);
+                let text = if is_current {
+                    RichText::new(shown_name).strong().color(palette.accent)
+                } else {
+                    RichText::new(shown_name)
+                };
+                let load = |outcome: &mut Option<LoadedPreset>| {
+                    if let Ok(p) = preset::load_from_file(&listing.path) {
+                        *outcome = Some(LoadedPreset::new(p, preset_ref.clone()));
+                    }
+                };
+                if ui.selectable_label(is_current, text).on_hover_text(tr("Load", "Carregar")).clicked() {
+                    load(&mut outcome.load);
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.small_button("🗑").on_hover_text(tr("Delete", "Excluir")).clicked() {
+                        self.confirm_delete = Some(listing.path.clone());
+                    }
+                    if listing.estimated {
+                        if ui
+                            .small_button(tr("💾 Save as mine...", "💾 Salvar como meu..."))
+                            .on_hover_text(tr(
+                                "Loads this tone and opens the save form, to keep it (and your edits) among your presets",
+                                "Carrega este timbre e abre o formulário de salvar, para guardá-lo (e suas mudanças) entre os seus presets",
+                            ))
+                            .clicked()
+                        {
+                            load(&mut outcome.save_as_own);
+                        }
+                    } else if ui.small_button("✏").on_hover_text(tr("Rename", "Renomear")).clicked() {
+                        self.renaming = Some((listing.path.clone(), listing.name.clone()));
+                    }
+                });
+            }
+        });
+    }
+
+    /// "Tones from your songs": the estimated presets, one collapsible group
+    /// per song (open while searching or when it holds the loaded preset).
+    #[allow(clippy::too_many_arguments)]
+    fn estimated_section(
+        &mut self,
+        ui: &mut Ui,
+        estimated: &[PresetListing],
+        current: Option<&PresetRef>,
+        prefs: &mut UiPrefs,
+        searching: bool,
+        matches: &dyn Fn(&[Option<&str>]) -> bool,
+        outcome: &mut RowOutcome,
+    ) {
+        let palette = Palette::of(ui.ctx());
+        ui.horizontal(|ui| {
+            style::section_title(ui, tr("Tones from your songs", "Timbres das suas músicas"));
+            kind_badge(ui, PresetKind::Estimated);
+        });
+        ui.label(
+            RichText::new(tr(
+                "Estimated when a song is transcribed with \"Estimate the tone\". The Tabs page offers them with the song; \
+                 transcribing it again replaces them, so save the ones you tweak as yours.",
+                "Estimados ao transcrever uma música com \"Estimar o timbre\". A página Tabs os sugere com a música; \
+                 transcrever de novo os substitui, então salve como seus os que você ajustar.",
+            ))
+            .small()
+            .color(palette.text_dim),
+        );
+        let mut groups: Vec<(String, Vec<&PresetListing>)> = Vec::new();
+        for listing in estimated {
+            let heading = song_heading(listing.song.as_deref(), listing.artist.as_deref());
+            if !matches(&[Some(&listing.name), Some(&heading)]) {
+                continue;
+            }
+            match groups.iter_mut().find(|(h, _)| *h == heading) {
+                Some((_, list)) => list.push(listing),
+                None => groups.push((heading, vec![listing])),
+            }
+        }
+        groups.sort_by_key(|(heading, _)| heading.to_lowercase());
+        if groups.is_empty() {
+            ui.label(RichText::new(tr("No song tone matches the search.", "Nenhum timbre de música corresponde à busca.")).color(palette.text_dim));
+        }
+        for (heading, list) in groups {
+            let holds_current = list.iter().any(|l| current == Some(&PresetRef::User(l.path.clone())));
+            egui::CollapsingHeader::new(RichText::new(format!("{heading}  ({})", list.len())).color(palette.text))
+                .id_salt(("estimated_song", &heading))
+                .default_open(holds_current)
+                .open(searching.then_some(true))
+                .show(ui, |ui| {
+                    for listing in &list {
+                        // The section already says they're estimated.
+                        let shown = own_copy_name(&name_under_song(&listing.name, listing.song.as_deref()));
+                        self.user_row(ui, listing, &shown, current, prefs, outcome);
+                    }
+                    if self.confirm_delete_song.as_ref() == Some(&heading) {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.colored_label(
+                                palette.danger,
+                                trf!("Delete the {} tones of this song?", "Excluir os {} timbres desta música?", list.len()),
+                            );
+                            if ui.button(tr("Delete", "Excluir")).clicked() {
+                                for listing in &list {
+                                    let _ = preset::delete_file(&listing.path);
+                                    prefs.setlist.retain(|r| r != &PresetRef::User(listing.path.clone()));
+                                    self.events.push(PresetFileEvent::Deleted(listing.path.clone()));
+                                }
+                                outcome.prefs_changed = true;
+                                self.confirm_delete_song = None;
+                                self.refresh();
+                            }
+                            if ui.button(tr("Cancel", "Cancelar")).clicked() {
+                                self.confirm_delete_song = None;
+                            }
+                        });
+                    } else if list.len() > 1
+                        && ui.small_button(tr("🗑 Delete all of this song", "🗑 Excluir todos desta música")).clicked()
+                    {
+                        self.confirm_delete_song = Some(heading.clone());
+                    }
+                });
+        }
     }
 
     fn close_save_form(&mut self) {
@@ -621,7 +939,7 @@ impl PresetPanel {
         match preset::load_from_file(&path) {
             Ok(preset) => {
                 self.set_status(trf!("Imported \"{}\"", "\"{}\" importado", preset.name), false);
-                Some(LoadedPreset { pedals: preset.pedals, preset_ref: PresetRef::User(path), name: preset.name })
+                Some(LoadedPreset::new(preset, PresetRef::User(path)))
             }
             Err(e) => {
                 self.set_status(trf!("Import failed: {e}", "Falha ao importar: {e}"), true);
@@ -908,6 +1226,43 @@ mod tests {
         assert!(!panel.focus_save_name, "focus was requested");
         panel.close_save_form();
         assert!(!panel.save_open);
+    }
+
+    #[test]
+    fn kinds_and_the_walk_leave_estimated_tones_apart() {
+        let mut estimated = load_preset_ref(&PresetRef::Factory("Rock Lead".into())).expect("factory preset");
+        estimated.tags = vec![ESTIMATED_TAG.into(), "faixa:Guitarra solo (IA)".into()];
+        let user = |name: &str| PresetRef::User(PathBuf::from(format!("/p/{name}.json")));
+        assert_eq!(PresetKind::of(&user("x"), &estimated), PresetKind::Estimated);
+        assert_eq!(PresetKind::of(&PresetRef::Factory("Rock Lead".into()), &estimated), PresetKind::Factory);
+        estimated.tags.clear();
+        assert_eq!(PresetKind::of(&user("x"), &estimated), PresetKind::Own);
+        assert_eq!(PresetKind::Own.badge_text(), None);
+        assert_eq!(PresetKind::Factory.badge_text(), Some("factory"));
+
+        let listing = |name: &str, estimated: bool| PresetListing {
+            name: name.into(),
+            path: PathBuf::from(format!("/p/{name}.json")),
+            estimated,
+            song: None,
+            artist: None,
+        };
+        let order = preset_order(&UiPrefs::default(), &[listing("Mine", false), listing("One - solo", true)]);
+        assert_eq!(order[0], user("Mine"));
+        assert!(!order.contains(&user("One - solo")));
+        assert_eq!(order.len(), 1 + factory_presets().len());
+    }
+
+    #[test]
+    fn estimated_names_are_shortened_under_their_song() {
+        assert_eq!(own_copy_name("One - Guitarra solo (IA) (timbre estimado)"), "One - Guitarra solo (IA)");
+        assert_eq!(own_copy_name("One - Guitarra solo (IA) (Rock Lead + EQ)"), "One - Guitarra solo (IA) (Rock Lead + EQ)");
+        assert_eq!(name_under_song("One - Guitarra solo (IA) (timbre estimado)", Some("One")), "Guitarra solo (IA) (timbre estimado)");
+        assert_eq!(name_under_song("Other name", Some("One")), "Other name");
+        assert_eq!(name_under_song("One - ", Some("One")), "One - ");
+        assert_eq!(song_heading(Some("One"), Some("Metallica")), "Metallica — One");
+        assert_eq!(song_heading(Some(" One "), None), "One");
+        assert_eq!(song_heading(None, Some(" ")), "Unknown song");
     }
 
     /// `setlist_star` only acts on a click, which a headless frame can't produce.

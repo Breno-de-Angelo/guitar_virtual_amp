@@ -17,9 +17,13 @@ const SWEEP_START: f32 = -225.0_f32;
 const SWEEP: f32 = 270.0_f32;
 /// Pixels of vertical drag for the full range (Shift = 5x finer).
 const DRAG_PIXELS: f32 = 160.0;
+/// Points of mouse wheel for the full range (Shift = 5x finer). With the
+/// usual 40 points per notch, that is 20 notches end to end.
+const SCROLL_PIXELS: f32 = 800.0;
 
-/// A rotary control. Drag up/down to turn, Shift for fine control,
-/// double-click to reset to the default, right-click to type a value.
+/// A rotary control. Drag up/down or scroll the wheel over it to turn,
+/// Shift for fine control, double-click to reset to the default,
+/// right-click to type a value.
 pub struct Knob<'a> {
     value: &'a mut f32,
     range: RangeInclusive<f32>,
@@ -122,6 +126,37 @@ impl Widget for Knob<'_> {
             t = (t - response.drag_delta().y / pixels + response.drag_delta().x / pixels).clamp(0.0, 1.0);
             *self.value = self.t_to_value(t);
         }
+        // Shift+wheel arrives as horizontal scroll, so sum both axes.
+        let scroll = if response.hovered() && !response.dragged() {
+            ui.input(|i| i.smooth_scroll_delta.x + i.smooth_scroll_delta.y)
+        } else {
+            0.0
+        };
+        if scroll != 0.0 {
+            // Take the wheel so the page around the knob doesn't scroll too
+            // (scroll areas read it after their contents).
+            ui.input_mut(|i| i.smooth_scroll_delta = Vec2::ZERO);
+            let fine = ui.input(|i| i.modifiers.shift);
+            let pixels = if self.integer {
+                // One notch per step.
+                let line = ui.ctx().options(|o| o.input_options.line_scroll_speed);
+                line * (*self.range.end() - *self.range.start()).max(1.0)
+            } else if fine {
+                SCROLL_PIXELS * 5.0
+            } else {
+                SCROLL_PIXELS
+            };
+            // Integer knobs round every frame, so keep the leftover between
+            // frames or a smoothed notch would never reach the next step.
+            let carry_id = response.id.with("scroll_carry");
+            let carry = if self.integer { ui.data(|d| d.get_temp::<f32>(carry_id)).unwrap_or(0.0) } else { 0.0 };
+            let target = (t + carry + scroll / pixels).clamp(0.0, 1.0);
+            *self.value = self.t_to_value(target);
+            t = self.value_to_t(*self.value);
+            if self.integer {
+                ui.data_mut(|d| d.insert_temp(carry_id, target - t));
+            }
+        }
         if response.double_clicked()
             && let Some(default) = self.default
         {
@@ -212,8 +247,8 @@ impl Widget for Knob<'_> {
         let (value, label) = (*self.value as f64, self.label.to_string());
         response.widget_info(|| egui::WidgetInfo::slider(true, value, label.clone()));
         response.on_hover_text(trf!(
-            "{}: {value_text}\nDrag to turn (Shift: fine), double-click to reset, right-click to type",
-            "{}: {value_text}\nArraste para girar (Shift: fino), clique duplo para redefinir, botão direito para digitar",
+            "{}: {value_text}\nDrag or scroll to turn (Shift: fine), double-click to reset, right-click to type",
+            "{}: {value_text}\nArraste ou role para girar (Shift: fino), clique duplo para redefinir, botão direito para digitar",
             self.label
         ))
     }
@@ -403,6 +438,57 @@ mod tests {
         assert_eq!(format_value(2500.0, 0, " Hz"), "2.5 kHz");
         assert_eq!(format_value(250.0, 0, " Hz"), "250 Hz");
         assert_eq!(format_value(0.5, 2, ""), "0.50");
+    }
+
+    /// Runs frames with the pointer over the first knob of a tall scroll
+    /// area, scrolling `wheel` points per frame; returns (value, taps, scroll offset).
+    fn scroll_over_knobs(wheel: f32, frames: usize) -> (f32, usize, f32) {
+        let ctx = egui::Context::default();
+        let (mut value, mut taps) = (5.0, 4);
+        let mut offset = 0.0;
+        let mut knob_centers = [Pos2::ZERO; 2];
+        for frame in 0..frames + 2 {
+            let mut input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400.0, 300.0))),
+                ..Default::default()
+            };
+            // Frame 0 lays out, frame 1 hovers, then scroll over each knob in turn.
+            if frame > 0 {
+                let target = knob_centers[(frame - 1) % 2];
+                input.events.push(egui::Event::PointerMoved(target));
+            }
+            if frame > 1 {
+                input.events.push(egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: vec2(0.0, wheel),
+                    modifiers: egui::Modifiers::NONE,
+                });
+            }
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let out = egui::ScrollArea::vertical().show(ui, |ui| {
+                        knob_centers[0] = ui.add(Knob::new(&mut value, 0.0..=10.0, "Gain")).rect.center();
+                        knob_centers[1] = knob_usize(ui, &mut taps, 1..=8, "Taps", 4, Color32::RED).rect.center();
+                        ui.add_space(2000.0);
+                    });
+                    offset = out.state.offset.y;
+                });
+            });
+        }
+        (value, taps, offset)
+    }
+
+    #[test]
+    fn wheel_over_knob_turns_it_instead_of_scrolling() {
+        // Wheel up turns up; 4 points over the float knob is 4/800 of the range.
+        let (value, taps, offset) = scroll_over_knobs(4.0, 20);
+        assert!((value - (5.0 + 10.0 * 4.0 * 10.0 / SCROLL_PIXELS)).abs() < 1e-3, "{value}");
+        // 10 frames × 4 points on the integer knob is one 40-point notch: one step.
+        assert_eq!(taps, 5);
+        assert_eq!(offset, 0.0);
+        let (value, taps, _) = scroll_over_knobs(-4.0, 20);
+        assert!(value < 5.0);
+        assert_eq!(taps, 3);
     }
 
     #[test]

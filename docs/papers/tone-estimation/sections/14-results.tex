@@ -30,7 +30,9 @@ not in the recorded runs.
 Each target is estimated by five methods, all ending in the same kind of chain:
 \begin{enumerate}
 \item \textbf{dry DI}: no processing at all (a floor to beat).
-\item \textbf{best factory preset}: the closest of the 20 presets, as is.
+\item \textbf{best factory preset}: the closest of 18 of the 20 factory presets,
+  as is (the two with a Looper or a Pitch Shifter are left out,
+  \code{preset_candidates}).
 \item \textbf{preset + match}: that preset plus the match IR.
 \item \textbf{search + match, from notes}: the full estimator, with the stand-in
   dry signal from the plucked-string model playing the \emph{labelled} notes.
@@ -51,7 +53,13 @@ far is it from the record? It also makes the five methods comparable.
 
 Run of 26 November 2026 with the committed defaults (\code{9939922}: preset
 prior weight 1, measured delay, 30 generations), 12 EGDB items, 12\,s excerpts,
-about 8\,s per estimate on 28 threads \measured.
+about 8\,s per estimate on 28 threads \measured. Other timings in this document
+come from other runs and are not comparable with this one: about 15\,s on 28
+threads in an earlier benchmark run (Section~\ref{sec:search}), about 25\,s in the
+first run recorded in \file{ROADMAP.md}. The candidates of a generation render in
+parallel (\code{Options::threads}, all CPU threads by default), so a machine with
+fewer threads takes longer; the Transcribe form tells the user to expect about
+30\,s per guitar.
 
 \begin{table}[h]
 \centering
@@ -69,7 +77,9 @@ Random app chain + cab EQ & 7.34 & 8.25 & 6.45 & \textbf{5.55} (10) & 1.73 \\
 EGDB Marshall & 6.82 & 7.02 & \textbf{6.16} & 6.20 (6) & 3.07 \\
 EGDB Mesa & 7.71 & 8.15 & 5.84 & \textbf{5.79} (5) & 2.44 \\
 EGDB Plexi & 6.77 & 8.84 & 6.86 & \textbf{6.45} (7) & 2.66 \\
-Marshall, separated stem & 6.84 & 7.07 & \textbf{5.79} & 5.91 (6) & 5.33 \\
+% Was 5.91 here and 5.92 in the ablation and calibration tables, which say
+% "same run". ROADMAP.md records 5.92 for that run; 5.91 has no other source.
+Marshall, separated stem & 6.84 & 7.07 & \textbf{5.79} & 5.92 (6) & 5.33 \\
 \bottomrule
 \end{tabular}
 \end{table}

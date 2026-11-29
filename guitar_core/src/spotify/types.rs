@@ -169,6 +169,74 @@ pub struct PlaybackState {
     /// Track or episode; `None` during ads or when nothing is loaded.
     #[serde(default)]
     pub item: Option<Track>,
+    /// What it's playing from (playlist, album, artist...); `None` for
+    /// single tracks.
+    #[serde(default)]
+    pub context: Option<Context>,
+}
+
+/// Where a song is played from.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+pub struct Context {
+    /// `playlist`, `album`, `artist`, `collection` (liked songs)...
+    #[serde(rename = "type", default)]
+    pub kind: String,
+    #[serde(default)]
+    pub uri: String,
+}
+
+impl Context {
+    /// The ID in `spotify:<kind>:<id>` when the URI has that form.
+    pub fn id(&self) -> Option<&str> {
+        let mut parts = self.uri.split(':');
+        match (parts.next(), parts.next(), parts.next(), parts.next()) {
+            (Some("spotify"), Some(_), Some(id), None) if !id.is_empty() => Some(id),
+            _ => None,
+        }
+    }
+
+    pub fn is_liked_songs(&self) -> bool {
+        self.kind == "collection" || self.uri.ends_with(":collection")
+    }
+}
+
+/// `GET /me/player/queue`.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+pub struct Queue {
+    #[serde(default)]
+    pub currently_playing: Option<Track>,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub queue: Vec<Track>,
+}
+
+impl Queue {
+    /// The song playing, then the ones queued, songs only and each once
+    /// (with repeat on, Spotify fills the queue with the same songs again).
+    pub fn tracks(self) -> Vec<Track> {
+        let mut seen = std::collections::HashSet::new();
+        self.currently_playing
+            .into_iter()
+            .chain(self.queue)
+            .filter(Track::is_playable_track)
+            .filter(|t| seen.insert(t.id.clone()))
+            .collect()
+    }
+}
+
+/// One entry of `GET /me/player/recently-played`.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+pub struct PlayHistory {
+    pub track: Track,
+    #[serde(default)]
+    pub played_at: String,
+    #[serde(default)]
+    pub context: Option<Context>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+pub(crate) struct Named {
+    #[serde(default)]
+    pub name: String,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -260,6 +328,55 @@ mod tests {
         assert!(state.is_playing);
         assert_eq!(state.device.unwrap().name, "Celular");
         assert_eq!(state.item.unwrap().name, "One");
+    }
+
+    #[test]
+    fn playback_context_parses() {
+        let json = r#"{"is_playing": true, "context": {"type": "playlist", "uri": "spotify:playlist:37i9dQZF1E39vTG3GurFPW",
+            "href": "https://api.spotify.com/v1/playlists/37i9dQZF1E39vTG3GurFPW", "external_urls": {}}, "item": null}"#;
+        let state: PlaybackState = serde_json::from_str(json).unwrap();
+        let context = state.context.unwrap();
+        assert_eq!(context.kind, "playlist");
+        assert_eq!(context.id(), Some("37i9dQZF1E39vTG3GurFPW"));
+        assert!(!context.is_liked_songs());
+        let liked = Context { kind: "collection".into(), uri: "spotify:user:breno:collection".into() };
+        assert!(liked.is_liked_songs());
+        assert_eq!(liked.id(), None);
+    }
+
+    #[test]
+    fn queue_lists_songs_once_starting_with_the_current_one() {
+        let json = r#"{
+            "currently_playing": {"id": "a", "name": "A", "uri": "spotify:track:a", "type": "track"},
+            "queue": [
+                {"id": "b", "name": "B", "uri": "spotify:track:b", "type": "track"},
+                {"id": "ep", "name": "Podcast", "uri": "spotify:episode:ep", "type": "episode"},
+                {"id": "a", "name": "A", "uri": "spotify:track:a", "type": "track"},
+                {"id": "c", "name": "C", "uri": "spotify:track:c", "type": "track"},
+                {"id": "b", "name": "B", "uri": "spotify:track:b", "type": "track"}
+            ]
+        }"#;
+        let queue: Queue = serde_json::from_str(json).unwrap();
+        let names: Vec<String> = queue.tracks().into_iter().map(|t| t.name).collect();
+        assert_eq!(names, ["A", "B", "C"]);
+        let empty: Queue = serde_json::from_str(r#"{"currently_playing": null, "queue": null}"#).unwrap();
+        assert!(empty.tracks().is_empty());
+    }
+
+    #[test]
+    fn recently_played_parses_with_and_without_context() {
+        let json = r#"{"items": [
+            {"track": {"id": "t", "name": "One", "uri": "spotify:track:t", "type": "track", "duration_ms": 1000},
+             "played_at": "2026-11-29T20:00:00.000Z",
+             "context": {"type": "playlist", "uri": "spotify:playlist:37i9dQZF1E39vTG3GurFPW"}},
+            {"track": {"id": "u", "name": "Two", "uri": "spotify:track:u", "type": "track"},
+             "played_at": "2026-11-29T19:55:00.000Z", "context": null}
+        ], "next": null, "cursors": {"after": "1", "before": "0"}, "limit": 50}"#;
+        let page: Paging<PlayHistory> = serde_json::from_str(json).unwrap();
+        assert_eq!(page.items.len(), 2);
+        assert_eq!(page.items[0].track.name, "One");
+        assert_eq!(page.items[0].context.as_ref().unwrap().kind, "playlist");
+        assert!(page.items[1].context.is_none());
     }
 
     #[test]

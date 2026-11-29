@@ -8,11 +8,19 @@
 //! media and overlapping them with other audio, and the player API carries
 //! those policies. See ROADMAP.md "Spotify & play-along" for the options.
 //!
+//! Besides the playlists, the page lists the queue (what's playing and the
+//! next songs) and the recently played songs. They are the only way to reach
+//! Daily Mixes and artist radios: the Web API doesn't give those playlists
+//! to development-mode apps (see `crate::spotify::SCOPES`).
+//!
+//! "Transcribe all" hands the songs of the list shown that have no tab yet
+//! to `transcribe_batch`.
+//!
 //! Every request runs on a worker thread and reports back through a
 //! channel polled once per frame. Nothing from Spotify is written to disk
 //! except the sign-in tokens and the user's own track-to-tab links.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -23,11 +31,13 @@ use eframe::egui::{self, Color32, RichText, Ui, Vec2};
 
 use crate::frontend::ui::tone3000::remote_image;
 use crate::frontend::ui::transcribe::repository_dir;
+use crate::frontend::ui::transcribe_batch::BatchItem;
 use crate::shared::i18n::tr;
 use crate::shared::settings::{AppSettings, save_settings};
 use crate::shared::tab::library::{LibraryIndex, clean_title, library_cache_path, read_tab_info, scan_library};
 use crate::spotify::types::{User, pick_image};
-use crate::spotify::{self, PlaybackState, Playlist, SpotifyClient, SpotifyError, Track};
+use crate::spotify::{self, Context, PlaybackState, Playlist, SpotifyClient, SpotifyError, Track};
+use crate::transcribe::youtube;
 use crate::trf;
 
 const SPOTIFY_GREEN: Color32 = Color32::from_rgb(30, 215, 96);
@@ -42,22 +52,96 @@ pub enum SpotifyAction {
     OpenTab(PathBuf),
     /// Open the transcription form for this track (the user picks the audio).
     Transcribe { title: String, artist: String, track_id: String, duration_secs: Option<f64> },
+    /// Transcribe these songs one after another (`transcribe_batch`).
+    TranscribeAll(Vec<BatchItem>),
 }
 
 fn transcribe_action(track: &Track) -> Option<SpotifyAction> {
+    let item = batch_item(track)?;
     Some(SpotifyAction::Transcribe {
+        title: item.title,
+        artist: item.artist,
+        track_id: item.spotify_track_id?,
+        duration_secs: item.duration_secs,
+    })
+}
+
+fn batch_item(track: &Track) -> Option<BatchItem> {
+    Some(BatchItem {
         title: clean_title(&track.name),
         artist: track.artist_names().first().cloned().unwrap_or_default(),
-        track_id: track.id.clone()?,
+        spotify_track_id: Some(track.id.clone()?),
         duration_secs: (track.duration_ms > 0).then(|| track.duration_ms as f64 / 1000.0),
     })
+}
+
+/// The list on the right of the page.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum View {
+    Playlist(String),
+    /// The song playing and the next ones.
+    Queue,
+    Recent,
+}
+
+/// A song of the list shown, with the URI of what it's played from.
+#[derive(Clone, Debug, PartialEq)]
+struct Entry {
+    track: Track,
+    context: Option<String>,
+}
+
+/// `spotify:<kind>:<id>` as a [`Context`].
+fn context_of(uri: &str) -> Context {
+    Context {
+        kind: uri.split(':').nth(1).unwrap_or_default().to_string(),
+        uri: uri.to_string(),
+    }
+}
+
+/// The `n` artists with most songs among `entries` played from `uri`,
+/// most first (ties in order of appearance): what a Daily Mix is about.
+fn top_artists(entries: &[Entry], uri: &str, n: usize) -> Vec<String> {
+    let mut counts: Vec<(String, usize)> = Vec::new();
+    for entry in entries.iter().filter(|e| e.context.as_deref() == Some(uri)) {
+        for name in entry.track.artist_names() {
+            match counts.iter_mut().find(|(a, _)| *a == name) {
+                Some((_, count)) => *count += 1,
+                None => counts.push((name, 1)),
+            }
+        }
+    }
+    // Stable: ties keep their order.
+    counts.sort_by(|a, b| b.1.cmp(&a.1));
+    counts.into_iter().take(n).map(|(name, _)| name).collect()
+}
+
+/// The entries to show: matching `filter` (title or artists) and, for the
+/// recently played songs, played from `source` ("" = no context) and each
+/// song once.
+fn visible_entries(entries: &[Entry], view: &View, source: Option<&str>, filter: &str) -> Vec<Entry> {
+    let filter = filter.to_lowercase();
+    let recent = *view == View::Recent;
+    let mut seen = HashSet::new();
+    entries
+        .iter()
+        .filter(|e| !recent || source.is_none_or(|s| e.context.as_deref().unwrap_or("") == s))
+        .filter(|e| !recent || seen.insert(e.track.id.clone()))
+        .filter(|e| {
+            filter.is_empty()
+                || e.track.name.to_lowercase().contains(&filter)
+                || e.track.artists_label().to_lowercase().contains(&filter)
+        })
+        .cloned()
+        .collect()
 }
 
 enum Job {
     SignedIn(Result<(), SpotifyError>),
     User(Result<User, SpotifyError>),
     Playlists(Result<Vec<Playlist>, SpotifyError>),
-    Tracks(String, Result<Vec<Track>, SpotifyError>),
+    Tracks(View, Result<Vec<Entry>, SpotifyError>),
+    ContextName(String, Result<String, SpotifyError>),
     Playback(Result<Option<Box<PlaybackState>>, SpotifyError>),
     Command(Result<(), SpotifyError>),
     Library(Vec<PathBuf>, LibraryIndex),
@@ -106,9 +190,19 @@ pub struct SpotifyPanel {
     user: Option<User>,
     playlists: Option<Vec<Playlist>>,
     loading_playlists: bool,
-    selected_playlist: Option<String>,
-    tracks: Option<(String, Vec<Track>)>,
+    view: Option<View>,
+    tracks: Option<(View, Vec<Entry>)>,
     loading_tracks: bool,
+    /// Recently played: only the songs played from this URI ("" = no
+    /// context); `None` shows them all.
+    recent_source: Option<String>,
+    /// Names of the playlists and artists songs are played from, by URI
+    /// (`None` while asked, or when Spotify doesn't give it).
+    context_names: HashMap<String, Option<String>>,
+    /// Whether yt-dlp is installed, checked once (for "Transcribe all").
+    ytdlp: Option<bool>,
+    /// "Transcribe all" waiting for the user to confirm.
+    confirm_batch: bool,
     filter: String,
     playback: Option<PlaybackState>,
     /// When `playback` was received, to advance the progress bar locally.
@@ -145,9 +239,13 @@ impl SpotifyPanel {
             user: None,
             playlists: None,
             loading_playlists: false,
-            selected_playlist: None,
+            view: None,
             tracks: None,
             loading_tracks: false,
+            recent_source: None,
+            context_names: HashMap::new(),
+            ytdlp: None,
+            confirm_batch: false,
             filter: String::new(),
             playback: None,
             playback_at: None,
@@ -195,7 +293,10 @@ impl SpotifyPanel {
         self.user = None;
         self.playlists = None;
         self.tracks = None;
-        self.selected_playlist = None;
+        self.view = None;
+        self.recent_source = None;
+        self.context_names.clear();
+        self.confirm_batch = false;
         self.playback = None;
         self.started = false;
     }
@@ -247,14 +348,114 @@ impl SpotifyPanel {
         self.spawn(move |c| Job::Command(job(&c)));
     }
 
-    fn load_tracks(&mut self, playlist_id: String) {
-        self.selected_playlist = Some(playlist_id.clone());
+    fn open_view(&mut self, view: View) {
+        self.view = Some(view.clone());
         self.tracks = None;
-        self.loading_tracks = true;
+        self.recent_source = None;
+        self.confirm_batch = false;
+        self.reload_view(view);
+    }
+
+    /// Fetches the songs of `view` again (keeping the ones shown until
+    /// they arrive).
+    fn reload_view(&mut self, view: View) {
+        let scoped = matches!(view, View::Queue | View::Recent);
+        if scoped && self.client.as_ref().is_some_and(SpotifyClient::lacks_scopes) {
+            self.loading_tracks = false;
+            return;
+        }
+        self.loading_tracks = self.tracks.is_none();
+        let playlist_uri = match &view {
+            View::Playlist(id) => self
+                .playlists
+                .iter()
+                .flatten()
+                .find(|p| p.id == *id)
+                .map(|p| p.uri.clone()),
+            _ => None,
+        };
+        let queue_context = self
+            .playback
+            .as_ref()
+            .and_then(|s| s.context.as_ref())
+            .map(|c| c.uri.clone())
+            .filter(|uri| !uri.is_empty());
         self.spawn(move |c| {
-            let result = c.playlist_tracks(&playlist_id);
-            Job::Tracks(playlist_id, result)
+            let entries = |tracks: Vec<Track>, context: Option<String>| {
+                tracks
+                    .into_iter()
+                    .map(|track| Entry { track, context: context.clone() })
+                    .collect()
+            };
+            let result = match &view {
+                View::Playlist(id) => c.playlist_tracks(id).map(|t| entries(t, playlist_uri)),
+                View::Queue => c.queue().map(|t| entries(t, queue_context)),
+                View::Recent => c.recently_played().map(|history| {
+                    history
+                        .into_iter()
+                        .map(|h| Entry {
+                            track: h.track,
+                            context: h.context.map(|c| c.uri).filter(|uri| !uri.is_empty()),
+                        })
+                        .collect()
+                }),
+            };
+            Job::Tracks(view, result)
         });
+    }
+
+    /// Asks for the names of the playlists and artists `entries` are played
+    /// from, when not known yet.
+    fn request_context_names(&mut self, entries: &[Entry]) {
+        let uris: HashSet<String> = entries.iter().filter_map(|e| e.context.clone()).collect();
+        for uri in uris {
+            let own = self.playlists.iter().flatten().any(|p| p.uri == uri);
+            let context = context_of(&uri);
+            let Some(id) = context.id().map(str::to_string) else { continue };
+            if own || self.context_names.contains_key(&uri) || !matches!(context.kind.as_str(), "playlist" | "artist") {
+                continue;
+            }
+            self.context_names.insert(uri.clone(), None);
+            self.spawn(move |c| {
+                let name = c.context_name(&context.kind, &id);
+                Job::ContextName(uri, name)
+            });
+        }
+    }
+
+    /// What `uri` (a context songs of `entries` are played from) is called.
+    fn context_label(&self, uri: Option<&str>, entries: &[Entry]) -> String {
+        let Some(uri) = uri.filter(|u| !u.is_empty()) else {
+            return tr("single songs", "músicas avulsas").into();
+        };
+        if let Some(playlist) = self.playlists.iter().flatten().find(|p| p.uri == uri) {
+            return playlist.name.clone();
+        }
+        let context = context_of(uri);
+        if context.is_liked_songs() {
+            return tr("Liked Songs", "Músicas Curtidas").into();
+        }
+        match (context.kind.as_str(), self.context_names.get(uri).cloned().flatten()) {
+            ("artist", Some(name)) => trf!("{name} (artist)", "{name} (artista)"),
+            (_, Some(name)) => name,
+            ("album", None) => entries
+                .iter()
+                .find(|e| e.context.as_deref() == Some(uri))
+                .map(|e| e.track.album.name.clone())
+                .filter(|name| !name.is_empty())
+                .map(|name| trf!("album {name}", "álbum {name}"))
+                .unwrap_or_else(|| tr("an album", "um álbum").into()),
+            ("artist", None) => tr("an artist", "um artista").into(),
+            _ => {
+                // Daily Mixes and radios: Spotify doesn't say their names.
+                let artists = top_artists(entries, uri, 3);
+                if artists.is_empty() {
+                    tr("a Spotify mix or radio", "um mix ou rádio do Spotify").into()
+                } else {
+                    trf!("Spotify mix/radio: {}", "Mix/rádio do Spotify: {}", artists.join(", "))
+                }
+            }
+        }
     }
 
     fn scan_library_dirs(&mut self, dirs: Vec<PathBuf>) {
@@ -289,14 +490,24 @@ impl SpotifyPanel {
                         Err(e) => self.handle_error(e),
                     }
                 }
-                Job::Tracks(id, result) => {
-                    if self.selected_playlist.as_deref() != Some(id.as_str()) {
+                Job::Tracks(view, result) => {
+                    if self.view.as_ref() != Some(&view) {
                         continue;
                     }
                     self.loading_tracks = false;
                     match result {
-                        Ok(tracks) => self.tracks = Some((id, tracks)),
-                        Err(SpotifyError::Api { status: 403, .. }) => self.set_message(
+                        Ok(entries) => {
+                            self.request_context_names(&entries);
+                            self.tracks = Some((view, entries));
+                        }
+                        Err(e) if e.is_missing_scope() => self.set_message(
+                            tr(
+                                "Spotify refused: the app lacks a permission. Connect again (Disconnect, then Connect).",
+                                "O Spotify recusou: falta uma permissão ao app. Conecte de novo (Desconectar e depois Conectar).",
+                            ),
+                            true,
+                        ),
+                        Err(SpotifyError::Api { status: 403, .. }) if matches!(view, View::Playlist(_)) => self.set_message(
                             tr(
                                 "Spotify only gives access to tracks of playlists you created or collaborate on.",
                                 "O Spotify só libera as faixas de playlists que você criou ou em que colabora.",
@@ -306,12 +517,25 @@ impl SpotifyPanel {
                         Err(e) => self.handle_error(e),
                     }
                 }
+                Job::ContextName(uri, result) => {
+                    if let Ok(name) = result {
+                        self.context_names.insert(uri, Some(name));
+                    }
+                }
                 Job::Playback(result) => {
                     self.polling = false;
                     match result {
                         Ok(state) => {
+                            let playing = |s: &Option<PlaybackState>| {
+                                s.as_ref().and_then(|s| s.item.as_ref()).and_then(|t| t.id.clone())
+                            };
+                            let before = playing(&self.playback);
                             self.playback = state.map(|s| *s);
                             self.playback_at = Some(Instant::now());
+                            // The queue moves on with each song.
+                            if self.view == Some(View::Queue) && playing(&self.playback) != before {
+                                self.reload_view(View::Queue);
+                            }
                         }
                         Err(e) => self.handle_error(e),
                     }
@@ -438,23 +662,52 @@ impl SpotifyPanel {
         action
     }
 
+    /// The wait for the browser during a sign-in; false when none is going on.
+    fn signing_in_ui(&mut self, ui: &mut Ui) -> bool {
+        let Some((url, cancel)) = &self.signing_in else {
+            return false;
+        };
+        ui.horizontal(|ui| {
+            ui.spinner();
+            ui.label(tr(
+                "Waiting for authorization in the browser...",
+                "Aguardando a autorização no navegador...",
+            ));
+        });
+        let url = url.clone();
+        ui.horizontal(|ui| {
+            link(ui, tr("Open the sign-in page again", "Abrir a página de login de novo"), &url);
+            if ui.button(tr("Cancel", "Cancelar")).clicked() {
+                cancel.store(true, Ordering::Relaxed);
+            }
+        });
+        true
+    }
+
+    /// For a session from before the queue and recently played songs: what
+    /// they need, and a button to connect again.
+    fn reconnect_ui(&mut self, ui: &mut Ui) {
+        ui.label(RichText::new(tr("Permissions missing", "Faltam permissões")).strong());
+        ui.label(tr(
+            "To list the queue and the recently played songs (the way to reach Daily Mixes and artist radios), \
+             the app needs two more Spotify permissions: see what's playing and what you played recently. \
+             Connect again to grant them.",
+            "Para listar a fila e as tocadas recentemente (o jeito de chegar aos Daily Mix e às rádios de artista), \
+             o app precisa de mais duas permissões do Spotify: ver o que está tocando e o que você ouviu \
+             recentemente. Conecte de novo para concedê-las.",
+        ));
+        if !self.signing_in_ui(ui)
+            && ui
+                .button(RichText::new(tr("Connect to Spotify again", "Conectar de novo com o Spotify")).strong())
+                .clicked()
+        {
+            self.start_sign_in();
+        }
+    }
+
     fn signed_out_ui(&mut self, ui: &mut Ui) {
         ui.add_space(8.0);
-        if let Some((url, cancel)) = &self.signing_in {
-            ui.horizontal(|ui| {
-                ui.spinner();
-                ui.label(tr(
-                    "Waiting for authorization in the browser...",
-                    "Aguardando a autorização no navegador...",
-                ));
-            });
-            let url = url.clone();
-            ui.horizontal(|ui| {
-                link(ui, tr("Open the sign-in page again", "Abrir a página de login de novo"), &url);
-                if ui.button(tr("Cancel", "Cancelar")).clicked() {
-                    cancel.store(true, Ordering::Relaxed);
-                }
-            });
+        if self.signing_in_ui(ui) {
             return;
         }
         if ui
@@ -465,11 +718,11 @@ impl SpotifyPanel {
         }
         ui.add_space(6.0);
         ui.label(RichText::new(tr(
-            "Opens the browser so you can authorize the app. Permissions requested: read your playlists \
-             and see/control what's playing. Playing requires Spotify Premium and the Spotify app open \
+            "Opens the browser so you can authorize the app. Permissions requested: read your playlists, \
+             see/control what's playing and see what you played recently. Playing requires Spotify Premium and the Spotify app open \
              on some device (phone, computer, speaker).",
-            "Abre o navegador para você autorizar o app. Permissões pedidas: ler suas playlists e \
-             ver/controlar o que está tocando. Tocar exige Spotify Premium e o app do Spotify aberto \
+            "Abre o navegador para você autorizar o app. Permissões pedidas: ler suas playlists, \
+             ver/controlar o que está tocando e ver o que você ouviu recentemente. Tocar exige Spotify Premium e o app do Spotify aberto \
              em algum aparelho (celular, computador, caixa de som).",
         )).weak());
     }
@@ -484,8 +737,8 @@ impl SpotifyPanel {
             ui.label(trf!("Connected as {name}", "Conectado como {name}"));
             if ui.button(tr("🔄 Refresh", "🔄 Atualizar")).clicked() {
                 self.load_account();
-                if let Some(id) = self.selected_playlist.clone() {
-                    self.load_tracks(id);
+                if let Some(view) = self.view.clone() {
+                    self.reload_view(view);
                 }
             }
             if ui

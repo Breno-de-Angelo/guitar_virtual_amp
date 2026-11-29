@@ -7,58 +7,78 @@
 //! sidecar keeps exact bar times for audio sync (see `shared::tab::repository`).
 
 use guitarpro::audio::midi::MidiChannel;
-use guitarpro::model::legacy::effects::{BendEffect, BendPoint};
+use guitarpro::model::legacy::effects::{BendEffect, BendPoint, HarmonicEffect};
 use guitarpro::model::legacy::key_signature::{Duration, KeySignature, TimeSignature};
 use guitarpro::model::legacy::mix_table::{MixTableChange, MixTableItem};
 use guitarpro::{
-    Beat, BeatStatus, BendType, Measure, MeasureHeader, Note, NoteType, SlideType, Song, Track,
-    Voice,
+    Beat, BeatStatus, BendType, HarmonicType, Measure, MeasureHeader, Note, NoteType, SlapEffect,
+    SlideType, Song, Track, Voice,
 };
 
 use crate::shared::i18n::tr;
 use crate::trf;
 
-use super::model::{Score, TICKS_PER_QUARTER, TabBeat, TabNote};
+use super::model::{
+    Bend, Harmonic, Score, SlideIn, SlideOut, TICKS_PER_QUARTER, TabBeat, TabNote,
+};
 
-/// GP bend of a note: up to `bend_value` quarter tones (a whole step when
-/// unknown), held or released halfway through the note.
+/// GP bend of a note, point for point, with the preset that names its shape.
 fn bend_of(n: &TabNote) -> Option<BendEffect> {
-    if !n.bend {
-        return None;
-    }
-    let value = if n.bend_value > 0 {
-        n.bend_value as i8
-    } else {
-        4
+    let bend = n.bend.as_ref().filter(|b| b.peak() > 0)?;
+    let rises = bend.moves().iter().filter(|m| m.to > m.from).count();
+    let kind = match (bend.prebend() > 0, bend.released()) {
+        (true, true) => BendType::PrebendRelease,
+        (true, false) => BendType::Prebend,
+        (false, true) => BendType::BendRelease,
+        (false, false) if rises > 1 => BendType::BendReleaseBend,
+        (false, false) => BendType::Bend,
     };
-    let point = |position: u8, value: i8| BendPoint {
-        position,
-        value,
-        vibrato: false,
-    };
-    let (kind, points) = if n.bend_release {
-        (
-            BendType::BendRelease,
-            vec![
-                point(0, 0),
-                point(3, value),
-                point(6, value),
-                point(9, 0),
-                point(12, 0),
-            ],
-        )
-    } else {
-        (
-            BendType::Bend,
-            vec![point(0, 0), point(6, value), point(12, value)],
-        )
-    };
+    let points = bend
+        .points
+        .iter()
+        .map(|&(position, value)| BendPoint {
+            position: position.min(Bend::END),
+            value: value.min(48) as i8,
+            vibrato: false,
+        })
+        .collect();
     Some(BendEffect {
         kind,
         // GP's units: 100 per whole step, 25 per quarter tone.
-        value: value as i16 * 25,
+        value: bend.peak() as i16 * 25,
         points,
         ..BendEffect::default()
+    })
+}
+
+fn slides_of(n: &TabNote) -> Vec<SlideType> {
+    let into = n.slide_in.map(|s| match s {
+        SlideIn::FromBelow => SlideType::IntoFromBelow,
+        SlideIn::FromAbove => SlideType::IntoFromAbove,
+    });
+    let out = n.slide.map(|s| match s {
+        SlideOut::Shift => SlideType::ShiftSlideTo,
+        SlideOut::Legato => SlideType::LegatoSlideTo,
+        SlideOut::Down => SlideType::OutDownwards,
+        SlideOut::Up => SlideType::OutUpWards,
+    });
+    into.into_iter().chain(out).collect()
+}
+
+fn harmonic_of(n: &TabNote) -> Option<HarmonicEffect> {
+    let kind = match n.harmonic? {
+        Harmonic::Natural => HarmonicType::Natural,
+        Harmonic::Artificial => HarmonicType::Artificial,
+        Harmonic::Pinch => HarmonicType::Pinch,
+        Harmonic::Tapped => HarmonicType::Tapped,
+        Harmonic::Semi => HarmonicType::Semi,
+    };
+    Some(HarmonicEffect {
+        kind,
+        // Tapped harmonics are struck 12 frets above the fretted note (GP5
+        // needs the fret).
+        fret: Some((n.fret + 12).clamp(0, 99) as i8),
+        ..HarmonicEffect::default()
     })
 }
 
@@ -209,13 +229,12 @@ pub fn score_to_gp5(score: &Score) -> Result<Vec<u8>, String> {
                             note.effect.staccato = n.staccato;
                             note.effect.vibrato = n.vibrato;
                             note.effect.bend = bend_of(n);
-                            if n.slide {
-                                note.effect.slides = vec![SlideType::ShiftSlideTo];
-                            }
+                            note.effect.slides = slides_of(n);
+                            note.effect.harmonic = harmonic_of(n);
                             note
                         })
                         .collect();
-                    Beat {
+                    let mut out = Beat {
                         status: if notes.is_empty() {
                             BeatStatus::Rest
                         } else {
@@ -225,7 +244,12 @@ pub fn score_to_gp5(score: &Score) -> Result<Vec<u8>, String> {
                         text: beat.text.clone(),
                         notes,
                         ..Beat::default()
+                    };
+                    // GP3-5 tap the whole beat.
+                    if beat.notes.iter().any(|n| n.tap) {
+                        out.effect.slap_effect = SlapEffect::Tapping;
                     }
+                    out
                 })
                 .collect();
             if beats.is_empty() {
@@ -333,8 +357,7 @@ mod tests {
                             0,
                             4,
                             vec![TabNote {
-                                bend: true,
-                                bend_value: 4,
+                                bend: Some(Bend::up(4, false)),
                                 ..note(2, 8)
                             }],
                         ),
@@ -342,9 +365,7 @@ mod tests {
                             960,
                             4,
                             vec![TabNote {
-                                bend: true,
-                                bend_value: 2,
-                                bend_release: true,
+                                bend: Some(Bend::up(2, true)),
                                 vibrato: true,
                                 ..note(3, 7)
                             }],
@@ -353,7 +374,7 @@ mod tests {
                             1920,
                             4,
                             vec![TabNote {
-                                slide: true,
+                                slide: Some(SlideOut::Shift),
                                 ..note(3, 5)
                             }],
                         ),
@@ -368,7 +389,49 @@ mod tests {
                         beat(3360, 8, vec![note(3, 9)]),
                     ]],
                 },
-                TrackBar::default(),
+                TrackBar {
+                    voices: vec![vec![
+                        beat(
+                            0,
+                            4,
+                            vec![TabNote {
+                                // Pre-bent a whole step, released.
+                                bend: Some(Bend { points: vec![(0, 4), (4, 4), (8, 0), (12, 0)] }),
+                                slide_in: Some(SlideIn::FromBelow),
+                                slide: Some(SlideOut::Legato),
+                                ..note(2, 10)
+                            }],
+                        ),
+                        beat(
+                            960,
+                            4,
+                            vec![TabNote {
+                                harmonic: Some(Harmonic::Natural),
+                                slide: Some(SlideOut::Down),
+                                ..note(1, 12)
+                            }],
+                        ),
+                        beat(
+                            1920,
+                            4,
+                            vec![TabNote {
+                                harmonic: Some(Harmonic::Pinch),
+                                palm_mute: true,
+                                ..note(3, 5)
+                            }],
+                        ),
+                        beat(
+                            2880,
+                            4,
+                            vec![TabNote {
+                                tap: true,
+                                harmonic: Some(Harmonic::Artificial),
+                                bend: Some(Bend::up(6, false)),
+                                ..note(1, 17)
+                            }],
+                        ),
+                    ]],
+                },
             ],
             ..Default::default()
         };
@@ -455,14 +518,25 @@ mod tests {
         let back = load_score_bytes(&score_to_gp5(&sample()).unwrap(), Some("gp5")).unwrap();
         let beats = &back.tracks[0].bars[1].voices[0];
         let n = |i: usize| &beats[i].notes[0];
-        assert!(
-            n(0).bend && n(0).bend_value == 4 && !n(0).bend_release,
-            "{:?}",
-            n(0)
-        );
-        assert!(n(1).bend && n(1).bend_value == 2 && n(1).bend_release && n(1).vibrato);
-        assert!(n(2).slide && !n(2).bend);
+        assert_eq!(n(0).bend, Some(Bend::up(4, false)), "{:?}", n(0));
+        assert_eq!(n(1).bend, Some(Bend::up(2, true)));
+        assert!(n(1).vibrato);
+        assert!(n(2).slide == Some(SlideOut::Shift) && n(2).bend.is_none());
         assert!(n(3).hammer && !n(4).hammer);
+
+        let beats = &back.tracks[0].bars[2].voices[0];
+        let n = |i: usize| &beats[i].notes[0];
+        let prebend = n(0).bend.as_ref().unwrap();
+        assert_eq!(prebend.points, vec![(0, 4), (4, 4), (8, 0), (12, 0)]);
+        assert!(prebend.prebend() == 4 && prebend.released());
+        assert_eq!(n(0).slide_in, Some(SlideIn::FromBelow));
+        assert_eq!(n(0).slide, Some(SlideOut::Legato));
+        assert_eq!(n(1).harmonic, Some(Harmonic::Natural));
+        assert_eq!(n(1).slide, Some(SlideOut::Down));
+        assert_eq!(n(2).harmonic, Some(Harmonic::Pinch));
+        assert!(n(2).palm_mute && !n(2).tap);
+        assert!(n(3).tap && n(3).harmonic == Some(Harmonic::Artificial));
+        assert_eq!(n(3).bend.as_ref().map(Bend::peak), Some(6));
     }
 
     #[test]

@@ -26,9 +26,11 @@ Guitar-TECHS P3 + techniques & electric DI and miked amp & MIDI notes, technique
 IDMT-SMT-Guitar & DI notes and licks & notes + style & techniques \\
 GOAT test & DI + 5 amp renders (7 items per tone) & GP tabs with techniques & Tab F1, techniques \\
 Band mixes (\code{make_mixes.py}) & labelled guitar over MUSDB18 drums, bass, vocals & notes & separation, full mix \\
-MoisesDB (\code{prepare_moisesdb.py}) & 222 real songs, 60\,s each & none (isolated guitars) & separation on real productions \\
+MoisesDB (\code{prepare_moisesdb.py}) & 222 real songs, 60\,s each & none (isolated guitars) & separation on real productions; several guitars (111 songs with 2+ guitars, \code{eval_guitar_split}) \\
+RWC-P (\code{prepare_rwc.py}) & 100 real band recordings, 89 with guitar & community-aligned MIDI, checked by hand; no strings & guitar notes in real mixes: F50 and octave errors, not Tab F1 (labels prepared) \\
+MulTTiPop (\code{prepare_multtipop.py}) & 572 segments of commercial songs (audio on YouTube) & fan MIDI, beat-aligned; no strings & evaluation only (labels prepared, audio not downloaded) \\
 GP SoundFont renders (\code{eval_transcription}) & the user's Guitar Pro files, synthesised & tabs & whole pipeline, several tracks \\
-Real songs (\code{align_tabs.py}) & commercial recordings & the user's tabs, aligned & the actual use case (not collected yet) \\
+Real songs (\code{align_tabs.py}) & commercial recordings & the user's tabs, aligned & the actual use case (one song so far) \\
 \bottomrule
 \end{tabularx}
 \end{table}
@@ -39,15 +41,17 @@ Real songs (\code{align_tabs.py}) & commercial recordings & the user's tabs, ali
 model per stage on up to 12 items per group (spread evenly; GOAT has 7 per tone,
 EGDB real 5), on a DGX Spark (NVIDIA GB10 GPU). Metrics come from
 \code{mir_eval}, means per item. Guitar-TECHS and GOAT labels are shifted per
-recording to remove a constant offset. Fingering is scored by running the app's
-own Viterbi or tagger through \cmd{cargo run --example fingering}, so the Python
-and Rust numbers use the same code.
+recording to remove a constant offset. Fingering was scored by running the
+app's own Viterbi or tagger through a Rust example binary, so the Python and
+Rust numbers used the same code. That example has since been removed:
+\code{bench_tab.py} still needs such a binary (\cmd{--fingering-bin}) and cannot
+run until it is replaced. The numbers below were measured before the removal.
 
 \paragraph{End-to-end benchmarks (Rust).} Ignored tests in
 \file{transcribe/eval.rs} run \code{transcribe::run} (the real app pipeline) and
 score the finished tab: \code{eval_guitarset}, \code{eval_transcription},
 \code{eval_fingering}, \code{eval_real}, \code{eval_guitar_pairs},
-\code{eval_manifest}. Commands are in Appendix~\ref{app:code}.
+\code{eval_guitar_split}, \code{eval_manifest}. Commands are in Appendix~\ref{app:code}.
 
 \begin{caution}[: known biases of these benchmarks]
 \begin{itemize}
@@ -199,7 +203,26 @@ acoustic guitar.
   0.68.
 \item \textbf{Two guitars in one stereo mix} (\code{eval_guitar_pairs}): lead
   part 0.85--0.88 with the pan split against 0.40--0.43 as one merged track
-  (Section~\ref{sec:separation}).
+  (Section~\ref{sec:separation}). These numbers are with the pan split only;
+  the test now runs the lead/rhythm model when it is installed.
+\item \textbf{Several guitars in real songs} (\code{eval_guitar_split}):
+  MoisesDB songs (\code{GVA_MOISES}, the output of \code{prepare_moisesdb.py})
+  where at least two guitar tracks each hold 15\% of the window's guitar
+  energy. The mix goes through the whole pipeline; each isolated guitar track
+  is transcribed by the same guitar model as its reference (MoisesDB has no
+  note labels), and tracks that play the same notes (double-tracking) count as
+  one part. Each part is scored against the track assigned to it (one track per
+  part, best total), so a missing track scores 0, and the number of guitar
+  tracks is compared with the number of parts. Songs with one mostly
+  single-note part and one mostly chordal part are also reported apart
+  (``lead + rhythm''). \code{GVA_EVAL_SONGS=even|odd} takes every other song,
+  to tune on one half and report the other; \code{GVA_LEAD_RHYTHM=0} gives the
+  pan split alone. Results on the held-out half of 111 songs, from a Python
+  mirror of the guitar stage, are in Table~\ref{tab:lead-rhythm}: F1 per guitar
+  0.34 $\to$ 0.42, right number of tracks 35\% $\to$ 69\% with the
+  lead/rhythm model \measured. The test skips songs with one guitar; the
+  same mirror on all 222 windows, where a wrong extra track on those songs
+  counts too, is in Table~\ref{tab:part-count}.
 \item \textbf{Viterbi fingering, first cost function $\to$ fitted costs and
   string prior} (true notes, share on the human's string): GuitarSet players
   03--05 65.9\% $\to$ 75.4\%; 10 human Guitar Pro tabs 58.5\% $\to$ 65.4\%
@@ -215,9 +238,10 @@ tab of the same song, aligned to the audio and hand-checked.
 \code{synctoolbox} (multi-resolution DTW on chroma and onset features computed
 from the tab's notes; the best transposition within $\pm2$ semitones is
 applied), writes per-track notes in recording time, and a hand-check copy of the
-tab with a sidecar so the Tabs page plays the recording in sync.
-\code{guitar_core/examples/tab_sync_check.rs} checks such a copy through the
-app's own loader. Only pairs marked \code{checked} go into \code{eval_real.tsv}.
+tab with a sidecar so the Tabs page plays the recording in sync. The check is
+done by playing that copy on the Tabs page (an example binary that loaded it
+through the app's code was removed). Only pairs marked \code{checked} go into
+\code{eval_real.tsv}.
 
 Validation on recordings with known note times \measured{}
 (\code{validate_tab_align.py}): note F1 at 50\ms{} between the aligned tab and
@@ -228,9 +252,80 @@ ceiling. Rejection rules (\code{cost_ratio} $>0.70$ or \code{stall} $>0.10$)
 kept 121 of 128 correct pairs and rejected all 168 wrong-tab pairs and all 28
 tabs with 15--25\% of their bars removed, with a thin margin.
 
+The first real pair is ``So Far Away'', with a reference tab of six guitar
+tracks aligned to the recording. It was used to check the lead/rhythm model:
+solo F1 0.09 $\to$ 0.40, all guitars 0.32 $\to$ 0.56 \measured{}
+(Section~\ref{sec:separation}).
+
 \begin{caution}[: status]
-No real song pairs have been collected or checked yet, and \code{eval_real} is
-written but unmeasured. Until then, every number in this document is on solo
-guitar, synthetic mixes or label-free real mixes. The use case itself is not
-yet measured.
+One real song pair exists; the 30--50 planned pairs have not been collected or
+hand-checked, and \code{eval_real} has no recorded results. RWC-P gives human
+note labels in real mixes, but without strings, and its results are not in yet
+(Section~\ref{sec:bench-rwc}). Apart from that one song, every number in this
+document is on solo guitar, synthetic mixes or label-free real mixes. The use
+case itself is not yet measured.
 \end{caution}
+
+\subsection{RWC-P real songs}
+\label{sec:bench-rwc}
+
+RWC-P (Section~\ref{sec:datasets}) is the first set of real band recordings
+with human guitar note labels in this benchmark. \code{prepare_rwc.py} wrote
+labels for the 89 songs with guitar, each marked distorted, clean or acoustic,
+and the manifest \code{eval_rwc.tsv} for \code{bench_separation.py},
+\code{bench_notes.py} and \code{eval_manifest}. The labels have no strings, so
+the scores are note F50 and octave errors, not Tab F1. MulTTiPop's labels are
+prepared the same way, but its audio has not been downloaded.
+
+First run (\code{bench_notes.py}, all 89 songs, GAPS CRNN, 26--27 November
+2026 on \code{spark-ef6b}; Table~\ref{tab:rwc}) \measured. The scores are far
+below every other set: 0.35 F50 on the BS-RoFormer stem against 0.71 on
+MoisesDB stems and 0.88--0.92 on labelled solo guitar.
+
+\begin{table}[h]
+\centering
+\caption{RWC-P, GAPS CRNN, mean per song. ``Stem'': BS-RoFormer SW guitar
+stem. Octave low: share of estimated notes an octave below a reference note.}
+\label{tab:rwc}
+\small
+\begin{tabular}{@{}lcccc@{}}
+\toprule
+Guitar kind (songs) & F50 mix & F50 stem & F50+offset stem & Octave low, stem \\
+\midrule
+Acoustic (27) & 0.34 & 0.46 & 0.19 & 0.08 \\
+Clean electric (34) & 0.21 & 0.32 & 0.08 & 0.04 \\
+Distorted (28) & 0.23 & 0.28 & 0.08 & 0.07 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Diagnosis on the stem results (scripts kept with the run on the Spark) \measured:
+\begin{itemize}
+\item \textbf{Not timing.} A wider onset window adds little (F at 200\ms{}
+  0.42 against 0.35 at 50\ms), the best global shift is $-20\ms$ and gains
+  0.02, and the best shift per 20\,s window varies by only 47\ms{} (SD).
+\item \textbf{Not mainly octaves.} Folding pitches to pitch classes raises F
+  from 0.35 to 0.40.
+\item \textbf{The rhythm agrees, the pitches do not.} Onset-only F (chords
+  merged, any pitch) is 0.75 / 0.62 / 0.59 (acoustic / clean / distorted), but
+  recall of isolated single notes is only 0.49 / 0.33 / 0.41, and of chord
+  notes 0.42 / 0.26 / 0.24.
+\item \textbf{Separation explains part of it.} 31\% of reference notes (47\%
+  on clean songs) start where the stem is more than 20\dB{} below the mix.
+  Recall there is lower (0.22--0.34), but it is also low where the stem is loud
+  (0.28--0.40), and the raw mix does no better.
+\end{itemize}
+Two explanations were left: the labels' pitches differ from what the guitars
+play (the MIDI files are karaoke-industry arrangements, transcribed after the
+recording), or the pipeline fails on this music (1990s Japanese pop, guitars
+low in mixes dense with keyboards). To separate them, MuScriptor large (a
+different architecture, trained on mixes) ran on 4 stems per kind, and v2 on
+all items \measured. On those 12 songs the three models agree with each other
+far more than with the labels: F50 against the labels 0.40 (MuScriptor),
+0.38 (GAPS), 0.37 (v2); between models 0.61 (MuScriptor--GAPS), 0.58
+(MuScriptor--v2), 0.75 (GAPS--v2). On two clean songs (P002, P042) the models
+agree at 0.67--0.90 and score 0.18--0.25 against the labels. The labels are the
+main limit: the RWC-P guitar MIDI follows the recording's rhythm (onset-only F
+up to 0.75) but not its notes, so RWC-P can rank models only loosely and
+cannot measure the pipeline's note accuracy. It stays in the benchmark for
+rhythm and for coarse comparisons, not as the real-song note reference.

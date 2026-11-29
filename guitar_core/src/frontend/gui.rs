@@ -30,7 +30,8 @@ use crate::{
         ui::pedalboard::PedalboardPage,
         ui::pedals::looper_cycle,
         ui::presets::{
-            LoadedPreset, PresetFileEvent, PresetPanel, load_preset_ref, preset_order, preset_ref_name, step_preset,
+            LoadedPreset, PresetFileEvent, PresetKind, PresetPanel, kind_badge, load_preset_ref, preset_order,
+            preset_ref_name, step_preset,
         },
         ui::settings_page::{SettingsPage, shortcuts_grid},
         ui::spotify::{SpotifyAction, SpotifyPanel},
@@ -216,6 +217,7 @@ struct CurrentPreset {
     preset_ref: PresetRef,
     name: String,
     pedals: Vec<PedalInstance>,
+    kind: PresetKind,
 }
 
 struct Toast {
@@ -279,7 +281,12 @@ impl AudioApp {
         // Restore the last-loaded preset, if any -- best-effort, silently
         // starting with an empty chain if it's gone missing.
         let current_preset = settings.last_preset.as_ref().and_then(|r| {
-            load_preset_ref(r).map(|p| CurrentPreset { preset_ref: r.clone(), name: p.name, pedals: p.pedals })
+            load_preset_ref(r).map(|p| CurrentPreset {
+                preset_ref: r.clone(),
+                kind: PresetKind::of(r, &p),
+                name: p.name,
+                pedals: p.pedals,
+            })
         });
         let initial_pedal_chain = current_preset.as_ref().map(|c| c.pedals.clone()).unwrap_or_default();
         if !initial_pedal_chain.is_empty() {
@@ -297,8 +304,8 @@ impl AudioApp {
         }
 
         let mut preset_panel = PresetPanel::new();
-        if let Some(CurrentPreset { preset_ref: PresetRef::User(_), name, .. }) = &current_preset {
-            preset_panel.set_save_name(name);
+        if let Some(current) = &current_preset {
+            preset_panel.prefill_from(&current.preset_ref);
         }
 
         Self {
@@ -354,6 +361,13 @@ impl AudioApp {
         self.devices.error = None;
     }
 
+    /// Opens the Tabs page's transcription form, as the Spotify page does
+    /// (for offscreen renders, where the file dialog can't open).
+    pub fn show_transcription_form(&mut self, title: &str, artist: &str) {
+        self.tab_panel.start_transcription_for(title.into(), artist.into(), None, None);
+        self.page = Page::Tabs;
+    }
+
     /// Saves the settings soon (debounced, for continuous controls).
     fn save_soon(&mut self) {
         self.save_due = Some(Instant::now() + Duration::from_millis(600));
@@ -366,19 +380,21 @@ impl AudioApp {
     /// Replaces the chain with a preset, as an undoable edit.
     fn load_preset(&mut self, loaded: LoadedPreset) {
         self.pedal_chain = loaded.pedals.clone();
-        if matches!(loaded.preset_ref, PresetRef::User(_)) {
-            self.preset_panel.set_save_name(&loaded.name);
-        }
+        self.preset_panel.prefill_from(&loaded.preset_ref);
         self.toast(format!("Preset: {}", loaded.name), false);
         self.settings.last_preset = Some(loaded.preset_ref.clone());
         save_settings(&self.settings);
-        self.current_preset =
-            Some(CurrentPreset { preset_ref: loaded.preset_ref, name: loaded.name, pedals: loaded.pedals });
+        self.current_preset = Some(CurrentPreset {
+            preset_ref: loaded.preset_ref,
+            name: loaded.name,
+            pedals: loaded.pedals,
+            kind: loaded.kind,
+        });
     }
 
     fn load_preset_ref(&mut self, preset_ref: PresetRef) {
         match load_preset_ref(&preset_ref) {
-            Some(p) => self.load_preset(LoadedPreset { pedals: p.pedals, preset_ref, name: p.name }),
+            Some(p) => self.load_preset(LoadedPreset::new(p, preset_ref)),
             None => self.toast(trf!("Preset not found: {}", "Preset não encontrado: {}", preset_ref_name(&preset_ref)), true),
         }
     }
@@ -395,8 +411,12 @@ impl AudioApp {
     fn on_preset_file_event(&mut self, event: PresetFileEvent) {
         match event {
             PresetFileEvent::Saved(path, name) => {
-                self.current_preset =
-                    Some(CurrentPreset { preset_ref: PresetRef::User(path), name, pedals: self.pedal_chain.clone() });
+                self.current_preset = Some(CurrentPreset {
+                    preset_ref: PresetRef::User(path),
+                    name,
+                    pedals: self.pedal_chain.clone(),
+                    kind: PresetKind::Own,
+                });
             }
             PresetFileEvent::Renamed { from, to, name } => {
                 if let Some(current) = &mut self.current_preset
@@ -419,9 +439,10 @@ impl AudioApp {
         self.current_preset.as_ref().is_some_and(|c| c.pedals != self.pedal_chain)
     }
 
-    /// Ctrl+S: overwrite the loaded user preset, or ask for a name.
+    /// Ctrl+S: overwrite the loaded preset when it's one of the user's own,
+    /// else (factory, estimated tone, none) ask for a name for a new one.
     fn save_current_preset(&mut self) {
-        if let Some(CurrentPreset { preset_ref: PresetRef::User(path), .. }) = &self.current_preset {
+        if let Some(CurrentPreset { preset_ref: PresetRef::User(path), kind: PresetKind::Own, .. }) = &self.current_preset {
             let path = path.clone();
             match preset::load_from_file(&path) {
                 Ok(mut existing) => {
@@ -500,7 +521,7 @@ impl AudioApp {
             match ext.as_str() {
                 "json" => match preset::load_from_file(&path) {
                     Ok(p) => {
-                        self.load_preset(LoadedPreset { pedals: p.pedals, preset_ref: PresetRef::User(path), name: p.name });
+                        self.load_preset(LoadedPreset::new(p, PresetRef::User(path)));
                         changed = true;
                     }
                     Err(e) => self.toast(trf!("Not a preset: {e}", "Não é um preset: {e}"), true),
@@ -712,22 +733,36 @@ impl AudioApp {
         let name = self.current_preset.as_ref().map(|c| c.name.clone()).unwrap_or_else(|| tr("No preset", "Nenhum preset").into());
         let label = RichText::new(format!("{name}{}", if dirty { " •" } else { "" })).strong();
         let label = if self.current_preset.is_some() { label.color(palette.accent) } else { label.color(palette.text_dim) };
-        let hover = if dirty {
-            tr("Edited since loaded (Ctrl+S saves a user preset)", "Alterado desde que foi carregado (Ctrl+S salva um preset seu)")
+        let kind = self.current_preset.as_ref().map_or(PresetKind::Own, |c| c.kind);
+        let mut hover = if dirty {
+            tr("Edited since loaded (Ctrl+S saves it)", "Alterado desde que foi carregado (Ctrl+S salva)").to_string()
         } else {
-            tr("Open the Presets page", "Abrir a página de presets")
+            tr("Open the Presets page", "Abrir a página de presets").to_string()
         };
+        // Phones have no room for the badge: the hover names the kind.
+        if narrow && let Some(badge) = kind.badge_text() {
+            hover = format!("{hover} · {badge}");
+        }
+        if self.current_preset.is_some() {
+            hover = format!("{name}\n{hover}");
+        }
         let width = if narrow { 110.0 } else { 160.0 };
-        if ui.add(egui::Button::new(label).truncate().min_size(vec2(width, 0.0))).on_hover_text(hover).clicked() {
+        let size = vec2(width, ui.spacing().interact_size.y);
+        if ui.add_sized(size, egui::Button::new(label).truncate()).on_hover_text(hover).clicked() {
             self.page = Page::Presets;
+        }
+        if !narrow {
+            kind_badge(ui, kind);
         }
         if ui.button("▶").on_hover_text(tr("Next preset (PageDown)", "Próximo preset (PageDown)")).clicked() {
             self.step_preset(1);
         }
-        if dirty
-            && matches!(self.current_preset, Some(CurrentPreset { preset_ref: PresetRef::User(_), .. }))
-            && ui.button("💾").on_hover_text(tr("Save changes to this preset (Ctrl+S)", "Salvar as alterações neste preset (Ctrl+S)")).clicked()
-        {
+        let save_hover = if kind == PresetKind::Own {
+            tr("Save changes to this preset (Ctrl+S)", "Salvar as alterações neste preset (Ctrl+S)")
+        } else {
+            tr("Save the edited chain as a new preset of yours (Ctrl+S)", "Salvar a cadeia alterada como um novo preset seu (Ctrl+S)")
+        };
+        if dirty && ui.button("💾").on_hover_text(save_hover).clicked() {
             self.save_current_preset();
         }
     }
@@ -970,9 +1005,8 @@ impl AudioApp {
                 if let Some(notice) = self.tab_panel.take_notice() {
                     self.toast(notice, false);
                 }
-                if let Some((pedals, preset_ref)) = loaded {
-                    let name = preset_ref_name(&preset_ref);
-                    self.load_preset(LoadedPreset { pedals, preset_ref, name });
+                if let Some((_, preset_ref)) = loaded {
+                    self.load_preset_ref(preset_ref);
                     chain_changed = true;
                 }
                 if self.tab_panel.take_tuner_request() {
@@ -989,6 +1023,12 @@ impl AudioApp {
                 Some(SpotifyAction::Transcribe { title, artist, track_id, duration_secs }) => {
                     self.tab_panel.start_transcription_for(title, artist, Some(track_id), duration_secs);
                     self.page = Page::Tabs;
+                }
+                Some(SpotifyAction::TranscribeAll(items)) => {
+                    match self.tab_panel.start_batch_transcription(items, &self.settings) {
+                        Ok(()) => self.page = Page::Tabs,
+                        Err(e) => self.toast(e, true),
+                    }
                 }
                 None => {}
             },
@@ -1058,6 +1098,7 @@ impl eframe::App for AudioApp {
         }
         // Tab practice mode needs every sample, not just the display window.
         self.tab_panel.feed_input(&fresh, self.devices.configured_latency_secs);
+        self.tab_panel.poll_background(&mut self.settings);
         self.received_total += fresh.len() as u64;
         self.latency_probe.feed(&fresh, &self.controls);
         self.devices.poll();

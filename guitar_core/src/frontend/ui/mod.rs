@@ -11,6 +11,7 @@ pub mod soundfont;
 pub mod spotify;
 pub mod tone3000;
 pub mod transcribe;
+pub mod transcribe_batch;
 pub mod tuner;
 pub mod tab_player;
 pub mod tab_start;

@@ -47,6 +47,10 @@ pub struct Session {
     pub refresh_token: String,
     /// Unix time (seconds) at which `access_token` expires.
     pub expires_at: u64,
+    /// Space-separated scopes the token was granted, when the server says
+    /// (Spotify does; `None` for TONE3000 and for sessions saved before).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -448,6 +452,7 @@ impl Tone3000Client {
                 .or_else(|| previous_refresh.map(str::to_string))
                 .unwrap_or_default(),
             expires_at: now_secs() + token.expires_in.unwrap_or(3600),
+            scope: None,
         }
     }
 

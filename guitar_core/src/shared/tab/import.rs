@@ -1,17 +1,19 @@
 //! Loads Guitar Pro files (GP3, GP4, GP5, GPX, GP7/8) via the `guitarpro`
 //! crate and flattens them into [`Score`].
 
+use std::collections::HashMap;
 use std::path::Path;
 
-use guitarpro::model::legacy::effects::BendEffect;
+use guitarpro::model::legacy::effects::{BendEffect, HarmonicEffect};
 use guitarpro::model::legacy::key_signature::Duration;
-use guitarpro::{BeatStatus, BendType, NoteType, Song};
+use guitarpro::{BeatStatus, BendType, HarmonicType, NoteType, SlapEffect, SlideType, Song};
 
 use crate::shared::i18n::tr;
 use crate::trf;
 
 use super::model::{
-    FileSyncPoint, MasterBar, Score, ScoreTrack, TabBeat, TabNote, TrackBar, TICKS_PER_QUARTER,
+    Bend, FileSyncPoint, Harmonic, MasterBar, Score, ScoreTrack, SlideIn, SlideOut, TabBeat,
+    TabNote, TrackBar, TICKS_PER_QUARTER,
 };
 
 /// Sample rate Guitar Pro 8 uses for `SyncPoint` frame offsets.
@@ -80,12 +82,20 @@ pub fn load_score_bytes(data: &[u8], extension: Option<&str>) -> Result<Score, S
         TabFormat::Gp => song.read_gp(data),
     };
     result.map_err(|e| trf!("Error reading the Guitar Pro file: {e}", "Erro ao ler o arquivo Guitar Pro: {e}"))?;
-    let gpif_tunings = match format {
-        TabFormat::Gp => guitarpro::io::gpx::read_gp(data).ok().map(|g| gpif_track_tunings(&g)),
-        TabFormat::Gpx => guitarpro::io::gpx::read_gpx(data).ok().map(|g| gpif_track_tunings(&g)),
+    let gpif = match format {
+        TabFormat::Gp => guitarpro::io::gpx::read_gp(data).ok(),
+        TabFormat::Gpx => guitarpro::io::gpx::read_gpx(data).ok(),
         _ => None,
     };
-    Ok(score_from_song(song, gpif_tunings))
+    let gpif = gpif.map(|g| GpifExtras { tunings: gpif_track_tunings(&g), notes: gpif_notes(&g) });
+    Ok(score_from_song(song, gpif))
+}
+
+/// What GPIF-based files (GPX/GP) say that guitarpro's `Song` loses.
+struct GpifExtras {
+    /// Each track's tuning as read from the XML (see [`gpif_track_tunings`]).
+    tunings: Vec<Option<Vec<u8>>>,
+    notes: HashMap<GpifNoteKey, GpifNote>,
 }
 
 /// Per-track tunings (lowest string first) straight from the GPIF XML.
@@ -164,22 +174,148 @@ fn guess_program(name: &str, tuning: &[u8]) -> u8 {
     }
 }
 
-/// Ticks for a notated duration, applying dots and tuplets.
-/// Highest point of a bend, in quarter tones.
-fn bend_height(bend: Option<&BendEffect>) -> u8 {
-    bend.and_then(|b| b.points.iter().map(|p| p.value.max(0) as u8).max())
-        .unwrap_or(0)
+/// A GP bend as points; `None` for a flat one (GP7 writes those).
+fn bend_of(bend: Option<&BendEffect>) -> Option<Bend> {
+    let b = bend?;
+    let mut points: Vec<(u8, u8)> = b
+        .points
+        .iter()
+        .map(|p| (p.position.min(Bend::END), p.value.clamp(0, 48) as u8))
+        .collect();
+    points.sort_by_key(|p| p.0);
+    if points.is_empty() && b.value > 0 {
+        // Pointless GP3 bends: just the height (GP units, 25 per quarter tone).
+        let height = (b.value / 25).clamp(1, 48) as u8;
+        let release = matches!(b.kind, BendType::BendRelease);
+        return Some(Bend::up(height, release));
+    }
+    let bend = Bend { points };
+    (bend.peak() > 0).then_some(bend)
 }
 
-/// The bend ends lower than its peak (a release).
-fn bend_releases(bend: Option<&BendEffect>) -> bool {
-    let Some(b) = bend else {
-        return false;
+fn slides_of(slides: &[SlideType]) -> (Option<SlideOut>, Option<SlideIn>) {
+    let out = slides.iter().find_map(|s| match s {
+        SlideType::ShiftSlideTo => Some(SlideOut::Shift),
+        SlideType::LegatoSlideTo => Some(SlideOut::Legato),
+        SlideType::OutDownwards => Some(SlideOut::Down),
+        SlideType::OutUpWards => Some(SlideOut::Up),
+        _ => None,
+    });
+    let into = slides.iter().find_map(|s| match s {
+        SlideType::IntoFromBelow => Some(SlideIn::FromBelow),
+        SlideType::IntoFromAbove => Some(SlideIn::FromAbove),
+        _ => None,
+    });
+    (out, into)
+}
+
+fn harmonic_of(h: Option<&HarmonicEffect>) -> Option<Harmonic> {
+    Some(match h?.kind {
+        HarmonicType::Natural => Harmonic::Natural,
+        HarmonicType::Artificial => Harmonic::Artificial,
+        HarmonicType::Pinch => Harmonic::Pinch,
+        HarmonicType::Tapped => Harmonic::Tapped,
+        HarmonicType::Semi => Harmonic::Semi,
+    })
+}
+
+/// What guitarpro 0.5.0 drops converting a GPIF note to `Song`: bends whose
+/// start and end are both flat (bend and release: only GPIF's middle point
+/// is up) and tapping.
+#[derive(Default)]
+struct GpifNote {
+    bend: Option<Bend>,
+    tap: bool,
+}
+
+/// `(track, bar, voice, beat, note)`, counted the way guitarpro converts
+/// GPIF into `Song`, so it indexes the converted song's notes.
+type GpifNoteKey = (usize, usize, usize, usize, usize);
+
+fn gpif_ids(s: &str) -> impl Iterator<Item = i32> + '_ {
+    s.split_whitespace().filter_map(|t| t.parse().ok())
+}
+
+/// A GPIF bend: origin, middle (two offsets, one value) and destination,
+/// offsets 0-100 across the note and values 100 per whole step.
+fn gpif_bend(props: &[guitarpro::io::gpif::Property]) -> Option<Bend> {
+    let float = |name: &str| props.iter().find(|p| p.name == name).and_then(|p| p.float);
+    let value = |name: &str| float(name).map(|v| (v / 25.0).round().clamp(0.0, 48.0) as u8);
+    let offset = |name: &str, default: f64| {
+        let o = float(name).unwrap_or(default).clamp(0.0, 100.0);
+        (o * Bend::END as f64 / 100.0).round() as u8
     };
-    matches!(b.kind, BendType::BendRelease | BendType::PrebendRelease)
-        || b.points
-            .last()
-            .is_some_and(|p| (p.value.max(0) as u8) < bend_height(bend))
+    let origin = value("BendOriginValue");
+    let destination = value("BendDestinationValue");
+    let middle = value("BendMiddleValue");
+    if origin.is_none() && destination.is_none() && middle.is_none() {
+        return None;
+    }
+    let (o, d) = (origin.unwrap_or(0), destination.unwrap_or(0));
+    let mut points = vec![(offset("BendOriginOffset", 0.0), o)];
+    if let Some(m) = middle {
+        points.push((offset("BendMiddleOffset1", 50.0), m));
+        points.push((offset("BendMiddleOffset2", 50.0), m));
+    }
+    points.push((offset("BendDestinationOffset", 100.0), d));
+    points.sort_by_key(|p| p.0);
+    // Duplicated or collinear points only clutter the drawing.
+    points.dedup();
+    let mut kept: Vec<(u8, u8)> = Vec::with_capacity(points.len());
+    for (i, p) in points.iter().enumerate() {
+        if let (Some(prev), Some(next)) = (kept.last(), points.get(i + 1)) {
+            let rises = |a: (u8, u8), b: (u8, u8)| (b.1 as i16 - a.1 as i16).signum();
+            if rises(*prev, *p) == rises(*p, *next) && rises(*prev, *p) != 0 {
+                continue;
+            }
+        }
+        kept.push(*p);
+    }
+    if kept.last().is_some_and(|p| p.0 < Bend::END) {
+        let last = kept[kept.len() - 1].1;
+        kept.push((Bend::END, last));
+    }
+    let bend = Bend { points: kept };
+    (bend.peak() > 0).then_some(bend)
+}
+
+/// Bends and tapping of every GPIF note (see [`GpifNote`]), walking the
+/// file in guitarpro's conversion order: tracks, master bars, the track's
+/// bar, its voices (ids >= 0), beats and notes found by id.
+fn gpif_notes(gpif: &guitarpro::io::gpif::Gpif) -> HashMap<GpifNoteKey, GpifNote> {
+    let bars: HashMap<i32, _> = gpif.bars.bars.iter().map(|b| (b.id, b)).collect();
+    let voices: HashMap<i32, _> = gpif.voices.voices.iter().map(|v| (v.id, v)).collect();
+    let beats: HashMap<i32, _> = gpif.beats.beats.iter().map(|b| (b.id, b)).collect();
+    let notes: HashMap<i32, _> = gpif.notes.notes.iter().map(|n| (n.id, n)).collect();
+    let mut out = HashMap::new();
+    for t in 0..gpif.tracks.tracks.len() {
+        for (m, master) in gpif.master_bars.master_bars.iter().enumerate() {
+            let Some(bar) = gpif_ids(&master.bars).nth(t).and_then(|id| bars.get(&id)) else {
+                continue;
+            };
+            for (v, vid) in gpif_ids(&bar.voices).filter(|id| *id >= 0).enumerate() {
+                let Some(voice) = voices.get(&vid) else { continue };
+                let voice_beats = gpif_ids(&voice.beats).filter_map(|id| beats.get(&id));
+                for (b, beat) in voice_beats.enumerate() {
+                    let beat_tap = beat.properties.as_ref().is_some_and(|p| {
+                        p.properties.iter().any(|bp| bp.name == "Tapped" && bp.enable.is_some())
+                    });
+                    let ids = beat.notes.as_deref().unwrap_or("");
+                    for (n, note) in gpif_ids(ids).filter_map(|id| notes.get(&id)).enumerate() {
+                        let props = &note.properties.properties;
+                        let note_tap = props
+                            .iter()
+                            .any(|p| p.name == "LeftHandTapped" && p.enable.is_some());
+                        let extra = GpifNote { bend: gpif_bend(props), tap: beat_tap || note_tap };
+                        if extra.bend.is_some() || extra.tap {
+                            out.insert((t, m, v, b, n), extra);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
 }
 
 fn duration_ticks(d: &Duration) -> i64 {
@@ -196,10 +332,10 @@ fn duration_ticks(d: &Duration) -> i64 {
     ticks.max(1)
 }
 
-/// `gpif_tunings` is `Some` for GPIF-based files (GPX/GP), holding each
-/// track's tuning as read from the XML (see [`gpif_track_tunings`]).
-fn score_from_song(mut song: Song, gpif_tunings: Option<Vec<Option<Vec<u8>>>>) -> Score {
-    let gpif_based = gpif_tunings.is_some();
+/// `gpif` is `Some` for GPIF-based files (GPX/GP).
+fn score_from_song(mut song: Song, gpif: Option<GpifExtras>) -> Score {
+    let gpif_based = gpif.is_some();
+    let gpif_tunings = gpif.as_ref().map(|g| &g.tunings);
     let mut bars: Vec<MasterBar> = song
         .measure_headers
         .iter()
@@ -277,10 +413,10 @@ fn score_from_song(mut song: Song, gpif_tunings: Option<Vec<Option<Vec<u8>>>>) -
         let mut track_bars = Vec::with_capacity(bars.len());
         for (bar_index, measure) in track.measures.iter().enumerate() {
             let mut voices = Vec::with_capacity(measure.voices.len());
-            for voice in &measure.voices {
+            for (voice_index, voice) in measure.voices.iter().enumerate() {
                 let mut cursor: i64 = 0;
                 let mut beats = Vec::with_capacity(voice.beats.len());
-                for beat in &voice.beats {
+                for (beat_index, beat) in voice.beats.iter().enumerate() {
                     let duration = duration_ticks(&beat.duration);
                     let start = cursor;
                     cursor += duration;
@@ -300,26 +436,36 @@ fn score_from_song(mut song: Song, gpif_tunings: Option<Vec<Option<Vec<u8>>>>) -
                     let notes: Vec<TabNote> = if beat.status == BeatStatus::Rest {
                         Vec::new()
                     } else {
+                        let beat_tap = beat.effect.slap_effect == SlapEffect::Tapping;
                         beat.notes
                             .iter()
-                            .filter(|n| n.kind != NoteType::Rest && n.string >= 1)
-                            .map(|n| TabNote {
-                                string: normalize_string(n.string),
-                                fret: n.value,
-                                velocity: n.velocity.clamp(1, 127) as u8,
-                                tie: n.kind == NoteType::Tie,
-                                dead: n.kind == NoteType::Dead,
-                                ghost: n.effect.ghost_note,
-                                hammer: n.effect.hammer,
-                                slide: !n.effect.slides.is_empty(),
-                                bend: n.effect.bend.is_some(),
-                                bend_value: bend_height(n.effect.bend.as_ref()),
-                                bend_release: bend_releases(n.effect.bend.as_ref()),
-                                vibrato: n.effect.vibrato || beat.effect.vibrato,
-                                harmonic: n.effect.harmonic.is_some(),
-                                palm_mute: n.effect.palm_mute,
-                                let_ring: n.effect.let_ring,
-                                staccato: n.effect.staccato,
+                            .enumerate()
+                            .filter(|(_, n)| n.kind != NoteType::Rest && n.string >= 1)
+                            .map(|(note_index, n)| {
+                                let key = (track_index, bar_index, voice_index, beat_index, note_index);
+                                let extra = gpif.as_ref().and_then(|g| g.notes.get(&key));
+                                let (slide, slide_in) = slides_of(&n.effect.slides);
+                                TabNote {
+                                    string: normalize_string(n.string),
+                                    fret: n.value,
+                                    velocity: n.velocity.clamp(1, 127) as u8,
+                                    tie: n.kind == NoteType::Tie,
+                                    dead: n.kind == NoteType::Dead,
+                                    ghost: n.effect.ghost_note,
+                                    hammer: n.effect.hammer,
+                                    slide,
+                                    slide_in,
+                                    bend: match extra {
+                                        Some(e) if e.bend.is_some() => e.bend.clone(),
+                                        _ => bend_of(n.effect.bend.as_ref()),
+                                    },
+                                    vibrato: n.effect.vibrato || beat.effect.vibrato,
+                                    harmonic: harmonic_of(n.effect.harmonic.as_ref()),
+                                    palm_mute: n.effect.palm_mute,
+                                    let_ring: n.effect.let_ring,
+                                    staccato: n.effect.staccato,
+                                    tap: beat_tap || extra.is_some_and(|e| e.tap),
+                                }
                             })
                             .collect()
                     };
@@ -411,6 +557,126 @@ mod tests {
         let triplet_eighth =
             Duration { value: 8, tuplet_enters: 3, tuplet_times: 2, ..Default::default() };
         assert_eq!(duration_ticks(&triplet_eighth), 320);
+    }
+
+    #[test]
+    fn gpif_bends_keep_their_middle_point() {
+        use guitarpro::io::gpif::Property;
+        let prop = |name: &str, v: f64| Property {
+            name: name.into(),
+            fret: None,
+            string: None,
+            pitch: None,
+            number: None,
+            enable: None,
+            float: Some(v),
+            flags: None,
+            hfret: None,
+            htype: None,
+            pitches: None,
+            direction: None,
+        };
+        // Bend and release as GP7 writes it: flat at both ends, a full
+        // step in the middle (guitarpro drops these).
+        let release = [
+            prop("BendDestinationOffset", 50.0),
+            prop("BendDestinationValue", 0.0),
+            prop("BendMiddleOffset1", 17.0),
+            prop("BendMiddleOffset2", 34.0),
+            prop("BendMiddleValue", 100.0),
+            prop("BendOriginOffset", 0.0),
+            prop("BendOriginValue", 0.0),
+        ];
+        let bend = gpif_bend(&release).unwrap();
+        assert_eq!(bend.points, vec![(0, 0), (2, 4), (4, 4), (6, 0), (12, 0)]);
+        assert!(bend.released() && bend.prebend() == 0 && bend.peak() == 4);
+        // A plain full bend: its middle point is just halfway up.
+        let up = [
+            prop("BendDestinationOffset", 25.0),
+            prop("BendDestinationValue", 100.0),
+            prop("BendMiddleOffset1", 12.0),
+            prop("BendMiddleOffset2", 12.0),
+            prop("BendMiddleValue", 50.0),
+            prop("BendOriginOffset", 0.0),
+            prop("BendOriginValue", 0.0),
+        ];
+        assert_eq!(gpif_bend(&up).unwrap().points, vec![(0, 0), (3, 4), (12, 4)]);
+        // Pre-bent a half step and held.
+        let pre = [prop("BendOriginValue", 50.0), prop("BendDestinationValue", 50.0)];
+        let pre = gpif_bend(&pre).unwrap();
+        assert!(pre.prebend() == 2 && !pre.released() && pre.moves().is_empty());
+        assert!(gpif_bend(&[prop("BendOriginValue", 0.0)]).is_none());
+    }
+
+    /// Optional check on real files: set `GVA_TAB_PAIRS` to a directory
+    /// tree holding the same tabs as `.gp` and `.gp5` (GOAT has them) to
+    /// see that both read the same techniques, GPIF bends included.
+    #[test]
+    fn gp_and_gp5_copies_read_the_same_techniques() {
+        let Ok(dir) = std::env::var("GVA_TAB_PAIRS") else {
+            return;
+        };
+        let mut files: Vec<std::path::PathBuf> = Vec::new();
+        let mut stack = vec![std::path::PathBuf::from(dir)];
+        while let Some(d) = stack.pop() {
+            for entry in std::fs::read_dir(&d).unwrap().flatten() {
+                let p = entry.path();
+                if p.is_dir() {
+                    stack.push(p);
+                } else if p.extension().is_some_and(|e| e == "gp") && p.with_extension("gp5").exists() {
+                    files.push(p);
+                }
+            }
+        }
+        // Per technique: notes in the .gp files, and how many the .gp5 copy
+        // marks the same way at the same bar, beat and string.
+        let mut counts: std::collections::BTreeMap<&str, (usize, usize)> = Default::default();
+        for gp in &files {
+            let (Ok(a), Ok(b)) = (load_score_file(gp), load_score_file(&gp.with_extension("gp5"))) else {
+                continue;
+            };
+            let notes = |s: &Score| {
+                let mut out = HashMap::new();
+                for (t, track) in s.tracks.iter().enumerate() {
+                    for (bar, tb) in track.bars.iter().enumerate() {
+                        for beat in tb.voices.first().into_iter().flatten() {
+                            for n in &beat.notes {
+                                out.insert((t, bar, beat.start, n.string), n.clone());
+                            }
+                        }
+                    }
+                }
+                out
+            };
+            let (na, nb) = (notes(&a), notes(&b));
+            for (key, n) in &na {
+                let m = nb.get(key);
+                if std::env::var("GVA_TAB_PAIRS_VERBOSE").is_ok()
+                    && (m.map(|m| (&m.slide, m.bend.as_ref().map(Bend::peak)))
+                        != Some((&n.slide, n.bend.as_ref().map(Bend::peak))))
+                {
+                    eprintln!("{} {key:?}\n  gp  {n:?}\n  gp5 {m:?}", gp.display());
+                }
+                let mut count = |name, has: &dyn Fn(&TabNote) -> bool, same: bool| {
+                    if has(n) {
+                        let c = counts.entry(name).or_default();
+                        c.0 += 1;
+                        c.1 += same as usize;
+                    }
+                };
+                count("bend", &|n| n.bend.is_some(), m.is_some_and(|m| m.bend == n.bend));
+                count("bend peak", &|n| n.bend.is_some(), m.is_some_and(|m| m.bend.as_ref().map(Bend::peak) == n.bend.as_ref().map(Bend::peak)));
+                count("slide", &|n| n.slide.is_some(), m.is_some_and(|m| m.slide == n.slide));
+                count("slide in", &|n| n.slide_in.is_some(), m.is_some_and(|m| m.slide_in == n.slide_in));
+                count("harmonic", &|n| n.harmonic.is_some(), m.is_some_and(|m| m.harmonic == n.harmonic));
+                count("palm mute", &|n| n.palm_mute, m.is_some_and(|m| m.palm_mute));
+                count("tap", &|n| n.tap, m.is_some_and(|m| m.tap));
+            }
+        }
+        for (name, (total, same)) in &counts {
+            eprintln!("{name:10} {total:5} in .gp, {same:5} the same in .gp5");
+        }
+        assert!(!files.is_empty());
     }
 
     /// Optional smoke test against real files: set `GVA_TAB_SAMPLES` to a

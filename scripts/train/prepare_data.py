@@ -3,7 +3,7 @@ Rust benchmark (`eval_manifest` in guitar_core/src/transcribe/eval.rs) read:
 
 - `<out>/notes/<dataset>/<name>.txt`: one note per line, `onset offset pitch
   velocity [technique]` (seconds, MIDI pitch, 0-127 or 0 when unknown, and
-  for IDMT `none`, `bend`, `slide`, `vibrato`, `harmonic` or `dead`);
+  for IDMT `none`, `bend`, `slide`, `vibrato`, `harmonic`, `dead` or `palm`);
 - `<out>/eval_<set>.tsv`: `audio <TAB> notes <TAB> group [<TAB> technique]`;
 - `<out>/train.jsonl`: one recording per line, `{"audio": [variants...],
   "notes": "<notes file>", "source": ...}` where the variants are the same
@@ -117,7 +117,9 @@ def egdb(root, out, renders, train, evals):
 TECHNIQUE_LABELS = {
     "Bendings": "bend",
     "Vibrato": "vibrato",
-    "PalmMute": "none",
+    "PalmMute": "palm",
+    "Harmonics": "harmonic",
+    "PinchHarmonics": "harmonic",
 }
 
 
@@ -185,6 +187,9 @@ def idmt(root, out, evals):
             except (TypeError, ValueError):
                 continue
             style = IDMT_STYLES.get(ev.findtext("expressionStyle") or "NO", "none")
+            # Muted plucking ("MU") is palm muting.
+            if style == "none" and ev.findtext("excitationStyle") == "MU":
+                style = "palm"
             notes.append((on, off, p, 0, style))
         if not notes:
             continue

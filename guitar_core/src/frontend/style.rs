@@ -281,6 +281,18 @@ pub fn section_title(ui: &mut egui::Ui, title: &str) {
     ui.label(egui::RichText::new(title).size(text::HEADING).strong().color(palette.text));
 }
 
+/// A small outlined tag in `color` (e.g. "factory" next to a preset name).
+pub fn badge(ui: &mut egui::Ui, text: &str, color: Color32) -> egui::Response {
+    egui::Frame::new()
+        .stroke(Stroke::new(1.0_f32, color.gamma_multiply(0.7)))
+        .corner_radius(CornerRadius::same(4))
+        .inner_margin(Margin::symmetric(4, 0))
+        .show(ui, |ui| {
+            ui.add(egui::Label::new(egui::RichText::new(text).size(text::SMALL).color(color)).selectable(false))
+        })
+        .inner
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -10,9 +10,11 @@
 \toprule
 File (under \file{guitar_core/src/} unless noted) & Role and section \\
 \midrule
-\file{transcribe/mod.rs} & \code{transcribe::run}, stages, progress, sidecar (\S\ref{sec:app}) \\
-\file{transcribe/separation.rs} & finds and runs BS-RoFormer or Demucs (\S\ref{sec:separation}) \\
-\file{transcribe/stereo.rs} & pan split into guitar parts (\S\ref{sec:pan-split}) \\
+\file{transcribe/mod.rs} & \code{transcribe::run}, stages, progress, sidecar; guitar parts (\code{transcribe_guitars}, lead gate, \code{guitar_track_names}), \code{split_vocals}, \code{separate_tab_tracks} (\S\ref{sec:app}, \S\ref{sec:separation}) \\
+\file{transcribe/separation.rs} & finds and runs BS-RoFormer or Demucs; second-stage Mel-Band RoFormers: lead/rhythm guitar (\code{LeadRhythm}, \code{split_lead}, \code{find_lead_rhythm}) and lead/backing vocals (\code{find_backing_vocals}) (\S\ref{sec:separation}) \\
+\file{transcribe/stereo.rs} & pan split into guitar parts: the fallback without the lead/rhythm model (\S\ref{sec:pan-split}) \\
+\file{transcribe/others.rs} & piano, strings/synth and vocal tracks from the other stems (\S\ref{sec:other-stems}) \\
+\file{transcribe/resample.rs} & windowed-sinc resampling for the models' fixed sample rates \\
 \file{transcribe/guitar_crnn.rs} & GAPS / v2 CRNN, windows, post-processing (\S\ref{sec:notes}) \\
 \file{transcribe/basic_pitch.rs} & Basic Pitch notes and contour (\S\ref{sec:notes}) \\
 \file{transcribe/beat_net.rs}, \file{transcribe/beats.rs} & Beat This!, bar-pointer decoding, DSP fallback (\S\ref{sec:rhythm}) \\
@@ -21,11 +23,19 @@ File (under \file{guitar_core/src/} unless noted) & Role and section \\
 \file{transcribe/techniques.rs} & technique rules (\S\ref{sec:techniques}) \\
 \file{transcribe/youtube.rs} & yt-dlp search and download (\S\ref{sec:app}) \\
 \file{transcribe/eval.rs} & Rust end-to-end benchmarks (\S\ref{sec:benchmark}) \\
-\file{shared/tab/export.rs}, \file{shared/tab/repository.rs} & GP5 export, tab repository and sidecars \\
+\file{shared/tab/export.rs}, \file{shared/tab/repository.rs} & GP5 export, tab repository and sidecars; isolated track audio in \file{<tab>.tracks/} (\code{save_with_audio}, \code{write_track_audio}) (\S\ref{sec:app}) \\
+\file{backend/audio_file.rs} & decoding; \code{write_flac_mono} for the isolated track audio \\
+\file{shared/tab/chords.rs} & chord names above the beats \\
 \file{frontend/ui/transcribe.rs} & the Transcribe form \\
+\file{frontend/ui/tab_player.rs}, \file{frontend/ui/notation.rs} & the Tabs page: tab and standard notation, Tracks card, synth or original audio per track \\
 \file{guitar_desktop/src/transcribe.rs} & batch CLI \\
+\file{scripts/install_lead_rhythm.sh}, \file{scripts/install_lead_backing_vocals.sh} (repository root) & install the lead/rhythm and karaoke checkpoints (local use only) \\
 \file{scripts/train/} (repository root) & data preparation, fine-tuning, Python benchmarks, tab alignment \\
+\file{scripts/train/fetch_rwc.py}, \file{prepare_rwc.py} & RWC-P audio download and guitar note labels (\S\ref{sec:datasets}) \\
+\file{scripts/train/prepare_multtipop.py} & MulTTiPop guitar note labels, opt-in audio download (\S\ref{sec:datasets}) \\
+\file{scripts/train/pseudo_label_moisesdb.py} & MoisesDB pseudo-label training data for T1 (\S\ref{sec:notes}) \\
 \file{scripts/train/fingering/} & fingering tagger training \\
+\file{scripts/train/fingering/audio.py}, \file{eval_audio.py} & audio features for the tagger and their evaluation (\S\ref{sec:fingering}) \\
 \bottomrule
 \end{tabularx}
 \end{center}
@@ -47,7 +57,8 @@ Test & Inputs (environment variables) \\
 \code{eval_guitarset} & GuitarSet path; \code{GVA_EVAL_PLAYERS=03,04,05}; \cmd{GVA_EVAL_TONE="Metal High Gain"}; \code{GVA_EVAL_GUITAR_MODEL=electric}; \code{GVA_EVAL_FINGERING=learned} \\
 \code{eval_transcription} & Guitar Pro files rendered with a SoundFont \\
 \code{eval_fingering} & true notes; \code{GVA_FIT_FINGERING=1} refits the Viterbi weights \\
-\code{eval_guitar_pairs} & two GuitarSet guitars per stereo mix; \code{GVA_SEPARATOR}; compare with \code{GVA_SPLIT_GUITARS=0} \\
+\code{eval_guitar_pairs} & two GuitarSet guitars per stereo mix; \code{GVA_SEPARATOR}; compare with \code{GVA_SPLIT_GUITARS=0}; runs the lead/rhythm model when installed \\
+\code{eval_guitar_split} & \code{GVA_MOISES} (\code{prepare_moisesdb.py} output): MoisesDB songs with 2+ guitars; \code{GVA_EVAL_SONGS=even|odd} for the halves; \code{GVA_LEAD_RHYTHM=0} for the pan split alone \\
 \code{eval_manifest} & \code{GVA_EVAL_MANIFEST=<tsv>} from \code{prepare_data.py} / \code{make_mixes.py} \\
 \code{eval_real} & \code{GVA_EVAL_REAL}: GP8 files with audio, or \code{eval_real.tsv} from \code{align_tabs.py} \\
 \bottomrule

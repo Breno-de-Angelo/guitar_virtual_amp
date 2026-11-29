@@ -29,6 +29,7 @@
 use std::ops::Range;
 
 use super::basic_pitch::{BINS_PER_SEMITONE, CONTOUR_BINS, NoteEstimate, Posteriors};
+use crate::shared::tab::model::{Bend, Harmonic, SlideIn};
 
 /// Techniques of one note.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -38,11 +39,23 @@ pub struct Technique {
     pub bend: u8,
     /// The bend comes back down before the note ends.
     pub release: bool,
+    /// The note is struck already bent (`bend` up) and released.
+    pub prebend: bool,
     pub vibrato: bool,
     /// Slides into the next note (on the same string).
     pub slide_out: bool,
+    /// The note slid into isn't picked again (a legato slide).
+    pub slide_legato: bool,
+    /// Slides into the note from a few frets away, from no note.
+    pub slide_in: Option<SlideIn>,
+    /// Slides down off the note as it dies away, into no note.
+    pub slide_off: bool,
     /// Hammer-on or pull-off into the next note (same string, not picked).
     pub legato_out: bool,
+    /// Tapped with the picking hand.
+    pub tap: bool,
+    pub palm_mute: bool,
+    pub harmonic: Option<Harmonic>,
 }
 
 impl Technique {
@@ -53,6 +66,29 @@ impl Technique {
     /// Links this note to the next one on the same string.
     pub fn links_next(&self) -> bool {
         self.slide_out || self.legato_out
+    }
+
+    /// What still holds for a note of a chord (the rules above only read
+    /// single notes, but a chord can be palm-muted).
+    pub fn in_chord(&self) -> Technique {
+        Technique {
+            palm_mute: self.palm_mute,
+            ..Default::default()
+        }
+    }
+
+    /// How the tab writes the bend, if any.
+    pub fn bend_shape(&self) -> Option<Bend> {
+        if self.bend == 0 {
+            return None;
+        }
+        let h = self.bend;
+        Some(match (self.prebend, self.release) {
+            (true, _) => Bend {
+                points: vec![(0, h), (4, h), (8, 0), (Bend::END, 0)],
+            },
+            (false, release) => Bend::up(h, release),
+        })
     }
 }
 
@@ -80,6 +116,10 @@ pub struct TechniqueParams {
     pub vibrato: bool,
     pub slides: bool,
     pub legato: bool,
+    /// Tapped notes in legato runs (needs `legato`).
+    pub taps: bool,
+    pub palm_mute: bool,
+    pub harmonics: bool,
 }
 
 impl Default for TechniqueParams {
@@ -89,6 +129,9 @@ impl Default for TechniqueParams {
             vibrato: true,
             slides: true,
             legato: true,
+            taps: true,
+            palm_mute: true,
+            harmonics: true,
         }
     }
 }
@@ -387,7 +430,21 @@ fn bend_in_note(off: &[Option<f32>], frame: f64) -> Option<(u8, bool)> {
         .iter()
         .filter(|v| v.is_some_and(|x| x <= base + 0.3 * rise))
         .count();
-    Some(((rise * 2.0).round().clamp(1.0, 7.0) as u8, back >= 3))
+    Some((bend_height(rise), back >= 3))
+}
+
+/// The bend a player meant by rising `rise` semitones, in quarter tones:
+/// ¼ (a blues curl), ½, full, 1½ or 2 steps. Players fall short of a full
+/// bend more often than they overshoot a half one, so the boundaries sit
+/// a little below the midpoints.
+fn bend_height(rise: f32) -> u8 {
+    match rise {
+        r if r < 0.75 => 1,
+        r if r < 1.45 => 2,
+        r if r < 2.45 => 4,
+        r if r < 3.45 => 6,
+        _ => 8,
+    }
 }
 
 /// High-frequency energy (2nd-order high-pass at ~2 kHz) in 5 ms hops.
@@ -444,6 +501,277 @@ impl Attacks {
         let before = self.mean(t - 0.045, t - 0.012);
         after / (before + 1e-9)
     }
+}
+
+/// Magnitude spectrogram for reading the timbre of notes: 1024-point Hann
+/// windows every 256 samples (46 ms windows, 12 ms hops at 22 kHz).
+pub(super) struct Spectrum {
+    frames: Vec<Vec<f32>>,
+    hop_secs: f64,
+    bin_hz: f32,
+}
+
+const SPECTRUM_SIZE: usize = 1024;
+const SPECTRUM_HOP: usize = 256;
+
+impl Spectrum {
+    fn new(audio: &[f32], rate: u32) -> Self {
+        use rustfft::FftPlanner;
+        use rustfft::num_complex::Complex32;
+        let rate = rate.max(1);
+        let fft = FftPlanner::<f32>::new().plan_fft_forward(SPECTRUM_SIZE);
+        let window: Vec<f32> = (0..SPECTRUM_SIZE)
+            .map(|i| 0.5 - 0.5 * (std::f32::consts::TAU * i as f32 / SPECTRUM_SIZE as f32).cos())
+            .collect();
+        let count = audio.len() / SPECTRUM_HOP + 1;
+        let mut buf = vec![Complex32::new(0.0, 0.0); SPECTRUM_SIZE];
+        let frames = (0..count)
+            .map(|f| {
+                // Centred on the hop's time.
+                let first = (f * SPECTRUM_HOP) as isize - (SPECTRUM_SIZE / 2) as isize;
+                for (k, c) in buf.iter_mut().enumerate() {
+                    let i = first + k as isize;
+                    let x = if i >= 0 { audio.get(i as usize).copied().unwrap_or(0.0) } else { 0.0 };
+                    *c = Complex32::new(x * window[k], 0.0);
+                }
+                fft.process(&mut buf);
+                buf[..SPECTRUM_SIZE / 2].iter().map(|c| c.norm()).collect()
+            })
+            .collect();
+        Self {
+            frames,
+            hop_secs: SPECTRUM_HOP as f64 / rate as f64,
+            bin_hz: rate as f32 / SPECTRUM_SIZE as f32,
+        }
+    }
+
+    /// Frames centred from `from` to `to` seconds.
+    fn range(&self, from: f64, to: f64) -> Range<usize> {
+        let a = ((from / self.hop_secs).ceil().max(0.0) as usize).min(self.frames.len());
+        let b = (((to / self.hop_secs).floor() + 1.0).max(0.0) as usize).min(self.frames.len());
+        a..b.max(a)
+    }
+
+    /// Energy of the peak near `hz` (within a bin) in frame `i`.
+    fn energy(&self, i: usize, hz: f32) -> f32 {
+        let frame = &self.frames[i];
+        let bin = (hz / self.bin_hz).round() as usize;
+        if bin == 0 || bin + 1 >= frame.len() {
+            return 0.0;
+        }
+        let m = frame[bin - 1].max(frame[bin]).max(frame[bin + 1]);
+        m * m
+    }
+}
+
+/// How a note sounds just after it is struck, for palm mutes and harmonics.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(super) struct Timbre {
+    /// Partials 4-12 over partials 1-3, 20-70 ms after the onset, in dB.
+    pub bright: f32,
+    /// How fast the partials die away after their peak, in dB per second
+    /// (negative), up to the next note or 250 ms.
+    pub decay: f32,
+    /// First partial over all of the first 8, in dB (0 = a pure tone).
+    pub purity: f32,
+    /// Energy below the pitch (at 1/2, 1/3, 2/3, 1/4 and 3/4 of it) over
+    /// the pitch's own, in dB: the string's fundamental under a harmonic.
+    pub sub: f32,
+    /// Seconds the decay was measured over.
+    pub span: f32,
+    /// Partials 4-12 over 1-3 from 90 ms after the onset on, in dB.
+    pub bright_late: f32,
+    /// Energy of partials 1-8 80-120 ms after the onset over their peak, dB.
+    pub hold: f32,
+}
+
+fn db(x: f32) -> f32 {
+    10.0 * (x + 1e-12).log10()
+}
+
+fn hz_of(pitch: f32) -> f32 {
+    440.0 * 2f32.powf((pitch - 69.0) / 12.0)
+}
+
+/// The [`Timbre`] of the note of `pitch` struck at `start`, measured until
+/// `until` (the next note, at most 250 ms later). `None` when that is too
+/// short or the note is silent.
+pub(super) fn timbre(spec: &Spectrum, pitch: u8, start: f64, until: f64) -> Option<Timbre> {
+    let f0 = hz_of(pitch as f32);
+    let until = until.min(start + 0.25);
+    let partials = |i: usize, from: usize, to: usize| -> f32 {
+        (from..=to)
+            .map(|k| k as f32 * f0)
+            .take_while(|hz| *hz < 9000.0)
+            .map(|hz| spec.energy(i, hz))
+            .sum()
+    };
+    let mean = |r: Range<usize>, f: &dyn Fn(usize) -> f32| -> Option<f32> {
+        let n = r.len();
+        (n > 0).then(|| r.map(f).sum::<f32>() / n as f32)
+    };
+    let attack = spec.range(start + 0.02, start + 0.07);
+    let low = mean(attack.clone(), &|i| partials(i, 1, 3))?;
+    let high = mean(attack, &|i| partials(i, 4, 12))?;
+    if low <= 1e-9 {
+        return None;
+    }
+    // Decay: from the loudest frame of the first 60 ms to the last 40 ms
+    // before `until`.
+    let energy = |i: usize| partials(i, 1, 8);
+    let head = spec.range(start, start + 0.06);
+    let (peak_i, peak) = head
+        .map(|i| (i, energy(i)))
+        .max_by(|a, b| a.1.total_cmp(&b.1))?;
+    let tail = spec.range((until - 0.04).max(start + 0.06), until);
+    let span = (tail.end.saturating_sub(1) as f64 - peak_i as f64) * spec.hop_secs;
+    if span < 0.06 {
+        return None;
+    }
+    let tail_mean = mean(tail.clone(), &energy)?;
+    let tail_mid = (tail.start + tail.end.saturating_sub(1)) as f64 / 2.0;
+    let decay = (db(tail_mean) - db(peak)) / ((tail_mid - peak_i as f64) * spec.hop_secs).max(1e-3) as f32;
+    let body = spec.range(start + 0.03, until);
+    let first = mean(body.clone(), &|i| spec.energy(i, f0))?;
+    let eight = mean(body.clone(), &|i| partials(i, 1, 8))?;
+    let below = mean(body, &|i| {
+        [0.5f32, 1.0 / 3.0, 2.0 / 3.0, 0.25, 0.75]
+            .iter()
+            .map(|r| spec.energy(i, f0 * r))
+            .sum()
+    })?;
+    let late = spec.range(start + 0.09, until.max(start + 0.09));
+    let bright_late = match (mean(late.clone(), &|i| partials(i, 4, 12)), mean(late, &|i| partials(i, 1, 3))) {
+        (Some(h), Some(l)) => db(h) - db(l),
+        _ => db(high) - db(low),
+    };
+    let hold = mean(spec.range(start + 0.08, (start + 0.12).min(until)), &energy).map_or(-60.0, |e| db(e) - db(peak));
+    Some(Timbre {
+        bright: db(high) - db(low),
+        decay,
+        purity: db(first) - db(eight),
+        sub: db(below) - db(first),
+        span: span as f32,
+        bright_late,
+        hold,
+    })
+}
+
+/// Widest hammer-on or pull-off of the fretting hand alone, in semitones.
+const HAND_REACH: f32 = 5.0;
+/// Widest legato jump to a tapped note.
+const TAP_REACH: f32 = 14.0;
+/// Jumps up to tapped notes a legato run needs to count as tapping.
+const MIN_TAPS: usize = 2;
+/// Farthest start of a slide into a note, in semitones.
+const SLIDE_IN_MAX: f32 = 7.0;
+/// A slide off a note falls at least this far, and is followed this far.
+const SLIDE_OFF_MIN: f32 = 2.5;
+const SLIDE_OFF_MAX: f32 = 9.0;
+
+/// A slide into a note from no note: the pitch arrives within 30-200 ms
+/// from at least 2 semitones below (or above), voiced most of the way.
+/// `off` are the offsets from the note's pitch over the 150 ms before
+/// its onset and 50 ms after.
+fn slide_into(off: &[Option<f32>], frame: f64) -> Option<SlideIn> {
+    let first = off.iter().position(|v| v.is_some_and(|x| x.abs() >= 2.0))?;
+    let from = off[first]?;
+    let arrive = first + off[first..].iter().position(|v| v.is_some_and(|x| x.abs() <= 0.35))?;
+    let secs = (arrive - first) as f64 * frame;
+    let gaps = off[first..=arrive].iter().filter(|v| v.is_none()).count();
+    // The pitch moves one way only (a slide doesn't overshoot back).
+    let one_way = off[first..=arrive]
+        .iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .windows(2)
+        .all(|w| if from < 0.0 { *w[1] >= *w[0] - 0.4 } else { *w[1] <= *w[0] + 0.4 });
+    let voiced_after = off[arrive..].iter().filter(|v| v.is_some()).count() >= 2;
+    ((MIN_GLIDE..=0.2).contains(&secs) && gaps * 3 <= arrive - first + 1 && one_way && voiced_after)
+        .then_some(if from < 0.0 { SlideIn::FromBelow } else { SlideIn::FromAbove })
+}
+
+/// Palm-mute evidence of a note (logistic, > [`PALM_MUTE_SCORE`] is a
+/// palm mute): muted notes die fast, lose their upper partials after the
+/// attack, come after a silence (the palm stops the string between
+/// notes) and sit low. Fitted on GOAT (DI and two amp renders, 3k muted
+/// notes) and IDMT-SMT-Guitar's muted licks, cross-validated by song.
+fn palm_mute_score(t: &Timbre, pitch: u8, attack: f32, chord: bool) -> f32 {
+    // Past 100 the string was silent before the attack anyway.
+    let attack = attack.clamp(1e-3, 100.0).ln();
+    -1.667 - 0.3226 * t.decay.max(-300.0) / 100.0 + 0.1355 * t.purity + 0.3498 * attack
+        - 0.7051 * chord as u8 as f32
+        - 1.8166 * (pitch as f32 - 52.0) / 12.0
+        + 0.6085 * t.sub / 10.0
+        - 0.1618 * t.bright_late
+        - 0.7643 * t.hold.max(-40.0) / 10.0
+}
+
+/// Above this, palm muted (averaged with the notes around, see
+/// [`PALM_MUTE_SPAN`]): 55-65% of the marked notes are muted in the
+/// labels, and 0.8% of the notes of GOAT's test songs (none muted) get
+/// marked.
+const PALM_MUTE_SCORE: f32 = 2.0;
+/// Notes this close (seconds) count as the neighbourhood of a palm mute.
+const PALM_MUTE_SPAN: f64 = 0.6;
+
+/// Natural-harmonic evidence (logistic): a nearly pure, high tone whose
+/// upper partials vanish after the attack and that rings on. Fitted on
+/// IDMT-SMT-Guitar's harmonics (cross-validated by guitar).
+fn natural_harmonic_score(t: &Timbre, pitch: u8) -> f32 {
+    -0.705 - 0.718 * t.bright_late / 10.0 + 0.337 * t.purity + 1.076 * (pitch as f32 - 64.0) / 12.0
+        + 0.489 * t.decay.max(-300.0) / 100.0
+        + 0.201 * t.hold.max(-40.0) / 10.0
+}
+
+/// Above this, a natural harmonic: 70% precision, 45% recall on IDMT,
+/// 0.4% of GOAT's single notes (DI; under 0.1% through amps).
+const NATURAL_HARMONIC_SCORE: f32 = 3.0;
+
+/// Intervals above the fretted note a pinch harmonic sounds at (the 2nd
+/// to 5th partials), most common first.
+const PINCH_INTERVALS: [u8; 4] = [19, 24, 12, 28];
+
+/// The fretted note under a pinch harmonic: note `i` sounds at least an
+/// octave above the median of the single notes within 1.5 s, and one of
+/// [`PINCH_INTERVALS`] below it lands among them, where the spectrum
+/// still has energy (the fretted string's own fundamental) within 15 dB
+/// of the squeal's.
+fn pinch_fretted(notes: &[NoteEstimate], alive: &[bool], i: usize, spec: &Spectrum) -> Option<u8> {
+    let a = notes[i];
+    let context: Vec<f32> = notes
+        .iter()
+        .enumerate()
+        .filter(|(k, o)| *k != i && alive[*k] && (o.start - a.start).abs() <= 1.5)
+        .map(|(_, o)| o.pitch as f32)
+        .collect();
+    if context.len() < 3 {
+        return None;
+    }
+    let line = median(&context);
+    if (a.pitch as f32) < line + 12.0 {
+        return None;
+    }
+    let body = spec.range(a.start + 0.03, (a.start + 0.2).min(a.end.max(a.start + 0.05)));
+    if body.is_empty() {
+        return None;
+    }
+    let energy = |pitch: u8| -> f32 {
+        let hz = hz_of(pitch as f32);
+        body.clone().map(|f| spec.energy(f, hz)).sum::<f32>() / body.len() as f32
+    };
+    let own = db(energy(a.pitch));
+    PINCH_INTERVALS
+        .iter()
+        .filter_map(|&k| a.pitch.checked_sub(k))
+        .filter(|&f| (f as f32 - line).abs() <= 5.0 && f >= 40)
+        .find(|&f| db(energy(f)) >= own - 15.0)
+}
+
+fn median(v: &[f32]) -> f32 {
+    let mut s = v.to_vec();
+    s.sort_by(f32::total_cmp);
+    s[s.len() / 2]
 }
 
 /// Indices of the notes starting with note `i` (itself excluded).
@@ -552,8 +880,57 @@ pub fn detect(
         }
     }
 
+    let attacks = Attacks::new(evidence.audio, evidence.rate);
+
+    // 1b. Pre-bends released: the note is struck bent (heard 2-3 semitones
+    // up) and glides smoothly down to the fretted pitch, which the model
+    // starts as a second note with no pick attack.
+    if params.bends {
+        for i in 0..n {
+            if !alive[i] || tech[i].bend > 0 || struck_with(&notes, &alive, i) {
+                continue;
+            }
+            let Some(j) = (i + 1..n).find(|&j| {
+                let (a, b) = (&notes[i], &notes[j]);
+                alive[j]
+                    && b.start > a.start + TOGETHER
+                    && b.start < a.end + 0.05
+                    && (2..=3).contains(&(a.pitch as i16 - b.pitch as i16))
+            }) else {
+                continue;
+            };
+            let (a, b) = (notes[i], notes[j]);
+            if struck_with(&notes, &alive, j) || attacks.ratio(b.start) >= PICK_ATTACK {
+                continue;
+            }
+            let delta = b.pitch as f32 - a.pitch as f32;
+            let masked = ringing_with(&notes, &alive, i);
+            let range = frames(post, a.start + 0.015, b.start + 0.06);
+            let track = smooth(&follow(post, range, a.pitch, delta - 0.7, 0.7, &masked));
+            let off = offsets(&track, a.pitch);
+            let Some(fall) = glide(&off, delta) else {
+                continue;
+            };
+            let secs = (fall.1 - fall.0) as f64 * frame;
+            let smooth_fall = staircase(&off, fall).is_none_or(|s| s >= STAIRCASE);
+            if secs < MIN_GLIDE || !smooth_fall {
+                continue;
+            }
+            alive[j] = false;
+            notes[i].pitch = b.pitch;
+            notes[i].end = notes[i].end.max(b.end);
+            notes[i].amplitude = notes[i].amplitude.max(b.amplitude);
+            tech[i].bend = (-delta * 2.0) as u8;
+            tech[i].prebend = true;
+            tech[i].release = true;
+        }
+    }
+
     // 2. Bends and vibrato within one note.
     for i in 0..n {
+        if tech[i].prebend {
+            continue;
+        }
         if !alive[i] || struck_with(&notes, &alive, i) {
             continue;
         }
@@ -579,8 +956,9 @@ pub fn detect(
     }
 
     // 3. Slides and hammer-ons/pull-offs between consecutive single notes.
-    let attacks = (params.legato).then(|| Attacks::new(evidence.audio, evidence.rate));
     let order: Vec<usize> = (0..n).filter(|&i| alive[i]).collect();
+    // Legato links wider than a hand's reach: `(from, to, semitones)`.
+    let mut wide: Vec<(usize, usize, f32)> = Vec::new();
     for w in order.windows(2) {
         let (i, j) = (w[0], w[1]);
         let (a, b) = (notes[i], notes[j]);
@@ -620,13 +998,140 @@ pub fn detect(
                 .is_some_and(|s| s < STAIRCASE);
             if delta < 0.0 || delta > 3.0 || stepped {
                 tech[i].slide_out = true;
+                // The target of a legato slide isn't picked again.
+                tech[i].slide_legato = attacks.ratio(b.start) < PICK_ATTACK;
                 continue;
             }
         }
-        if params.legato && delta.abs() <= 5.0 && glide_secs < MIN_GLIDE && gap <= 0.04 {
-            let attacks = attacks.as_ref().expect("legato on");
+        let reach = if params.taps { TAP_REACH } else { HAND_REACH };
+        if params.legato && delta.abs() <= reach && glide_secs < MIN_GLIDE && gap <= 0.04 {
             if attacks.ratio(b.start) < PICK_ATTACK {
                 tech[i].legato_out = true;
+                if delta.abs() > HAND_REACH {
+                    wide.push((i, j, delta));
+                }
+            }
+        }
+    }
+
+    // 3b. Tapping: a legato run that jumps up beyond the fretting hand's
+    // reach at least twice (tap, pull off, hammer, tap...). The notes
+    // jumped to are tapped; wide links outside such runs are unlinked
+    // (most are picked notes whose attack the pick-burst test missed).
+    if !wide.is_empty() {
+        let mut run = vec![0usize; n];
+        let mut id = 0;
+        for w in order.windows(2) {
+            if !tech[w[0]].legato_out {
+                id += 1;
+            }
+            run[w[1]] = if tech[w[0]].legato_out { run[w[0]] } else { id };
+        }
+        let mut taps_in_run: std::collections::HashMap<usize, usize> = Default::default();
+        for &(_, j, d) in &wide {
+            if d > 0.0 {
+                *taps_in_run.entry(run[j]).or_default() += 1;
+            }
+        }
+        for &(i, j, d) in &wide {
+            if taps_in_run.get(&run[j]).copied().unwrap_or(0) >= MIN_TAPS {
+                tech[j].tap |= d > 0.0;
+            } else {
+                tech[i].legato_out = false;
+            }
+        }
+    }
+
+    // 4. Slides into a note from nowhere, and down off it as it dies.
+    if params.slides {
+        for i in 0..n {
+            if !alive[i] || struck_with(&notes, &alive, i) || tech[i].bend > 0 {
+                continue;
+            }
+            let a = notes[i];
+            let masked = ringing_with(&notes, &alive, i);
+            // Nothing just before (else it slid from that note).
+            let lead_in = notes
+                .iter()
+                .enumerate()
+                .any(|(k, o)| k != i && alive[k] && o.start < a.start - TOGETHER && o.end > a.start - 0.15);
+            if !lead_in {
+                let range = frames(post, a.start - 0.15, a.start + 0.05);
+                let track = smooth(&follow(post, range, a.pitch, -SLIDE_IN_MAX - 0.5, SLIDE_IN_MAX + 0.5, &masked));
+                tech[i].slide_in = slide_into(&offsets(&track, a.pitch), frame);
+            }
+            let linked = tech[i].links_next();
+            let follows = notes
+                .iter()
+                .enumerate()
+                .any(|(k, o)| k != i && alive[k] && o.start > a.end - 0.02 && o.start < a.end + 0.25);
+            if !linked && !follows && a.end - a.start > 0.1 {
+                let range = frames(post, a.end - 0.06, a.end + 0.2);
+                let track = smooth(&follow(post, range, a.pitch, -SLIDE_OFF_MAX - 0.7, 0.7, &masked));
+                let off = offsets(&track, a.pitch);
+                tech[i].slide_off = glide(&off, -SLIDE_OFF_MIN)
+                    .is_some_and(|g| (g.1 - g.0) as f64 * frame >= MIN_GLIDE);
+            }
+        }
+    }
+
+    // 5. Palm mutes and harmonics, from the timbre after each attack.
+    if params.palm_mute || params.harmonics {
+        let spec = Spectrum::new(evidence.audio, evidence.rate);
+        let timbres: Vec<Option<Timbre>> = (0..n)
+            .map(|i| {
+                if !alive[i] {
+                    return None;
+                }
+                let a = notes[i];
+                let next = notes
+                    .iter()
+                    .enumerate()
+                    .filter(|(k, o)| *k != i && alive[*k] && o.start > a.start + 0.03)
+                    .map(|(_, o)| o.start)
+                    .fold(a.start + 0.25, f64::min);
+                timbre(&spec, a.pitch, a.start, next - 0.01)
+            })
+            .collect();
+        if params.harmonics {
+            for i in (0..n).filter(|&i| alive[i]) {
+                let Some(t) = timbres[i] else { continue };
+                if struck_with(&notes, &alive, i) || tech[i].bend > 0 {
+                    continue;
+                }
+                if natural_harmonic_score(&t, notes[i].pitch) > NATURAL_HARMONIC_SCORE {
+                    tech[i].harmonic = Some(Harmonic::Natural);
+                    continue;
+                }
+                // A squeal far above the line, over a fretted note lower
+                // down: a pinch harmonic of that note.
+                if let Some(fretted) = pinch_fretted(&notes, &alive, i, &spec) {
+                    notes[i].pitch = fretted;
+                    tech[i].harmonic = Some(Harmonic::Pinch);
+                }
+            }
+        }
+        if params.palm_mute {
+            let scores: Vec<Option<f32>> = (0..n)
+                .map(|i| {
+                    let poly = struck_with(&notes, &alive, i);
+                    timbres[i].map(|t| palm_mute_score(&t, notes[i].pitch, attacks.ratio(notes[i].start), poly))
+                })
+                .collect();
+            for i in (0..n).filter(|&i| alive[i]) {
+                // Palm muting goes on for a while: half the note's own
+                // score, half its neighbourhood's.
+                let around: Vec<f32> = (0..n)
+                    .filter(|&k| alive[k] && (notes[k].start - notes[i].start).abs() <= PALM_MUTE_SPAN)
+                    .filter_map(|k| scores[k])
+                    .collect();
+                if around.len() < 2 {
+                    continue;
+                }
+                let local = median(&around);
+                let score = scores[i].map_or(local, |s| 0.5 * s + 0.5 * local);
+                // Harmonics ring; they aren't muted.
+                tech[i].palm_mute = score > PALM_MUTE_SCORE && tech[i].harmonic.is_none();
             }
         }
     }
@@ -804,5 +1309,141 @@ mod tests {
         let (out, tech) = analyse(&audio, notes);
         assert_eq!(out.len(), 3);
         assert!(tech.iter().all(Technique::is_none), "{tech:?}");
+    }
+
+    /// Like [`tone`], with the decay (per second) and how fast the
+    /// partials fall (amplitude `1 / h^rolloff`) chosen.
+    fn shaped_tone(out: &mut [f32], start: f64, len: f64, decay: f64, rolloff: f64, pitch: f64) {
+        let first = (start * SR) as usize;
+        let n = ((len * SR) as usize).min(out.len().saturating_sub(first));
+        let mut seed = 777u32;
+        for i in 0..n {
+            let t = i as f64 / SR;
+            let phase = std::f64::consts::TAU * hz(pitch) * t;
+            let env = (-t * decay).exp() * (1.0 - (-t * 400.0).exp());
+            // Partials up to 8 kHz, like a string's.
+            let mut v = 0.0;
+            for h in (1..=64).take_while(|h| *h as f64 * hz(pitch) < 8000.0) {
+                v += (phase * h as f64).sin() / (h as f64).powf(rolloff);
+            }
+            let mut s = 0.25 * env * v;
+            if t < 0.012 {
+                seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+                s += ((seed >> 16) as f64 / 32768.0 - 1.0) * 0.3 * (1.0 - t / 0.012);
+            }
+            out[first + i] += s as f32;
+        }
+    }
+
+    #[test]
+    fn bend_heights_snap_to_what_players_mean() {
+        let heights: Vec<u8> = [0.65, 1.0, 1.5, 1.7, 2.2, 2.9, 3.6].iter().map(|r| bend_height(*r)).collect();
+        assert_eq!(heights, vec![1, 2, 4, 4, 4, 6, 8]);
+    }
+
+    #[test]
+    fn a_released_prebend_is_one_note() {
+        // Struck a whole step up (66 heard), let down to the fretted 64
+        // from 0.45 s to 0.6 s.
+        let mut audio = vec![0f32; (2.0 * SR) as usize];
+        tone(&mut audio, 0.2, 1.4, true, &|t| 66.0 - 2.0 * ((t - 0.25) / 0.15).clamp(0.0, 1.0));
+        let (notes, tech) = analyse(&audio, vec![note(66, 0.2, 0.53), note(64, 0.55, 1.5)]);
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert_eq!(notes[0].pitch, 64);
+        assert!(tech[0].prebend && tech[0].release && tech[0].bend == 4, "{tech:?}");
+        let shape = tech[0].bend_shape().unwrap();
+        assert!(shape.prebend() == 4 && shape.released());
+    }
+
+    #[test]
+    fn slides_into_and_off_single_notes() {
+        let mut audio = vec![0f32; (4.0 * SR) as usize];
+        // Picked at 0.3 s four frets low, slid up to A3 by 0.4 s.
+        tone(&mut audio, 0.3, 1.0, true, &|t| 57.0 - 4.0 + ((t / 0.025).floor()).min(4.0));
+        // D4 held, then slid down 6 frets off the note from 2.6 s.
+        tone(&mut audio, 2.0, 0.9, true, &|t| 62.0 - ((t - 0.6) / 0.03).floor().clamp(0.0, 6.0));
+        let (_, tech) = analyse(&audio, vec![note(57, 0.4, 1.3), note(62, 2.0, 2.6)]);
+        assert_eq!(tech[0].slide_in, Some(SlideIn::FromBelow), "{tech:?}");
+        assert!(!tech[0].slide_off);
+        assert!(tech[1].slide_off && tech[1].slide_in.is_none(), "{tech:?}");
+    }
+
+    #[test]
+    fn a_slide_to_an_unpicked_note_is_legato() {
+        let mut audio = vec![0f32; (2.0 * SR) as usize];
+        let slide = |t: f64| 57.0 + ((t - 0.4) / 0.025).floor().clamp(0.0, 4.0);
+        tone(&mut audio, 0.2, 1.4, true, &|t| slide(t + 0.2));
+        let (_, tech) = analyse(&audio, vec![note(57, 0.2, 0.62), note(61, 0.62, 1.6)]);
+        assert!(tech[0].slide_out && tech[0].slide_legato, "{tech:?}");
+    }
+
+    #[test]
+    fn taps_are_wide_legato_jumps_that_repeat() {
+        // One picked note, then the string keeps ringing as the pitch
+        // jumps: tap E5, pull off to E4, hammer G4, tap E5, pull off.
+        let mut audio = vec![0f32; (3.0 * SR) as usize];
+        let line = [64.0, 76.0, 64.0, 67.0, 76.0, 64.0];
+        tone(&mut audio, 0.2, 2.0, true, &move |t| line[((t / 0.15) as usize).min(5)]);
+        let notes: Vec<NoteEstimate> = line
+            .iter()
+            .enumerate()
+            .map(|(k, p)| note(*p as u8, 0.2 + 0.15 * k as f64, 0.35 + 0.15 * k as f64))
+            .collect();
+        let (_, tech) = analyse(&audio, notes);
+        let taps: Vec<bool> = tech.iter().map(|t| t.tap).collect();
+        assert_eq!(taps, vec![false, true, false, false, true, false], "{tech:?}");
+        assert!(tech[..5].iter().all(|t| t.legato_out), "{tech:?}");
+
+        // A single wide jump with no attack isn't tapping, nor legato.
+        let mut audio = vec![0f32; (2.0 * SR) as usize];
+        tone(&mut audio, 0.2, 1.2, true, &|t| if t < 0.4 { 60.0 } else { 69.0 });
+        let (_, tech) = analyse(&audio, vec![note(60, 0.2, 0.6), note(69, 0.6, 1.4)]);
+        assert!(tech.iter().all(|t| !t.tap && !t.legato_out), "{tech:?}");
+    }
+
+    #[test]
+    fn muted_low_notes_are_palm_muted_and_ringing_ones_are_not() {
+        let mut audio = vec![0f32; (6.0 * SR) as usize];
+        let mut notes = Vec::new();
+        // Eighths on the low E and A: first muted (dying in ~50 ms, dark),
+        // then let ring.
+        for k in 0..8 {
+            let (start, pitch) = (0.2 + 0.25 * k as f64, if k % 4 == 3 { 45 } else { 40 });
+            shaped_tone(&mut audio, start, 0.24, 30.0, 2.5, pitch as f64);
+            notes.push(note(pitch, start, start + 0.12));
+        }
+        for k in 0..8 {
+            let (start, pitch) = (3.2 + 0.25 * k as f64, if k % 4 == 3 { 45 } else { 40 });
+            shaped_tone(&mut audio, start, 1.0, 1.5, 1.0, pitch as f64);
+            notes.push(note(pitch, start, start + 0.25));
+        }
+        let (_, tech) = analyse(&audio, notes);
+        let muted = tech[..8].iter().filter(|t| t.palm_mute).count();
+        let ringing = tech[8..].iter().filter(|t| t.palm_mute).count();
+        // The first ringing note comes out of a second of silence, which
+        // looks like a muted string before it: it may be marked.
+        assert!(muted >= 6 && ringing <= 1 && !tech[9].palm_mute, "{muted} muted, {ringing} ringing: {tech:?}");
+    }
+
+    #[test]
+    fn a_pure_ringing_high_note_is_a_natural_harmonic() {
+        let mut audio = vec![0f32; (4.0 * SR) as usize];
+        // A short line, then the 12th-fret harmonic of the high E (E5):
+        // almost a sine, ringing on; then a fretted E5 with all its partials.
+        for (k, p) in [64.0, 67.0, 69.0].iter().enumerate() {
+            tone(&mut audio, 0.2 + 0.3 * k as f64, 0.3, true, &move |_| *p);
+        }
+        shaped_tone(&mut audio, 1.2, 1.2, 1.0, 4.0, 76.0);
+        tone(&mut audio, 2.6, 1.2, true, &|_| 76.0);
+        let notes = vec![
+            note(64, 0.2, 0.5),
+            note(67, 0.5, 0.8),
+            note(69, 0.8, 1.1),
+            note(76, 1.2, 2.4),
+            note(76, 2.6, 3.8),
+        ];
+        let (_, tech) = analyse(&audio, notes);
+        assert_eq!(tech[3].harmonic, Some(Harmonic::Natural), "{tech:?}");
+        assert_eq!(tech[4].harmonic, None, "{tech:?}");
     }
 }

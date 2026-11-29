@@ -29,11 +29,19 @@
 \item[Hexaphonic pickup] A pickup with one output per string; gives string
   labels.
 \item[Intermodulation] Sum and difference frequencies created by distortion.
+\item[Karaoke model] A separator that splits a vocal stem into the lead vocal
+  and the backing vocals (\S\ref{sec:lead-rhythm}).
+\item[Lead / rhythm stem] The two outputs of the lead/rhythm guitar model run
+  on the guitar stem: solos, fills and melodies, and the rest of the guitar
+  stem (\S\ref{sec:lead-rhythm}).
 \item[Mask] Per time-frequency-bin share of energy assigned to a source.
+\item[Mel-Band RoFormer] A band-split transformer separator whose bands follow
+  the mel scale and overlap; the app's lead/rhythm and karaoke models are
+  community checkpoints of it (\S\ref{sec:separation}).
 \item[mir\_eval] The standard Python library of music-information-retrieval
   metrics.
 \item[MSST] Music-Source-Separation-Training, the framework that runs
-  BS-RoFormer.
+  BS-RoFormer and the Mel-Band RoFormer models.
 \item[ONNX / tract] A file format for neural networks / the Rust library the app
   runs them with.
 \item[Onset, offset] Start and end of a note.
@@ -45,6 +53,9 @@
 \item[SDR] Signal-to-distortion ratio, the usual separation metric, in dB.
 \item[Sidecar] The \code{.gvtab.json} file next to a transcribed tab (audio
   hash, engines, bar times).
+\item[Split doubled parts] A removed opt-in option that also pan-split the
+  rhythm stem into several rhythm guitars and split the vocals into lead and
+  backing; the pipeline now decides the number of parts (\S\ref{sec:lead-rhythm}).
 \item[Stem] One instrument's audio, as produced by a separator or a multitrack.
 \item[String accuracy] Share of correct notes placed on the reference string.
 \item[Tab F1] Note F1 that also requires the reference string.

@@ -3,21 +3,22 @@
 \label{sec:techniques}
 
 \subsection{What the stage must do}
-
 Mark, per note, how it is played: bend (and how far, in quarter tones) and
-release, vibrato, slide into or out of the note, hammer-on and pull-off (a note
-sounded by the fretting hand without picking), palm mute, natural and
+release, pre-bend, vibrato, slide into or out of the note, hammer-on and pull-off (a note
+sounded by the fretting hand without picking), tapping, palm mute, natural and
 artificial harmonics, dead (muted) notes. Some of these change the fingering:
-a slide or a hammer-on stays on one string, an open string cannot be bent.
+a slide or a hammer-on stays on one string, an open string cannot be bent, a
+natural harmonic is written at the fret where it is touched.
 
 \subsection{How techniques are detected}
-
-\begin{keyidea}[: read the pitch contour]
+\begin{keyidea}[: read the pitch contour, then the timbre]
 Most techniques are visible in the fine pitch contour of a single note
 (Section~\ref{sec:audio}): a bend is a smooth rise and maybe a fall back, vibrato
 a periodic wobble, a slide a run of semitone steps, a hammer-on a pitch jump
 \emph{without} a new pick attack. Rules on the contour and the attack can
-therefore detect them on clean single-note lines.
+therefore detect them on clean single-note lines. Palm mutes and harmonics
+change the sound instead of the pitch: a muted string dies fast and loses its
+upper partials, a harmonic is an almost pure tone that rings on.
 \end{keyidea}
 
 Chen et al.~\cite{chen2015technique} introduced rule-based detection of bends,
@@ -30,59 +31,113 @@ provide labels. Almost all evaluation is on clean, monophonic material: distorti
 blurs the contour and compression hides the pick attack, so techniques on
 amplified rhythm parts are largely untested.
 
-\begin{inapp}[: rules on Basic Pitch's contour \done]
+\begin{inapp}[: rules on Basic Pitch's contour and on the spectrum \done]
 \file{transcribe/techniques.rs}; \code{GVA_TECHNIQUES=0} turns it off.
 \begin{itemize}
 \item \textbf{Contour}: Basic Pitch's third output, 264 bins at three per
   semitone (MIDI pitch $p$ peaks at bin $3(p-21)+1$, measured). With the CRNN
   engine, Basic Pitch is run again on the guitar audio just for this contour.
-\item \textbf{Single-note passages only}; chords are skipped.
+\item \textbf{Single-note passages only} for the contour rules; chords keep
+  only their palm mute.
 \item \textbf{Split bends merged}: the note model often reports a bend as two
   notes; a glide of at least 30\ms{} that does not step through semitones joins
-  them back into one bent note.
+  them back into one bent note. A smooth fall of 2--3 semitones into a note
+  with no pick attack is a \textbf{released pre-bend}, merged the same way.
+\item \textbf{Bend height} snapped to what players mean: \textonequarter{} (a
+  curl), \textonehalf, full, 1\textonehalf{} or 2 steps, with the boundaries a little below
+  the midpoints (players fall short of a full bend more often than they
+  overshoot a half one).
 \item \textbf{Bend and release} inside a note; \textbf{vibrato} at 3.5--9\Hz,
   at least 0.25 semitone deep, at least 2 cycles.
 \item \textbf{Slides}: stepped glides, downward glides or glides of more than
-  3 semitones, with a gap of up to 120\ms{} between the notes.
+  3 semitones, with a gap of up to 120\ms{} between the notes; a \emph{legato}
+  slide when the target has no pick attack, a \emph{shift} slide when it has
+  one. A slide \emph{into} a note from no note: the pitch arrives from 2--7
+  semitones away within 30--200\ms{} before the onset. A slide \emph{off} a
+  note: it falls at least 2.5 semitones as it dies, with no note after it.
 \item \textbf{Hammer-on / pull-off}: a pitch jump within 40\ms{} with no
   high-frequency pick burst (\code{PICK_ATTACK}).
+\item \textbf{Tapping}: a legato run (no attacks) that jumps up past the
+  fretting hand's reach (5 semitones, up to 14) at least twice marks the notes
+  jumped to as tapped; a wide unpicked jump outside such a run is not linked
+  (it is usually a picked note whose attack the test missed).
+\item \textbf{Timbre} after each attack, from a 1024-point spectrogram (12\ms{}
+  hops): partials 4--12 over 1--3 early and late, the decay rate of the
+  partials, how much is left 80--120\ms{} in, the first partial's share, and
+  the energy below the pitch. Logistic rules on these, fitted on labelled
+  notes (\code{eval_technique_features} dumps them):
+  \begin{itemize}
+  \item \textbf{palm mute} on every note, chords included, averaged half and
+    half with the median of the notes within 0.6\,s (palm muting goes on for a
+    while); fitted on GOAT (DI and two amp renders, 3\,000 muted notes) and
+    IDMT's muted licks, cross-validated by song;
+  \item \textbf{natural harmonic} on single notes, fitted on IDMT's harmonics;
+    \code{arrange} writes it where it is touched (12th, 7th, 5th, 4th, 3rd
+    fret) and drops the mark when no open string has that harmonic;
+  \item \textbf{pinch harmonic}, a rough rule: a note an octave or more above
+    the notes around it, with energy 19, 24, 12 or 28 semitones below it,
+    among them; it is rewritten at that fretted pitch.
+  \end{itemize}
 \item \textbf{Output}: \code{arrange} keeps techniques per pitch; the tab gets
-  \code{bend}, \code{bend_value} (quarter tones) and \code{bend_release} on the
-  struck note, \code{slide} and \code{hammer} on the last tied piece, vibrato
-  on all pieces. The GP5 export writes bends and shift slides, and the importer
-  reads bends back.
+  bends as Guitar Pro points (\code{Bend}), slides in, taps and harmonics on
+  the struck note, slides and hammer-ons out of it on the last tied piece,
+  vibrato and palm mute on all pieces. The GP5 export writes all of them, and
+  the importer reads them back (GPIF bends, which guitarpro drops when a bend
+  starts and ends flat, are re-read from the XML).
 \item Thresholds can be swept with \code{GVA_BEND_RISE}, \code{GVA_BEND_START},
   \code{GVA_BEND_GLIDE}.
 \end{itemize}
 \end{inapp}
 
 \subsection{What we measured}
-
 \begin{itemize}
-\item On GuitarSet the rules change nothing measurable (F1 0.83 with or without
-  them; 0.76 either way on the crunch render): the 60 excerpts contain only 19
-  annotated glides \measured.
-\item On real technique labels (IDMT, Guitar-TECHS, GOAT, via
-  \code{eval_manifest} with a 5th column in the notes file) \measured:
-  vibrato is found on about 20--40\% of labelled vibrato notes, bends on
+\item On GuitarSet the contour rules change nothing measurable (F1 0.83 with or
+  without them; 0.76 either way on the crunch render): the 60 excerpts contain
+  only 19 annotated glides \measured.
+\item Before the timbre rules, on real technique labels (IDMT, Guitar-TECHS,
+  GOAT, via \code{eval_manifest} with a 5th column in the notes file):
+  vibrato was found on about 20--40\% of labelled vibrato notes, bends on
   35--56\%, slides on about 30\% (often marked as legato instead), and false
-  alarms on plain notes are 0--4\%.
+  alarms on plain notes were 0--4\% \measured.
+\item With them, through the whole pipeline (share of the labelled notes found
+  that get the mark) \measured:
+  \begin{itemize}
+  \item \textbf{palm mute}: IDMT's licks (AR guitar) 74\%, with no plain note
+    marked; 8 GOAT songs with the most palm mutes (not held out from the fit)
+    85\% on the DI and 47\% on the first amp render, with 1\% and 7\% of the
+    plain notes marked; GOAT's 7 test songs, which have no palm mutes, 3\% (DI)
+    and 0\% (amp) of the notes marked;
+  \item \textbf{natural harmonic}: IDMT 50\%, 2\% of the plain notes marked;
+    Guitar-TECHS harmonics 44--46\%; none of GOAT's test notes;
+  \item \textbf{pinch harmonic}: none of Guitar-TECHS's;
+  \item \textbf{tapping}: no labels on hand; no note marked tapped anywhere;
+  \item \textbf{bends}: IDMT 69\%, GOAT test songs 23\% (DI) and 42\% (amp).
+  \end{itemize}
+  Some IDMT "false" palm mutes are right: the muted takes of the licks
+  (\code{_M...}) label bends, slides and vibrato as such, though they are
+  played muted too.
 \end{itemize}
-
-So the rules are cautious: they rarely invent a technique, and they miss most.
+So the rules are cautious: they rarely invent a technique, and they miss many.
 
 \subsection{Failure modes}
 \begin{itemize}
-\item No palm mute, harmonics, dead notes or tapping (not implemented).
-\item Chords are skipped by design.
+\item No dead notes yet.
+\item Contour rules skip chords by design.
 \item Under distortion the contour gets noisy and compressed attacks hide the
   pick burst, so bends, vibrato and hammer-ons are missed exactly where they are
-  most common \expected.
+  most common \expected; compression also hides the fast decay of a palm mute,
+  so through amps half the muted notes are missed.
+\item Low notes are the most often muted, so the palm-mute rule leans on pitch:
+  a ringing low E after a silence can be marked.
+\item The pinch-harmonic rule found none of Guitar-TECHS's: their labels give
+  the fretted pitch while the transcriber hears the squeal, and the rule needs
+  the notes around to be transcribed too.
+\item Tapping is untested on real recordings.
 \end{itemize}
 
 \begin{nextsteps}
 Tune the hammer-on attack threshold and the bend rules on GOAT and
 Guitar-TECHS; then a learned per-note classifier (task T3 in
 Section~\ref{sec:next}) for palm mute, harmonics and dead notes, keeping the
-rules for any class where the model is worse.
+rules for any class where the model is worse; find tapping labels.
 \end{nextsteps}
