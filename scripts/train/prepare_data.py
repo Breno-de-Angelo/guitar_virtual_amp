@@ -218,7 +218,7 @@ def guitarset(root, out, train):
         train.append({"audio": [str(wav)], "notes": str(n), "source": "guitarset"})
 
 
-GOAT_PRIORITY = ("bend", "slide", "vibrato", "legato", "harmonic", "palm", "dead")
+GOAT_PRIORITY = ("bend", "slide", "vibrato", "legato", "harmonic", "ghost", "palm", "dead")
 
 
 def goat_tab_notes(gp5):
@@ -256,6 +256,8 @@ def goat_tab_notes(gp5):
                         labels.add("harmonic")
                     if e.palmMute:
                         labels.add("palm")
+                    if e.ghostNote:
+                        labels.add("ghost")
                     if n.type == guitarpro.NoteType.dead:
                         labels.add("dead")
                     label = next((x for x in GOAT_PRIORITY if x in labels), "none")

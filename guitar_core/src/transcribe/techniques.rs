@@ -448,13 +448,13 @@ fn bend_height(rise: f32) -> u8 {
 }
 
 /// High-frequency energy (2nd-order high-pass at ~2 kHz) in 5 ms hops.
-struct Attacks {
+pub(super) struct Attacks {
     energy: Vec<f32>,
     hop_secs: f64,
 }
 
 impl Attacks {
-    fn new(audio: &[f32], rate: u32) -> Self {
+    pub(super) fn new(audio: &[f32], rate: u32) -> Self {
         let rate = rate.max(1);
         let hop = (rate as usize / 200).max(1);
         // RBJ high-pass biquad, Q = 0.707.
@@ -496,7 +496,7 @@ impl Attacks {
     }
 
     /// High-frequency energy just after `t` over just before it.
-    fn ratio(&self, t: f64) -> f32 {
+    pub(super) fn ratio(&self, t: f64) -> f32 {
         let after = self.mean(t - 0.005, t + 0.025);
         let before = self.mean(t - 0.045, t - 0.012);
         after / (before + 1e-9)
@@ -515,7 +515,7 @@ const SPECTRUM_SIZE: usize = 1024;
 const SPECTRUM_HOP: usize = 256;
 
 impl Spectrum {
-    fn new(audio: &[f32], rate: u32) -> Self {
+    pub(super) fn new(audio: &[f32], rate: u32) -> Self {
         use rustfft::FftPlanner;
         use rustfft::num_complex::Complex32;
         let rate = rate.max(1);
@@ -583,6 +583,8 @@ pub(super) struct Timbre {
     pub bright_late: f32,
     /// Energy of partials 1-8 80-120 ms after the onset over their peak, dB.
     pub hold: f32,
+    /// Peak energy of partials 1-8 in the first 60 ms, dB (full scale).
+    pub level: f32,
 }
 
 fn db(x: f32) -> f32 {
@@ -654,6 +656,7 @@ pub(super) fn timbre(spec: &Spectrum, pitch: u8, start: f64, until: f64) -> Opti
         span: span as f32,
         bright_late,
         hold,
+        level: db(peak),
     })
 }
 
@@ -1004,12 +1007,15 @@ pub fn detect(
             }
         }
         let reach = if params.taps { TAP_REACH } else { HAND_REACH };
-        if params.legato && delta.abs() <= reach && glide_secs < MIN_GLIDE && gap <= 0.04 {
-            if attacks.ratio(b.start) < PICK_ATTACK {
-                tech[i].legato_out = true;
-                if delta.abs() > HAND_REACH {
-                    wide.push((i, j, delta));
-                }
+        if params.legato
+            && delta.abs() <= reach
+            && glide_secs < MIN_GLIDE
+            && gap <= 0.04
+            && attacks.ratio(b.start) < PICK_ATTACK
+        {
+            tech[i].legato_out = true;
+            if delta.abs() > HAND_REACH {
+                wide.push((i, j, delta));
             }
         }
     }

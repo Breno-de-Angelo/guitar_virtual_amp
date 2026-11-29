@@ -190,16 +190,9 @@ fn compare(
 fn render(score: &Score, only: Option<usize>, secs: f64, sf: &Arc<SoundFont>) -> Vec<f32> {
     let timeline = Timeline::build(score);
     let mut synth = Synthesizer::new(sf, &SynthesizerSettings::new(RATE as i32)).unwrap();
-    for (i, t) in score.tracks.iter().enumerate() {
-        if !t.percussion {
-            synth.process_midi_message(
-                timeline.track_channels[i] as i32,
-                0xC0,
-                t.program as i32,
-                0,
-            );
-        }
-    }
+    // Programs, volumes and pitch-bend range (drums keep the kit).
+    let setup: Vec<_> = timeline.channel_setup(score).into_iter().filter(|c| c.0 != 9).collect();
+    crate::backend::song_player::set_up_channels(&mut synth, &setup);
     let n = (secs * RATE as f64) as usize;
     let mut out = Vec::with_capacity(n);
     let mut events = timeline
@@ -214,11 +207,7 @@ fn render(score: &Score, only: Option<usize>, secs: f64, sf: &Arc<SoundFont>) ->
             if e.secs > t {
                 break;
             }
-            if e.velocity > 0 {
-                synth.note_on(e.channel as i32, e.key as i32, e.velocity as i32);
-            } else {
-                synth.note_off(e.channel as i32, e.key as i32);
-            }
+            crate::backend::song_player::send_event(&mut synth, e, true);
             events.next();
         }
         synth.render(&mut l, &mut r);
@@ -1975,4 +1964,85 @@ fn eval_sustains() {
         eprintln!("  antes:  {}", stats(&g[0]));
         eprintln!("  depois: {}", stats(&g[1]));
     }
+}
+
+/// Dumps the timbre of every labelled note of `GVA_EVAL_MANIFEST` (see
+/// `techniques::timbre`) with its label, the recording's label when the
+/// note has none, for choosing the palm-mute, harmonic and ghost-note
+/// rules: `GVA_EVAL_OUT=<tsv>`. `GVA_EVAL_LIMIT` caps recordings per group.
+#[test]
+#[ignore]
+fn eval_technique_features() {
+    let (Ok(manifest), Ok(out)) = (
+        std::env::var("GVA_EVAL_MANIFEST"),
+        std::env::var("GVA_EVAL_OUT"),
+    ) else {
+        eprintln!("set GVA_EVAL_MANIFEST and GVA_EVAL_OUT");
+        return;
+    };
+    let limit: usize = std::env::var("GVA_EVAL_LIMIT")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(usize::MAX);
+    let rate = super::basic_pitch::SAMPLE_RATE;
+    let mut rows = String::from(
+        "group\tfile\tlabel\tonset\tpitch\tdur\tpoly\tgap\tattack\tbright\tdecay\tpurity\tsub\tspan\tbright_late\thold\tlevel\n",
+    );
+    let mut per_group: std::collections::BTreeMap<String, usize> = Default::default();
+    let text = std::fs::read_to_string(&manifest).expect("manifest");
+    for line in text.lines().filter(|l| !l.trim().is_empty()) {
+        let cols: Vec<&str> = line.split('\t').collect();
+        let (Some(audio), Some(notes), Some(group)) = (cols.first(), cols.get(1), cols.get(2))
+        else {
+            continue;
+        };
+        let count = per_group.entry(group.to_string()).or_default();
+        if *count >= limit {
+            continue;
+        }
+        *count += 1;
+        let (Some(truth), Ok(mono)) =
+            (manifest_notes(Path::new(notes)), super::Mono::load(Path::new(audio)))
+        else {
+            continue;
+        };
+        let samples = mono.at(rate);
+        let spec = super::techniques::Spectrum::new(&samples, rate);
+        let attacks = super::techniques::Attacks::new(&samples, rate);
+        let file_label = cols.get(3).filter(|l| !l.is_empty()).copied();
+        let file = Path::new(audio).file_name().unwrap().to_string_lossy().into_owned();
+        for (i, t) in truth.iter().enumerate() {
+            let label = t.3.as_deref().filter(|l| *l != "none").or(file_label).unwrap_or("none");
+            let next = truth
+                .iter()
+                .map(|o| o.0)
+                .filter(|s| *s > t.0 + 0.03)
+                .fold(f64::MAX, f64::min);
+            let poly = truth
+                .iter()
+                .enumerate()
+                .filter(|(j, o)| *j != i && (o.0 - t.0).abs() < 0.04)
+                .count();
+            let Some(tim) = super::techniques::timbre(&spec, t.2, t.0, next - 0.01) else {
+                continue;
+            };
+            rows.push_str(&format!(
+                "{group}\t{file}\t{label}\t{:.3}\t{}\t{:.3}\t{poly}\t{:.3}\t{:.2}\t{:.2}\t{:.1}\t{:.2}\t{:.2}\t{:.3}\t{:.2}\t{:.2}\t{:.2}\n",
+                t.0,
+                t.2,
+                t.1 - t.0,
+                (next - t.0).min(9.0),
+                attacks.ratio(t.0),
+                tim.bright,
+                tim.decay,
+                tim.purity,
+                tim.sub,
+                tim.span,
+                tim.bright_late,
+                tim.hold,
+                tim.level
+            ));
+        }
+    }
+    std::fs::write(&out, rows).unwrap();
 }

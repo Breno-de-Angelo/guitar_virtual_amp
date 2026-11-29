@@ -113,15 +113,28 @@ amplified rhythm parts are largely untested.
   \item \textbf{tapping}: no labels on hand; no note marked tapped anywhere;
   \item \textbf{bends}: IDMT 69\%, GOAT test songs 23\% (DI) and 42\% (amp).
   \end{itemize}
+\item \textbf{Ghost notes} are not detected: on GOAT's 153 labelled ones
+  (12 songs), a ghost note is a median 3.3\dB{} under the notes within
+  1.5\,s on the DI and 0.9\dB{} through the first amp; a loudness rule
+  marking notes 9\dB{} under finds 12\% of them on the DI with 38\%
+  precision, and none through the amps, and a logistic rule adding the
+  attack, decay and brightness does no better \measured. The tab reads,
+  draws, writes and plays ghost notes; marking them stays manual.
   Some IDMT "false" palm mutes are right: the muted takes of the licks
   (\code{_M...}) label bends, slides and vibrato as such, though they are
   played muted too.
+\item The notes stay as right as before (mean tab F1 with the stage on and
+  off): GOAT's test songs 0.80/0.80 (DI) and 0.60/0.61 (amp), 29 IDMT licks
+  0.86/0.86, Guitar-TECHS's harmonics 0.68/0.65 and 0.77/0.74, since a natural
+  harmonic written at the fret it touches still counts at the pitch it
+  sounds (\code{TabNote::semitones}, which the synth, the notation and the
+  benchmarks use) \measured.
 \end{itemize}
 So the rules are cautious: they rarely invent a technique, and they miss many.
 
 \subsection{Failure modes}
 \begin{itemize}
-\item No dead notes yet.
+\item No dead or ghost notes yet.
 \item Contour rules skip chords by design.
 \item Under distortion the contour gets noisy and compressed attacks hide the
   pick burst, so bends, vibrato and hammer-ons are missed exactly where they are

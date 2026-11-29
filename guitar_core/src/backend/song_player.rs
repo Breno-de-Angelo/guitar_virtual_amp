@@ -26,7 +26,7 @@ use std::sync::{Arc, Mutex};
 use rustysynth::{SoundFont, Synthesizer, SynthesizerSettings};
 
 use crate::backend::audio_file::DecodedAudio;
-use crate::shared::tab::timeline::{SyncMap, Timeline};
+use crate::shared::tab::timeline::{NoteEvent, PITCH_BEND_RANGE, SyncMap, Timeline};
 
 /// Frames rendered between event checks: note timing resolution is
 /// `CHUNK_FRAMES / sample_rate` (1.3 ms at 48 kHz).
@@ -34,6 +34,37 @@ const CHUNK_FRAMES: usize = 64;
 
 /// Per-channel synth setup sent once per song: `(channel, program, volume)`.
 pub type ChannelSetup = Vec<(u8, u8, u8)>;
+
+/// Sets up `synth`'s channels for a song: program, volume, and the pitch
+/// bend range the timeline's bends assume ([`PITCH_BEND_RANGE`]).
+pub fn set_up_channels(synth: &mut Synthesizer, setup: &[(u8, u8, u8)]) {
+    for &(channel, program, volume) in setup {
+        let ch = channel as i32;
+        synth.process_midi_message(ch, 0xC0, program as i32, 0);
+        synth.process_midi_message(ch, 0xB0, 7, volume as i32);
+        // RPN 0 (pitch bend sensitivity), then the null RPN.
+        synth.process_midi_message(ch, 0xB0, 0x65, 0);
+        synth.process_midi_message(ch, 0xB0, 0x64, 0);
+        synth.process_midi_message(ch, 0xB0, 0x06, PITCH_BEND_RANGE as i32);
+        synth.process_midi_message(ch, 0xB0, 0x26, 0);
+        synth.process_midi_message(ch, 0xB0, 0x65, 127);
+        synth.process_midi_message(ch, 0xB0, 0x64, 127);
+    }
+}
+
+/// Plays one timeline event on `synth` (`play` false skips note-ons, for
+/// muted tracks).
+pub fn send_event(synth: &mut Synthesizer, ev: &NoteEvent, play: bool) {
+    let ch = ev.channel as i32;
+    if let Some(semitones) = ev.bend {
+        let value = (8192.0 + semitones / PITCH_BEND_RANGE * 8192.0).round().clamp(0.0, 16383.0) as i32;
+        synth.process_midi_message(ch, 0xE0, value & 0x7F, value >> 7);
+    } else if ev.velocity == 0 {
+        synth.note_off(ch, ev.key as i32);
+    } else if play {
+        synth.note_on(ch, ev.key as i32, ev.velocity as i32);
+    }
+}
 
 /// Read-only playback state published by the audio thread.
 #[derive(Debug, Default)]
@@ -183,11 +214,7 @@ impl PlayerEngine {
     fn apply_channel_setup(&mut self) {
         let Some(synth) = &mut self.synth else { return };
         synth.reset();
-        for &(channel, program, volume) in &self.channel_setup {
-            let ch = channel as i32;
-            synth.process_midi_message(ch, 0xC0, program as i32, 0);
-            synth.process_midi_message(ch, 0xB0, 7, volume as i32);
-        }
+        set_up_channels(synth, &self.channel_setup);
     }
 
     fn silence(&mut self) {
@@ -327,11 +354,8 @@ impl PlayerEngine {
                     if ev.secs >= events_until {
                         break;
                     }
-                    if ev.velocity == 0 {
-                        synth.note_off(ev.channel as i32, ev.key as i32);
-                    } else if self.track_enabled.get(ev.track as usize).copied().unwrap_or(true) {
-                        synth.note_on(ev.channel as i32, ev.key as i32, ev.velocity as i32);
-                    }
+                    let enabled = self.track_enabled.get(ev.track as usize).copied().unwrap_or(true);
+                    send_event(synth, ev, enabled);
                     self.next_event += 1;
                 }
                 synth.render(&mut self.left[..n], &mut self.right[..n]);
@@ -594,17 +618,18 @@ impl SongPlayer {
         self.with(|e| {
             if let (Some(timeline), Some(synth)) = (&e.timeline, &mut e.synth) {
                 for (track, (&now, &before)) in enabled.iter().zip(&e.track_enabled).enumerate() {
-                    let Some(&ch) = timeline.track_channels.get(track) else { continue };
-                    // Tracks can share a channel (every drum track is on 9):
-                    // only cut it when none of them still plays.
-                    let shared_still_on = timeline
-                        .track_channels
-                        .iter()
-                        .enumerate()
-                        .any(|(other, &c)| other != track && c == ch && enabled.get(other).copied().unwrap_or(true));
-                    if before && !now && !shared_still_on {
-                        // Immediately: long releases (strings, pads) would ring on for seconds.
-                        synth.note_off_all_channel(ch as i32, true);
+                    for ch in timeline.channels_of(track) {
+                        // Tracks can share a channel (every drum track is on 9):
+                        // only cut it when none of them still plays.
+                        let shared_still_on = (0..timeline.track_channels.len()).any(|other| {
+                            other != track
+                                && timeline.channels_of(other).any(|c| c == ch)
+                                && enabled.get(other).copied().unwrap_or(true)
+                        });
+                        if before && !now && !shared_still_on {
+                            // Immediately: long releases (strings, pads) would ring on for seconds.
+                            synth.note_off_all_channel(ch as i32, true);
+                        }
                     }
                 }
             }
@@ -920,5 +945,59 @@ mod tests {
         let mut buf = vec![0.0; 100];
         player.try_render(&mut buf);
         assert!(buf.iter().all(|s| *s == 0.0));
+    }
+
+    /// With a SoundFont (`GVA_SOUNDFONT=<file.sf2>`), a whole-step bend
+    /// really raises the sounding pitch by two semitones (the synth takes
+    /// the wider pitch-bend range) and leaves the main channel alone.
+    #[test]
+    fn bends_move_the_synth_pitch() {
+        use crate::shared::tab::model::{Bend, ScoreTrack, TabBeat, TabNote, TrackBar};
+        let Ok(path) = std::env::var("GVA_SOUNDFONT") else {
+            return;
+        };
+        let sf = Arc::new(SoundFont::new(&mut std::fs::File::open(path).unwrap()).unwrap());
+        let note = |bend| TabNote { string: 2, fret: 10, velocity: 100, bend, ..Default::default() };
+        let beat = |start, n| TabBeat { start, duration: 1920, value: 2, notes: vec![n], ..Default::default() };
+        let track = ScoreTrack {
+            tuning: vec![64, 59, 55, 50, 45, 40],
+            program: 27,
+            volume: 100,
+            bars: vec![TrackBar {
+                voices: vec![vec![beat(0, note(None)), beat(1920, note(Some(Bend::up(4, false))))]],
+            }],
+            ..Default::default()
+        };
+        let bar = MasterBar { numerator: 4, denominator: 4, ..Default::default() };
+        let score = Score { initial_tempo: 120.0, bars: vec![bar], tracks: vec![track], ..Default::default() };
+        let timeline = Timeline::build(&score);
+        let rate = 44_100;
+        let mut synth = Synthesizer::new(&sf, &SynthesizerSettings::new(rate)).unwrap();
+        set_up_channels(&mut synth, &timeline.channel_setup(&score));
+        let (mut l, mut r) = (vec![0f32; 64], vec![0f32; 64]);
+        let mut out = Vec::new();
+        let mut events = timeline.events.iter().peekable();
+        while out.len() < 2 * rate as usize {
+            let t = out.len() as f64 / rate as f64;
+            while let Some(e) = events.next_if(|e| e.secs <= t) {
+                send_event(&mut synth, e, true);
+            }
+            synth.render(&mut l, &mut r);
+            out.extend(l.iter().zip(&r).map(|(a, b)| (a + b) as f64 * 0.5));
+        }
+        // MIDI pitch from the first autocorrelation peak near the highest.
+        let pitch_at = |t: f64| {
+            let x = &out[(t * rate as f64) as usize..][..4096];
+            let r = |lag: usize| x[..4096 - lag].iter().zip(&x[lag..]).map(|(a, b)| a * b).sum::<f64>();
+            let lags = 40..400;
+            let best = lags.clone().map(r).fold(f64::MIN, f64::max);
+            let lag = lags.clone().find(|&k| r(k) > 0.9 * best && r(k) >= r(k - 1) && r(k) >= r(k + 1)).unwrap();
+            let (a, b, c) = (r(lag - 1), r(lag), r(lag + 1));
+            let lag = lag as f64 + 0.5 * (a - c) / (a - 2.0 * b + c);
+            69.0 + 12.0 * (rate as f64 / lag / 440.0).log2()
+        };
+        // A4 (69) plain, then bent up to B4 once the bend holds.
+        assert!((pitch_at(0.4) - 69.0).abs() < 0.2, "{}", pitch_at(0.4));
+        assert!((pitch_at(1.7) - 71.0).abs() < 0.2, "{}", pitch_at(1.7));
     }
 }
