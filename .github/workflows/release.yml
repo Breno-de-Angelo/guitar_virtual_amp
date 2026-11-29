@@ -134,15 +134,16 @@ jobs:
           for target in aarch64-apple-darwin x86_64-apple-darwin; do
             cargo build --release --locked -p guitar_desktop --bin guitar_desktop --target "$target"
           done
-          mkdir -p target/universal-apple-darwin/release
-          lipo -create -output target/universal-apple-darwin/release/guitar_desktop \
+          # Where `cargo packager --release` looks for it (it ignores --binaries-dir).
+          mkdir -p target/release
+          lipo -create -output target/release/guitar_desktop \
             target/aarch64-apple-darwin/release/guitar_desktop \
             target/x86_64-apple-darwin/release/guitar_desktop
-          lipo -info target/universal-apple-darwin/release/guitar_desktop
+          lipo -info target/release/guitar_desktop
       - name: Package (.app in a .dmg)
         run: |
-          cargo packager -p guitar_desktop --release --formats app \
-            --binaries-dir "$PWD/target/universal-apple-darwin/release" --out-dir "$PWD/dist-raw"
+          cargo packager -p guitar_desktop --release --formats app --out-dir "$PWD/dist-raw"
+          lipo -info "$(find dist-raw -path '*Contents/MacOS/guitar_desktop')"
           app=$(find dist-raw -maxdepth 1 -name '*.app' | head -n 1)
           # Ad-hoc signature over the whole bundle. Without a Developer ID the app
           # isn't notarized, but a signed bundle gets macOS's "Open Anyway" path
