@@ -364,13 +364,26 @@ Setup:
 
 Development-mode apps need a Premium owner and work for up to five users you add in the
 dashboard. Playback control needs Premium, and the Spotify app must be open on some device.
-Only playlists you own or collaborate on show their tracks (a Spotify rule). The session is in
+Only playlists you own or collaborate on show their tracks (a Spotify rule). Daily Mixes and
+artist radios don't show up at all: since November 2024 the Web API doesn't give Spotify's
+algorithmic playlists to development-mode apps. To reach their songs, start one on Spotify and
+open **▶ Fila atual** (the song playing and the next ones), or **🕘 Tocadas recentemente** (the
+last 50 songs, filterable by where they were played from). A session from before these two
+lists existed is asked to connect again, to grant the two extra permissions they need.
+
+**⚡ Transcrever todas** above a list transcribes, one after another, its songs that have no tab
+yet (needs yt-dlp). For each song it searches YouTube, takes the best-ranked video and uses the
+transcription form's options. A song whose best video is more than 10 s longer or shorter than
+on Spotify is skipped and listed at the end, to be picked by hand. The progress shows on the
+Tabs page, and each new tab is linked to its Spotify track.
+
+The session is in
 `<data dir>/guitar_virtual_amp/spotify/session.json`, readable only by your user; **Desconectar**
 deletes it, and [spotify.com/account/apps](https://www.spotify.com/account/apps) revokes access.
 
 ## Roadmap
 
-This is a personal open-source project, with no hosted service or store release planned. See
+This is a personal open-source project, with no hosted service or app-store listing planned. See
 [ROADMAP.md](ROADMAP.md): next up are a mobile-friendly UI redesign and MIDI/footswitch control,
 plus more play-along and transcription work.
 

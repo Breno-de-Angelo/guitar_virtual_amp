@@ -562,7 +562,7 @@ impl TabPlayerPanel {
         self.transcriber.start_batch(items, settings)
     }
     /// Work that must go on whatever page is open (the batch's results).
-    pub fn poll_background(&mut self, settings: &mut AppSettings) {
+    pub fn poll_batch_transcription(&mut self, settings: &mut AppSettings) {
         self.transcriber.poll_batch(settings);
     }
 

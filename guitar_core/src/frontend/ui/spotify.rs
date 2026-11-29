@@ -112,7 +112,7 @@ fn top_artists(entries: &[Entry], uri: &str, n: usize) -> Vec<String> {
         }
     }
     // Stable: ties keep their order.
-    counts.sort_by(|a, b| b.1.cmp(&a.1));
+    counts.sort_by_key(|(_, count)| std::cmp::Reverse(*count));
     counts.into_iter().take(n).map(|(name, _)| name).collect()
 }
 
@@ -639,7 +639,7 @@ impl SpotifyPanel {
             ui.separator();
             ui.vertical(|ui| {
                 ui.set_min_height(available);
-                if let Some(a) = self.tracks_ui(ui, settings, available) {
+                if let Some(a) = self.tracks_ui(ui, settings) {
                     action = Some(a);
                 }
             });
@@ -879,6 +879,33 @@ impl SpotifyPanel {
     }
 
     fn playlists_ui(&mut self, ui: &mut Ui) {
+        let special = [
+            (
+                View::Queue,
+                tr("▶ Up next", "▶ Fila atual"),
+                tr(
+                    "The song playing on Spotify and the next ones. Daily Mixes and artist radios aren't among \
+                     the playlists (Spotify doesn't give them to apps): start one on Spotify and open this.",
+                    "A música tocando no Spotify e as próximas. Daily Mix e rádios de artista não aparecem entre \
+                     as playlists (o Spotify não os libera para apps): comece um no Spotify e abra esta.",
+                ),
+            ),
+            (
+                View::Recent,
+                tr("🕘 Recently played", "🕘 Tocadas recentemente"),
+                tr(
+                    "The last 50 songs played, by where they were played from (Daily Mix, radio, playlist...).",
+                    "As últimas 50 músicas tocadas, por origem (Daily Mix, rádio, playlist...).",
+                ),
+            ),
+        ];
+        for (view, label, tip) in special {
+            let selected = self.view.as_ref() == Some(&view);
+            if ui.add(egui::Button::selectable(selected, label)).on_hover_text(tip).clicked() {
+                self.open_view(view);
+            }
+        }
+        ui.separator();
         ui.label(RichText::new("Playlists").strong());
         if self.loading_playlists {
             ui.spinner();
@@ -895,7 +922,8 @@ impl SpotifyPanel {
         egui::ScrollArea::vertical().id_salt("spotify_playlists").auto_shrink([false, false]).show(ui, |ui| {
             for playlist in &playlists {
                 let readable = user_id.is_empty() || playlist.tracks_readable_by(&user_id);
-                let selected = self.selected_playlist.as_deref() == Some(playlist.id.as_str());
+                let view = View::Playlist(playlist.id.clone());
+                let selected = self.view.as_ref() == Some(&view);
                 let count = playlist.track_count().map(|n| format!(" ({n})")).unwrap_or_default();
                 let text = RichText::new(format!("{}{count}", playlist.name));
                 let text = if readable { text } else { text.weak() };
@@ -911,61 +939,229 @@ impl SpotifyPanel {
                     )
                 };
                 if response.clicked() {
-                    self.load_tracks(playlist.id.clone());
+                    self.open_view(view);
                 }
             }
         });
+    }
+
+    /// The header of the list: name, source and filter.
+    fn tracks_header(&mut self, ui: &mut Ui, view: &View, entries: &[Entry]) {
+        ui.horizontal_wrapped(|ui| {
+            match view {
+                View::Playlist(id) => {
+                    let playlist = self.playlists.iter().flatten().find(|p| p.id == *id).cloned();
+                    if let Some(p) = playlist {
+                        if let Some(url) = pick_image(&p.images, 40) {
+                            remote_image(ui, url, Vec2::splat(28.0));
+                        }
+                        ui.label(RichText::new(&p.name).strong());
+                        if let Some(url) = &p.external_urls.spotify {
+                            link(ui, tr("Open in Spotify", "Abrir no Spotify"), url);
+                        }
+                    }
+                }
+                View::Queue => {
+                    ui.label(RichText::new(tr("Up next", "Fila atual")).strong());
+                    if let Some(first) = entries.first() {
+                        let source = self.context_label(first.context.as_deref(), entries);
+                        ui.label(RichText::new(trf!("playing from {source}", "tocando de {source}")).weak());
+                    }
+                }
+                View::Recent => {
+                    ui.label(RichText::new(tr("Recently played", "Tocadas recentemente")).strong());
+                    self.recent_source_ui(ui, entries);
+                }
+            }
+            if matches!(view, View::Queue | View::Recent)
+                && !self.loading_tracks
+                && ui.small_button("🔄").on_hover_text(tr("Refresh", "Atualizar")).clicked()
+            {
+                self.reload_view(view.clone());
+            }
+            ui.separator();
+            ui.label(tr("Filter:", "Filtrar:"));
+            ui.add(egui::TextEdit::singleline(&mut self.filter).desired_width(160.0));
+        });
+    }
+
+    /// Recently played: which source to show (all, or one Daily Mix,
+    /// radio, playlist...).
+    fn recent_source_ui(&mut self, ui: &mut Ui, entries: &[Entry]) {
+        // (source, label, songs), in order of the most recent play.
+        let mut sources: Vec<(String, String, usize)> = Vec::new();
+        let mut seen = HashSet::new();
+        for entry in entries {
+            let key = entry.context.clone().unwrap_or_default();
+            if !seen.insert((key.clone(), entry.track.id.clone())) {
+                continue;
+            }
+            match sources.iter_mut().find(|(k, _, _)| *k == key) {
+                Some((_, _, count)) => *count += 1,
+                None => {
+                    let label = self.context_label(Some(&key), entries);
+                    sources.push((key, label, 1));
+                }
+            }
+        }
+        let all = trf!("all sources ({})", "todas as origens ({})", visible_entries(entries, &View::Recent, None, "").len());
+        let selected = match &self.recent_source {
+            Some(key) => sources
+                .iter()
+                .find(|(k, _, _)| k == key)
+                .map(|(_, label, n)| format!("{label} ({n})"))
+                .unwrap_or_else(|| all.clone()),
+            None => all.clone(),
+        };
+        let before = self.recent_source.clone();
+        egui::ComboBox::from_id_salt("spotify_recent_source")
+            .selected_text(selected)
+            .width(260.0)
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut self.recent_source, None, all);
+                for (key, label, n) in sources {
+                    ui.selectable_value(&mut self.recent_source, Some(key), format!("{label} ({n})"));
+                }
+            });
+        if self.recent_source != before {
+            self.confirm_batch = false;
+        }
+    }
+
+    /// "Transcribe all" for the songs of `visible` without a tab, with its
+    /// confirmation.
+    fn batch_row(&mut self, ui: &mut Ui, visible: &[Entry], settings: &AppSettings) -> Option<SpotifyAction> {
+        let mut seen = HashSet::new();
+        let mut pending: Vec<&Track> = Vec::new();
+        for entry in visible {
+            let track = &entry.track;
+            if track.id.is_some() && seen.insert(track.id.clone()) && self.tab_for(track, settings).is_none() {
+                pending.push(track);
+            }
+        }
+        let ytdlp = *self.ytdlp.get_or_insert_with(|| youtube::find_ytdlp().is_some());
+        let mut action = None;
+        ui.horizontal_wrapped(|ui| {
+            if self.confirm_batch && !pending.is_empty() {
+                ui.label(
+                    RichText::new(trf!(
+                        "Transcribe the {} songs without a tab?",
+                        "Transcrever as {} músicas sem tab?",
+                        pending.len()
+                    ))
+                    .strong(),
+                );
+                if ui.button(RichText::new(tr("Start", "Começar")).strong()).clicked() {
+                    action = Some(SpotifyAction::TranscribeAll(pending.iter().filter_map(|t| batch_item(t)).collect()));
+                    self.confirm_batch = false;
+                }
+                if ui.button(tr("Cancel", "Cancelar")).clicked() {
+                    self.confirm_batch = false;
+                }
+                return;
+            }
+            self.confirm_batch = false;
+            let button = ui
+                .add_enabled(
+                    ytdlp && !pending.is_empty(),
+                    egui::Button::new(trf!("⚡ Transcribe all ({})", "⚡ Transcrever todas ({})", pending.len())),
+                )
+                .on_hover_text(tr(
+                    "Transcribes, one after another, the songs of this list that have no tab yet",
+                    "Transcreve, uma depois da outra, as músicas desta lista que ainda não têm tab",
+                ))
+                .on_disabled_hover_text(if ytdlp {
+                    tr("Every song in this list already has a tab.", "Todas as músicas desta lista já têm tab.")
+                } else {
+                    tr(
+                        "Transcribing from YouTube needs yt-dlp: run scripts/install_ytdlp.sh",
+                        "Transcrever do YouTube precisa do yt-dlp: rode scripts/install_ytdlp.sh",
+                    )
+                });
+            if button.clicked() {
+                self.confirm_batch = true;
+            }
+        });
+        if self.confirm_batch {
+            ui.label(
+                RichText::new(tr(
+                    "For each song, the app searches YouTube and transcribes the most likely video with the \
+                     transcription form's options, one at a time (a few minutes each). Songs whose video is \
+                     longer or shorter than on Spotify are skipped and listed at the end, to be picked by hand. \
+                     YouTube's terms only allow downloading with permission from YouTube and the rights \
+                     holders: use it for personal study.",
+                    "Para cada música, o app busca no YouTube e transcreve o vídeo mais provável com as opções \
+                     do formulário de transcrição, uma de cada vez (alguns minutos cada). As músicas cujo vídeo \
+                     é mais longo ou mais curto que no Spotify são puladas e listadas no fim, para escolher à \
+                     mão. Os termos do YouTube só permitem baixar com autorização dele e dos donos dos \
+                     direitos: use para estudo pessoal.",
+                ))
+                .small()
+                .weak(),
+            );
+        }
+        action
     }
 
     fn tracks_ui(
         &mut self,
         ui: &mut Ui,
         settings: &mut AppSettings,
-        height: f32,
     ) -> Option<SpotifyAction> {
         let mut action = None;
-        let Some(playlist_id) = self.selected_playlist.clone() else {
+        let Some(view) = self.view.clone() else {
             ui.label(RichText::new(tr("Choose a playlist.", "Escolha uma playlist.")).weak());
             return None;
         };
-        let playlist = self
-            .playlists
+        if matches!(view, View::Queue | View::Recent) && self.client.as_ref().is_some_and(SpotifyClient::lacks_scopes) {
+            self.reconnect_ui(ui);
+            return None;
+        }
+        let entries: Vec<Entry> = self
+            .tracks
             .as_ref()
-            .and_then(|l| l.iter().find(|p| p.id == playlist_id))
-            .cloned();
-        ui.horizontal_wrapped(|ui| {
-            if let Some(p) = &playlist {
-                if let Some(url) = pick_image(&p.images, 40) {
-                    remote_image(ui, url, Vec2::splat(28.0));
-                }
-                ui.label(RichText::new(&p.name).strong());
-                if let Some(url) = &p.external_urls.spotify {
-                    link(ui, tr("Open in Spotify", "Abrir no Spotify"), url);
-                }
-            }
-            ui.separator();
-            ui.label(tr("Filter:", "Filtrar:"));
-            ui.add(egui::TextEdit::singleline(&mut self.filter).desired_width(160.0));
-        });
+            .filter(|(v, _)| *v == view)
+            .map(|(_, entries)| entries.clone())
+            .unwrap_or_default();
+        self.tracks_header(ui, &view, &entries);
         if self.loading_tracks {
             ui.spinner();
             return None;
         }
-        let (_, tracks) = self.tracks.clone()?;
-        let filter = self.filter.to_lowercase();
-        let visible: Vec<&Track> = tracks
-            .iter()
-            .filter(|t| {
-                filter.is_empty()
-                    || t.name.to_lowercase().contains(&filter)
-                    || t.artists_label().to_lowercase().contains(&filter)
-            })
-            .collect();
+        self.tracks.as_ref()?;
+        let visible = visible_entries(&entries, &view, self.recent_source.as_deref(), &self.filter);
         if visible.is_empty() {
-            ui.label(RichText::new(tr("No songs.", "Nenhuma música.")).weak());
+            let text = match view {
+                View::Queue if self.filter.is_empty() => tr(
+                    "Nothing playing. Start a Daily Mix, an artist radio or any playlist on Spotify: \
+                     its next songs show up here.",
+                    "Nada tocando. Comece um Daily Mix, uma rádio de artista ou qualquer playlist no Spotify: \
+                     as próximas músicas aparecem aqui.",
+                ),
+                _ => tr("No songs.", "Nenhuma música."),
+            };
+            ui.label(RichText::new(text).weak());
             return None;
         }
-        let context_uri = playlist.map(|p| p.uri);
+        if let Some(a) = self.batch_row(ui, &visible, settings) {
+            action = Some(a);
+        }
+        // With every source shown, each recently played song says where it
+        // was played from.
+        let sources: HashMap<String, String> = if view == View::Recent && self.recent_source.is_none() {
+            visible
+                .iter()
+                .filter_map(|e| e.context.clone())
+                .collect::<HashSet<_>>()
+                .into_iter()
+                .map(|uri| {
+                    let label = self.context_label(Some(&uri), &entries);
+                    (uri, label)
+                })
+                .collect()
+        } else {
+            HashMap::new()
+        };
         let playing_id = self
             .playback
             .as_ref()
@@ -974,13 +1170,14 @@ impl SpotifyPanel {
         egui::ScrollArea::vertical()
             .id_salt("spotify_tracks")
             .auto_shrink([false, false])
-            .max_height((height - 32.0).max(120.0))
+            .max_height((ui.available_height() - 8.0).max(120.0))
             .show_rows(ui, ROW_HEIGHT, visible.len(), |ui, range| {
-                for track in &visible[range] {
+                for entry in &visible[range] {
+                    let track = &entry.track;
                     ui.horizontal(|ui| {
                         ui.set_height(ROW_HEIGHT - 4.0);
                         if ui.button("▶").on_hover_text(tr("Play on Spotify", "Tocar no Spotify")).clicked() {
-                            let context = context_uri.clone();
+                            let context = entry.context.clone();
                             let uri = track.uri.clone();
                             self.command(move |c| c.play_track(context.as_deref(), &uri));
                         }
@@ -994,17 +1191,13 @@ impl SpotifyPanel {
                         } else {
                             title.strong()
                         };
+                        let mut details = format!("{} · {}", track.artists_label(), format_ms(track.duration_ms));
+                        if let Some(source) = entry.context.as_ref().and_then(|uri| sources.get(uri)) {
+                            details.push_str(&format!(" · {source}"));
+                        }
                         ui.vertical(|ui| {
                             ui.label(title);
-                            ui.label(
-                                RichText::new(format!(
-                                    "{} · {}",
-                                    track.artists_label(),
-                                    format_ms(track.duration_ms)
-                                ))
-                                .small()
-                                .weak(),
-                            );
+                            ui.label(RichText::new(details).small().weak());
                         });
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if let Some(a) = self.track_tab_controls(ui, track, settings) {
@@ -1201,6 +1394,122 @@ mod tests {
             panel.tab_for(&track, &settings),
             Some((PathBuf::from("/mine.gp"), true))
         );
+    }
+
+    fn entry(id: &str, artists: &[&str], context: Option<&str>) -> Entry {
+        Entry {
+            track: Track {
+                id: Some(id.into()),
+                name: format!("Song {id}"),
+                uri: format!("spotify:track:{id}"),
+                artists: artists.iter().map(|a| Artist { name: (*a).into() }).collect(),
+                kind: "track".into(),
+                ..Default::default()
+            },
+            context: context.map(str::to_string),
+        }
+    }
+
+    const MIX: &str = "spotify:playlist:37i9dQZF1E39vTG3GurFPW";
+
+    #[test]
+    fn a_daily_mix_is_named_after_its_artists() {
+        let entries = vec![
+            entry("a", &["Titãs"], Some(MIX)),
+            entry("b", &["Legião Urbana"], Some(MIX)),
+            entry("c", &["Legião Urbana", "Herbert Vianna"], Some(MIX)),
+            entry("d", &["Someone Else"], None),
+        ];
+        assert_eq!(top_artists(&entries, MIX, 2), ["Legião Urbana", "Titãs"]);
+        let mut panel = SpotifyPanel { client: None, ..SpotifyPanel::new() };
+        let label = panel.context_label(Some(MIX), &entries);
+        assert!(label.contains("Legião Urbana, Titãs, Herbert Vianna"), "{label}");
+        // A name Spotify gave wins, and the user's own playlists are named.
+        panel.context_names.insert(MIX.into(), Some("Daily Mix 2".into()));
+        assert_eq!(panel.context_label(Some(MIX), &entries), "Daily Mix 2");
+        panel.playlists = Some(vec![Playlist { id: "p".into(), name: "Treino".into(), uri: "spotify:playlist:p".into(), ..Default::default() }]);
+        assert_eq!(panel.context_label(Some("spotify:playlist:p"), &entries), "Treino");
+        assert_ne!(panel.context_label(None, &entries), "");
+    }
+
+    #[test]
+    fn recently_played_shows_each_song_once_per_source() {
+        let entries = vec![
+            entry("a", &["X"], Some(MIX)),
+            entry("b", &["Y"], None),
+            entry("a", &["X"], Some(MIX)),
+            entry("c", &["Z"], Some(MIX)),
+        ];
+        let ids = |v: Vec<Entry>| v.into_iter().map(|e| e.track.id.unwrap()).collect::<Vec<_>>();
+        assert_eq!(ids(visible_entries(&entries, &View::Recent, None, "")), ["a", "b", "c"]);
+        assert_eq!(ids(visible_entries(&entries, &View::Recent, Some(MIX), "")), ["a", "c"]);
+        assert_eq!(ids(visible_entries(&entries, &View::Recent, Some(""), "")), ["b"]);
+        assert_eq!(ids(visible_entries(&entries, &View::Recent, None, "song c")), ["c"]);
+        // Playlists list every entry, repeats included.
+        assert_eq!(visible_entries(&entries, &View::Playlist("p".into()), None, "").len(), 4);
+    }
+
+    #[test]
+    fn transcribe_all_offers_only_the_songs_without_a_tab() {
+        let mut panel = SpotifyPanel { client: None, ytdlp: Some(true), ..SpotifyPanel::new() };
+        let mut settings = AppSettings::default();
+        settings.spotify_tab_links.insert("a".into(), PathBuf::from("/tabs/a.gp"));
+        let entries = vec![entry("a", &["X"], None), entry("b", &["Y"], None), entry("b", &["Y"], None)];
+        panel.confirm_batch = true;
+        let ctx = egui::Context::default();
+        let mut action = None;
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                action = panel.batch_row(ui, &entries, &settings);
+            });
+        });
+        assert!(action.is_none());
+        assert!(panel.confirm_batch, "still waiting for the user");
+        let pending: Vec<&Track> = entries
+            .iter()
+            .map(|e| &e.track)
+            .filter(|t| panel.tab_for(t, &settings).is_none())
+            .collect();
+        assert_eq!(pending.len(), 2);
+        let item = batch_item(pending[0]).unwrap();
+        assert_eq!((item.title.as_str(), item.artist.as_str()), ("Song b", "Y"));
+        assert_eq!(item.spotify_track_id.as_deref(), Some("b"));
+    }
+
+    #[test]
+    fn old_sessions_get_a_reconnect_prompt_for_the_queue() {
+        let session = crate::tone3000::client::Session {
+            access_token: "a".into(),
+            refresh_token: "r".into(),
+            expires_at: u64::MAX,
+            scope: None,
+        };
+        let client = SpotifyClient::with_session("id".into(), 0, Some(session), None);
+        assert!(client.lacks_scopes());
+        let mut settings = AppSettings::default();
+        let mut panel = SpotifyPanel {
+            client: Some(client),
+            // Already loaded, and no library scan: no threads, no network.
+            started: true,
+            library_dirs: settings.tab_library_dir.iter().cloned().chain(repository_dir(&settings)).collect(),
+            ..SpotifyPanel::new()
+        };
+        panel.view = Some(View::Queue);
+        panel.reload_view(View::Queue);
+        assert!(!panel.loading_tracks, "no request without the permission");
+        render(&mut panel, &mut settings);
+        // With the permissions, the songs and their sources are listed.
+        let session = crate::tone3000::client::Session {
+            access_token: "a".into(),
+            refresh_token: "r".into(),
+            expires_at: u64::MAX,
+            scope: Some(spotify::SCOPES.join(" ")),
+        };
+        panel.client = Some(SpotifyClient::with_session("id".into(), 0, Some(session), None));
+        panel.view = Some(View::Recent);
+        panel.tracks = Some((View::Recent, vec![entry("a", &["X"], Some(MIX)), entry("b", &["Y"], None)]));
+        render(&mut panel, &mut settings);
+        assert!(panel.message.is_none());
     }
 
     #[test]

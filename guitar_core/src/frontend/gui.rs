@@ -1098,7 +1098,7 @@ impl eframe::App for AudioApp {
         }
         // Tab practice mode needs every sample, not just the display window.
         self.tab_panel.feed_input(&fresh, self.devices.configured_latency_secs);
-        self.tab_panel.poll_background(&mut self.settings);
+        self.tab_panel.poll_batch_transcription(&mut self.settings);
         self.received_total += fresh.len() as u64;
         self.latency_probe.feed(&fresh, &self.controls);
         self.devices.poll();

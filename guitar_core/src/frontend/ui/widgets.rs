@@ -486,9 +486,11 @@ mod tests {
         // 10 frames × 4 points on the integer knob is one 40-point notch: one step.
         assert_eq!(taps, 5);
         assert_eq!(offset, 0.0);
-        let (value, taps, _) = scroll_over_knobs(-4.0, 20);
+        // Wheel down would scroll the page if the knobs didn't take it.
+        let (value, taps, offset) = scroll_over_knobs(-4.0, 20);
         assert!(value < 5.0);
         assert_eq!(taps, 3);
+        assert_eq!(offset, 0.0);
     }
 
     #[test]
