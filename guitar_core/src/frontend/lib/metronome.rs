@@ -34,7 +34,11 @@ impl Metronome {
     /// Records a tap and, once at least two taps are within `TAP_TIMEOUT` of
     /// each other, updates `bpm` to the average interval between them.
     pub fn tap(&mut self) {
-        let now = Instant::now();
+        self.tap_at(Instant::now());
+    }
+
+    /// [`Metronome::tap`] at a given time (tests use it to avoid sleeping).
+    fn tap_at(&mut self, now: Instant) {
         self.tap_times
             .retain(|t| now.duration_since(*t) < TAP_TIMEOUT);
         self.tap_times.push(now);
@@ -64,16 +68,16 @@ impl Metronome {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::thread::sleep;
 
     #[test]
     fn tap_tempo_computes_bpm_from_interval() {
         let mut metronome = Metronome::new();
-        metronome.tap();
-        sleep(Duration::from_millis(500));
-        metronome.tap();
+        // Explicit times: a real sleep overran on a busy macOS CI runner.
+        let start = Instant::now();
+        metronome.tap_at(start);
+        metronome.tap_at(start + Duration::from_millis(500));
 
-        // ~500ms between taps -> ~120 BPM.
+        // 500ms between taps -> 120 BPM.
         assert!(
             (metronome.bpm - 120.0).abs() < 10.0,
             "expected ~120 BPM, got {}",
