@@ -608,7 +608,6 @@ impl TranscribePanel {
             guitar: self.guitar,
             bass: self.bass,
             others: self.others && self.separate && self.separator.is_some(),
-            split_parts: settings.transcription_split_parts && self.separate && self.separator.is_some(),
             output_dir,
             spotify_track_id: self.spotify_track_id.clone(),
             youtube_video_id: None,
@@ -747,19 +746,9 @@ impl TranscribePanel {
                 ui.add_enabled_ui(self.separate && self.separator.is_some(), |ui| {
                     ui.checkbox(&mut self.others, tr("Keys, strings and vocals", "Teclados, cordas e voz"))
                         .on_hover_text(tr(
-                            "Tracks for the separated piano, other instruments and vocal melody, when the song has them. Needs separation.",
-                            "Faixas para o piano, outros instrumentos e a melodia da voz separados, quando a música tem. Precisa da separação.",
+                            "Tracks for the separated piano, other instruments and vocal melody, when the song has them. With scripts/install_lead_backing_vocals.sh, backing vocals get a track of their own when the song has them. Needs separation.",
+                            "Faixas para o piano, outros instrumentos e a melodia da voz separados, quando a música tem. Com scripts/install_lead_backing_vocals.sh, as vozes de apoio ganham uma faixa própria quando a música tem. Precisa da separação.",
                         ));
-                    if ui
-                        .checkbox(&mut settings.transcription_split_parts, tr("Split doubled parts", "Dividir partes dobradas"))
-                        .on_hover_text(tr(
-                            "Rhythm guitars in different spots of the stereo mix become Guitarra base 1, 2... and the vocals Voz 1 (lead) and Voz 2 (backing, with scripts/install_lead_backing_vocals.sh). On songs with one rhythm guitar it can add a wrong track.",
-                            "Guitarras base em lugares diferentes do estéreo viram Guitarra base 1, 2... e a voz vira Voz 1 (principal) e Voz 2 (apoio, com scripts/install_lead_backing_vocals.sh). Em músicas com uma só guitarra base pode criar uma faixa errada.",
-                        ))
-                        .changed()
-                    {
-                        crate::shared::settings::save_settings(settings);
-                    }
                 });
                 ui.separator();
                 let label = match &self.separator {

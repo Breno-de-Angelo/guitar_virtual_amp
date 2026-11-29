@@ -346,9 +346,10 @@ apps: Premium owner, 5 allow-listed users, `GET /search` capped at 10 results.
   local use only, `scripts/install_lead_rhythm.sh`) now takes the solo out of the guitar stem
   (MoisesDB, 111 songs with 2+ guitars, held-out half, Python mirror of the pipeline: F1 per
   guitar 0.34 -> 0.42, right number of tracks 35% -> 69%; "So Far Away" against an aligned
-  6-guitar reference tab: solo F1 0.09 -> 0.40, all guitars 0.32 -> 0.56). "Split doubled
-  parts" (opt-in) pan-splits the rhythm stem and splits lead/backing vocals; on So Far Away
-  it gives Guitarra base 1/2 and Voz 1/2 (not yet measured against the reference tab). Still
+  6-guitar reference tab: solo F1 0.09 -> 0.40, all guitars 0.32 -> 0.56). The "Split doubled
+  parts" option is gone: the rhythm stem is never pan-split (right guitar count 33% vs 57% on
+  222 MoisesDB songs; no feature found that tells when it helps) and lead/backing vocals are
+  split whenever the model is installed, kept at 6% backing power (82-83% right). Still
   open: two rhythm guitars playing different parts in the same spot stay one track, deciding
   per song when the rhythm pan split helps, acoustic vs electric (MDX "acoustic/electric
   guitar" models exist, unmeasured), and licensed checkpoints before anything ships.

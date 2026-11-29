@@ -74,12 +74,6 @@ pub struct Request {
     /// Also make tracks of the separator's piano, other and vocals stems
     /// when they hold a part ([`others`]; needs separation).
     pub others: bool,
-    /// More tracks from doubled parts: the rhythm guitar split by stereo
-    /// position (Guitarra base 1, 2...) and the vocals into lead and
-    /// backing (Voz 1, 2; needs the lead/backing vocals model). Off by
-    /// default: on most songs the rhythm split adds a wrong track (see
-    /// [`transcribe_guitars`]).
-    pub split_parts: bool,
     /// Tab repository folder.
     pub output_dir: PathBuf,
     pub spotify_track_id: Option<String>,
@@ -574,8 +568,13 @@ struct OtherPart {
 }
 
 /// The backing vocals need this share of the vocal stem's power to be a
-/// track of their own.
-const MIN_BACKING_SHARE: f64 = 0.03;
+/// track of their own. The lead vocal the model misses lands in the
+/// backing half, so a song without backing vocals still has some there
+/// (Sultans of Swing: 0.047). On 218 MoisesDB windows with vocals (backing
+/// vocals = 10% of the isolated vocal tracks' power), 0.06 got 83% / 82%
+/// of the songs right on the held-out halves, against 77% at 0.03 and 59%
+/// for never splitting.
+const MIN_BACKING_SHARE: f64 = 0.06;
 
 /// The vocal stem at `vocals` split by the lead/backing model: `(lead,
 /// backing)` mid signals, or `None` when the backing vocals are too quiet
@@ -691,13 +690,15 @@ fn part_progress<'a>(
 /// added a wrong extra track to a third of the songs for no gain in
 /// per-guitar F1 (held-out half, Python mirror: rhythm + lead 0.417, with
 /// the rhythm pan split 0.426, pan split alone 0.337; right number of
-/// tracks 69% / 48% / 35%).
-#[allow(clippy::too_many_arguments)]
+/// tracks 69% / 48% / 35%). On all 222 MoisesDB windows (108 with one
+/// guitar), splitting the rhythm stem by pan gave the right number of
+/// guitar tracks in 33% of the songs against 57% without it, and no
+/// per-song feature tried (pan shares, note agreement, onset or spectral
+/// correlation between the parts) told when the split would help.
 fn transcribe_guitars(
     audio: &Mono,
     stereo_stem: Option<&crate::backend::audio_file::DecodedStereo>,
     lead: Option<&LeadSplit>,
-    split_rhythm: bool,
     engine: &Engine,
     separating: bool,
     progress: &mut dyn FnMut(Progress),
@@ -709,10 +710,7 @@ fn transcribe_guitars(
     let rhythm = mid(&split.rhythm);
     let mut parts = {
         let mut sub = part_progress(progress, separating, 0, 2);
-        // `split_rhythm`: one part per stereo position, for songs with
-        // several rhythm guitars (Request::split_parts).
-        let stereo = split_rhythm.then_some(&split.rhythm);
-        transcribe_pan_parts(&rhythm, stereo, engine, separating, &mut sub, cancel)?
+        transcribe_pan_parts(&rhythm, None, engine, separating, &mut sub, cancel)?
     };
     let lead_audio = mid(&split.lead);
     let power = |x: &[f32]| x.iter().map(|v| (*v as f64).powi(2)).sum::<f64>() / x.len().max(1) as f64;
@@ -1114,7 +1112,7 @@ pub fn run(
     let lead_model = (separator.is_some() && request.guitar && split_enabled())
         .then(separation::find_lead_rhythm)
         .flatten();
-    let vocal_model = (separator.is_some() && request.others && request.split_parts)
+    let vocal_model = (separator.is_some() && request.others)
         .then(separation::find_backing_vocals)
         .flatten();
     let (guitar_stem, guitar_stereo, lead_split, bass_stem, drums_audio, other_stems, separation_name) = match &separator {
@@ -1205,7 +1203,8 @@ pub fn run(
             } else {
                 Vec::new()
             };
-            // Lead and backing vocals (Request::split_parts).
+            // Lead and backing vocals, when the model is installed
+            // (`MIN_BACKING_SHARE` decides whether there are backing vocals).
             let mut vocals_split = false;
             if let Some(model) = &vocal_model
                 && let Some(k) = others.iter().position(|p| p.stem == others::OtherStem::Vocals)
@@ -1255,7 +1254,6 @@ pub fn run(
             audio,
             guitar_stereo.as_ref(),
             lead_split.as_ref(),
-            request.split_parts,
             &guitar_engine,
             separating,
             progress,
@@ -1746,7 +1744,6 @@ mod tests {
             guitar: true,
             bass: false,
             others: false,
-            split_parts: false,
             output_dir: dir.join("repo"),
             spotify_track_id: Some("abc".into()),
             youtube_video_id: None,

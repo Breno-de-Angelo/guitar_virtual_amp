@@ -1,8 +1,8 @@
 #!/usr/bin/env sh
-# Installs the lead/backing vocals separator, used when a transcription
-# splits doubled parts ("Split doubled parts" in the Transcribe form,
-# --split-parts in the CLI): it splits the vocal stem into the lead vocal
-# (Voz 1) and the backing vocals (Voz 2).
+# Installs the lead/backing vocals separator: transcriptions then split the
+# vocal stem into the lead vocal (Voz 1) and the backing vocals (Voz 2),
+# when the song has backing vocals (MIN_BACKING_SHARE in
+# guitar_core/src/transcribe/mod.rs).
 #   <data dir>/guitar_virtual_amp/tools/models/lead_backing_vocals/  checkpoint (~910 MB)
 # (Linux: ~/.local/share/..., macOS: ~/Library/Application Support/...).
 #
