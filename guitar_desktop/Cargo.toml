@@ -59,6 +59,7 @@ icons = [
     "../packaging/icons/512x512.png",
     "../packaging/icons/1024x1024.png",
     "../packaging/icons/icon.ico",
+    "../packaging/icons/icon.icns",
 ]
 
 [package.metadata.packager.deb]

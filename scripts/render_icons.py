@@ -9,6 +9,7 @@ Writes, from the repository root:
   packaging/icons/icon.svg                 the master drawing (rounded, transparent corners)
   packaging/icons/<n>x<n>.png              32 ... 1024, for the window, .deb, AppImage, .app
   packaging/icons/icon.ico                 Windows exe and installer
+  packaging/icons/icon.icns                macOS app bundle
   packaging/android/res/mipmap-*/ic_launcher.png
   site/assets/img/icon.svg, favicon-32.png, apple-touch-icon.png, icon-512.png
 
@@ -119,6 +120,9 @@ def main():
         Image.open(icons / "256x256.png").save(
             icons / "icon.ico", sizes=[(16, 16), (24, 24), (32, 32), (48, 48), (64, 64), (128, 128), (256, 256)]
         )
+        # macOS: a ready .icns, which cargo-packager uses as-is (its own
+        # builder rejects sizes that have no 1x ICNS slot, like 64 and 1024).
+        Image.open(icons / "1024x1024.png").save(icons / "icon.icns")
         # Android launcher icons (legacy, square with rounded corners).
         for density, px in (("mdpi", 48), ("hdpi", 72), ("xhdpi", 96), ("xxhdpi", 144), ("xxxhdpi", 192)):
             out = ROOT / f"packaging/android/res/mipmap-{density}"

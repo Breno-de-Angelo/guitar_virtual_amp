@@ -76,7 +76,8 @@ jobs:
           # linuxdeploy is itself an AppImage; the runner has no FUSE.
           APPIMAGE_EXTRACT_AND_RUN: "1"
         run: |
-          cargo packager -p guitar_desktop --release --formats deb,appimage --out-dir dist-raw
+          # Absolute paths: relative ones are taken from guitar_desktop/.
+          cargo packager -p guitar_desktop --release --formats deb,appimage --out-dir "$PWD/dist-raw"
           mkdir dist
           mv dist-raw/*.deb "dist/$PRODUCT-linux-amd64.deb"
           mv dist-raw/*.AppImage "dist/$PRODUCT-linux-x86_64.AppImage"
@@ -103,7 +104,7 @@ jobs:
       - name: Package (NSIS installer)
         shell: bash
         run: |
-          cargo packager -p guitar_desktop --release --formats nsis --out-dir dist-raw
+          cargo packager -p guitar_desktop --release --formats nsis --out-dir "$PWD/dist-raw"
           mkdir dist
           mv dist-raw/*-setup.exe "dist/$PRODUCT-windows-x64-setup.exe"
           ls -l dist
@@ -141,7 +142,7 @@ jobs:
       - name: Package (.app in a .dmg)
         run: |
           cargo packager -p guitar_desktop --release --formats app \
-            --binaries-dir target/universal-apple-darwin/release --out-dir dist-raw
+            --binaries-dir "$PWD/target/universal-apple-darwin/release" --out-dir "$PWD/dist-raw"
           app=$(find dist-raw -maxdepth 1 -name '*.app' | head -n 1)
           # Ad-hoc signature over the whole bundle. Without a Developer ID the app
           # isn't notarized, but a signed bundle gets macOS's "Open Anyway" path
