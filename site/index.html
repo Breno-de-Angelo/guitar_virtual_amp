@@ -187,6 +187,19 @@
           <h2 id="screens-title" data-i18n="screensTitle">See it before you install it</h2>
           <p class="lead" data-i18n="screensLead">Real screens of the app, in the theme your system uses.</p>
         </div>
+        <figure class="tour" id="tour">
+          <div class="window">
+            <!-- Music and on-screen titles only, no speech. -->
+            <video controls preload="none" playsinline width="1920" height="1080"
+              poster="assets/video/tour-poster.webp"
+              aria-label="70-second tour: the tuner, the pedalboard, presets, a NAM capture, the analyzer, practice mode and the phone layout"
+              data-i18n-attr="aria-label:tourLabel">
+              <source src="assets/video/tour.mp4" type="video/mp4">
+            </video>
+          </div>
+          <figcaption data-i18n="tourCaption">A 70-second tour, with the app's own sound: a real guitar recording through its pedals.</figcaption>
+        </figure>
+
         <div class="segmented" role="tablist" aria-label="Screenshots" data-i18n-attr="aria-label:navScreens" id="gallery-tabs">
           <button type="button" role="tab" id="tab-tabs" aria-controls="shot-tabs" aria-selected="true" data-i18n="sTabs">Tabs</button>
           <button type="button" role="tab" id="tab-tuner" aria-controls="shot-tuner" aria-selected="false" tabindex="-1" data-i18n="sTuner">Tuner</button>

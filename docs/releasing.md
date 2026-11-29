@@ -107,6 +107,12 @@ the version and file sizes; without the API (rate limit, no JavaScript) the link
   ```
   The tab shot needs a SoundFont (`GVA_SNAPSHOT_SOUNDFONT`, default
   `~/.cache/gva_promo/GeneralUser-GS.sf2`) and uses an original tune written by the tool.
+- Tour video (`site/assets/video/`, also linked from the README): render it with
+  `cd tools/promo_video && cargo run`, then
+  `ffmpeg -i out/guitar_virtual_amp.mp4 -c copy -movflags +faststart ../../site/assets/video/tour.mp4`
+  (faststart lets the browser play it while it downloads). The poster is
+  `site/assets/video/tour-poster.webp`, and `docs/tour.png` is the same frame with a play button
+  for the README.
 - Icons: `python3 scripts/render_icons.py` (needs `cargo install resvg` and Pillow) redraws
   the app icon and writes every size for the packages, the Android launcher and the site.
 - Preview locally: `python3 -m http.server -d site 8000` (the 404 page's links assume the

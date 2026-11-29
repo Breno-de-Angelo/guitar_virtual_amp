@@ -636,6 +636,23 @@ section {
   margin: 0;
 }
 
+.tour {
+  margin: 0 0 var(--xxl);
+}
+
+.tour video {
+  display: block;
+  width: 100%;
+  height: auto;
+  background: #000;
+}
+
+.tour figcaption {
+  margin-top: var(--m);
+  color: var(--text-dim);
+  font-size: 15px;
+}
+
 .gallery-panel[hidden] {
   display: none;
 }

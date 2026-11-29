@@ -356,7 +356,7 @@ apps: Premium owner, 5 allow-listed users, `GET /search` capped at 10 results.
 - YouTube as audio source (built: `transcribe/youtube.rs`): search or link, ranked
   preselection (duration from Spotify), download with yt-dlp into a private cache, then the
   same pipeline. YouTube's ToS forbid downloading without permission from YouTube and the
-  rights holders: it is for personal use, and the README tells users to download only content
+  rights holders: it is for personal use, and docs/transcription.md tells users to download only content
   they have the right to.
 
 ### Future work on transcription

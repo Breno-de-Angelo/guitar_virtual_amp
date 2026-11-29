@@ -53,6 +53,9 @@ window.GVA_I18N = {
       "Escolha os dispositivos de áudio e o buffer, meça a latência real, mapeie footswitches e pedais de expressão MIDI, e use em português ou inglês, no tema escuro ou claro.",
     screensTitle: "Veja antes de instalar",
     screensLead: "Telas reais do app, no tema que o seu sistema usa.",
+    tourLabel:
+      "Tour de 70 segundos: o afinador, a pedaleira, presets, uma captura NAM, o analisador, o modo prática e o layout de celular",
+    tourCaption: "Um tour de 70 segundos com o som do próprio app: uma guitarra gravada de verdade passando pelos pedais dele.",
     sTabs: "Tablaturas",
     sTuner: "Afinador",
     sPresets: "Presets",
