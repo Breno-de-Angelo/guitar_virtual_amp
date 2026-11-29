@@ -145,10 +145,12 @@ became a personal open-source project; don't plan or dispatch work for them:
 - **Social preset sharing** (old Phase 5): backend service, accounts, community browse/upload
   pages, ratings, comments and moderation. Presets are shared as files through the existing
   import/export.
-- **Launch readiness** (old Phase 6): installers and notarization, a Google Play listing,
-  crash reporting/telemetry, a marketing site and an iOS port. The app is built from source
-  (see README). If APKs are ever published, sign them with a key kept outside the repo, never
-  the debug keystore checked into `guitar_android/Cargo.toml`.
+- **Launch readiness** (old Phase 6), partly: installers (Windows NSIS, macOS universal DMG,
+  Linux AppImage/.deb, Android APK) are built and published by `.github/workflows/release.yml`
+  on every version tag, and `site/` is the download page on GitHub Pages (see
+  `docs/releasing.md`). Still out of scope: paid code signing and notarization, a Google Play
+  listing, crash reporting/telemetry and an iOS port. APKs are signed with the release key in
+  the repository secrets, never the debug keystore named in `guitar_android/Cargo.toml`.
 
 ---
 

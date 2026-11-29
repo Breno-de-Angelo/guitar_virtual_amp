@@ -1,0 +1,3 @@
+User-agent: *
+Allow: /
+Sitemap: https://breno-de-angelo.github.io/guitar_virtual_amp/sitemap.xml

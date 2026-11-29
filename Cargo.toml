@@ -5,6 +5,12 @@ members = [
     "guitar_desktop",
     "guitar_android",
 ]
+# One version for every crate and every package (desktop installers, APK).
+# Bump it with scripts/release.sh, never by hand: see docs/releasing.md.
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
 
 # The transcription model (tract) is unusably slow unoptimized; optimize it
 # even in dev builds so `cargo run` transcribes in seconds, not minutes.

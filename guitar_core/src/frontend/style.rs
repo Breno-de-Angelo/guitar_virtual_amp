@@ -90,7 +90,9 @@ impl Palette {
     pub fn light() -> Self {
         Self {
             dark: false,
-            accent: Color32::from_rgb(205, 110, 0),
+            // Dark enough for 4.5:1 against the background and cards, and
+            // for white text on it (WCAG AA), like the download page needs.
+            accent: Color32::from_rgb(168, 90, 0),
             on_accent: Color32::WHITE,
             ok: Color32::from_rgb(20, 140, 50),
             warn: Color32::from_rgb(170, 120, 0),
@@ -322,6 +324,49 @@ mod tests {
             assert!((fill - gray(palette.background)).abs() >= 10, "dark: {}", palette.dark);
             assert!((fill - gray(palette.card)).abs() >= 10, "dark: {}", palette.dark);
             assert_eq!(v.widgets.inactive.bg_stroke, Stroke::new(1.0_f32, palette.card_stroke));
+        }
+    }
+
+    /// The download page (`site/assets/css/site.css`) copies these colors,
+    /// so the site and the app look the same; this keeps them in step.
+    #[test]
+    fn site_colors_match_the_palette() {
+        let css = include_str!("../../../site/assets/css/site.css");
+        let (dark, light) = css.split_once("@media (prefers-color-scheme: light)").expect("a light block in site.css");
+        let hex = |c: Color32| format!("#{:02x}{:02x}{:02x}", c.r(), c.g(), c.b());
+        let var = |block: &str, name: &str| -> String {
+            let key = format!("--{name}: ");
+            let start = block.find(&key).unwrap_or_else(|| panic!("--{name} missing in site.css")) + key.len();
+            block[start..].split(';').next().unwrap_or_default().trim().to_lowercase()
+        };
+        for (block, p) in [(dark, Palette::dark()), (light, Palette::light())] {
+            for (name, color) in [
+                ("accent", p.accent),
+                ("on-accent", p.on_accent),
+                ("ok", p.ok),
+                ("warn", p.warn),
+                ("danger", p.danger),
+                ("led-on", p.led_on),
+                ("led-off", p.led_off),
+                ("background", p.background),
+                ("panel", p.panel),
+                ("card", p.card),
+                ("card-stroke", p.card_stroke),
+                ("text", p.text),
+                ("text-dim", p.text_dim),
+                ("control", p.control),
+                ("field", text_field_fill(&p)),
+                ("dynamics", p.category(PedalCategory::Dynamics)),
+                ("drive", p.category(PedalCategory::Drive)),
+                ("amp", p.category(PedalCategory::Amp)),
+                ("filter", p.category(PedalCategory::Filter)),
+                ("modulation", p.category(PedalCategory::Modulation)),
+                ("pitch", p.category(PedalCategory::Pitch)),
+                ("time", p.category(PedalCategory::Time)),
+                ("utility", p.category(PedalCategory::Utility)),
+            ] {
+                assert_eq!(var(block, name), hex(color), "--{name} (dark: {})", p.dark);
+            }
         }
     }
 

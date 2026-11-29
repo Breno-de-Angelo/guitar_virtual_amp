@@ -4,6 +4,14 @@ A real-time guitar effects processor written in Rust. Plug a guitar into an audi
 build a pedalboard on screen, and hear the processed signal with low latency. It runs on
 desktop (Linux, Windows, macOS) and Android.
 
+## Install
+Download it for Windows, macOS, Linux or Android from the
+[download page](https://breno-de-angelo.github.io/guitar_virtual_amp/), or pick a file from the
+[latest release](https://github.com/Breno-de-Angelo/guitar_virtual_amp/releases/latest). The
+installers aren't signed with paid certificates yet, so Windows and macOS ask for an extra click
+the first time (the download page shows where). To build it yourself, see
+[Build and run](#build-and-run). Releases are made with `scripts/release.py`; see
+[docs/releasing.md](docs/releasing.md) and [CHANGELOG.md](CHANGELOG.md).
 ## Features
 
 - **18 effect pedals**, chained in any order: amp, cabinet, chorus, compressor, delay,
@@ -43,7 +51,9 @@ desktop (Linux, Windows, macOS) and Android.
 - **Tab player** (an open Songsterr-style view): opens Guitar Pro files (GP3, GP4, GP5, GPX, GP7/8),
   draws the tablature with a playback cursor (bends as arrows with their height: ¼, ½,
   full, 1½...; pre-bends and releases; slides into, between and off notes; P.M. and L.R.
-  runs; natural, artificial, pinch and tapped harmonics; tapping), and plays it with a SoundFont synthesizer
+  runs; natural, artificial, pinch and tapped harmonics; tapping; ghost notes), and plays it with a SoundFont synthesizer
+  that plays those techniques too (bends, slides and vibrato by pitch bend, softer hammer-ons,
+  taps and ghost notes, harmonics at their pitch)
   (per-track mute/solo, speed control) and/or an original recording (mp3, ogg, flac, wav, m4a)
   aligned to the score. Guitar Pro 8 embedded audio and sync points are used automatically;
   for other files you mark where bar 1 starts and, optionally, correct the tempo. The song
@@ -307,8 +317,9 @@ optional models installed:
 
 Given the right notes, 75% land on the same string as the GuitarSet player (held-out
 players) with the default fingering; the learned fingering model below raises the final tab's
-string/fret agreement on those players from 68% to 78%. Expect to fix the tab by hand: palm mutes and harmonics are found on about half the notes that
-have them (see the techniques numbers in the paper), two rhythm guitars playing
+string/fret agreement on those players from 68% to 78%. Expect to fix the tab by hand: palm mutes are found on 74-85% of the muted notes of clean
+recordings but about half through an amp, natural harmonics on about half, pinch harmonics
+hardly ever (Section 10 of the paper has the numbers), two rhythm guitars playing
 different parts from the same spot of the mix stay one track, and heavy distortion breaks the default
 guitar model (see the metal row). The benchmarks are ignored tests in
 `guitar_core/src/transcribe/eval.rs` (`eval_guitarset`, `eval_transcription`,

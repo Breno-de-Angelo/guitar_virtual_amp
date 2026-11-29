@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <title>Guitar Virtual Amp</title>
+  <defs>
+    <linearGradient id="card" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#28282D"/>
+      <stop offset="1" stop-color="#1E1E22"/>
+    </linearGradient>
+    <radialGradient id="glow">
+      <stop offset="0" stop-color="#FF4632" stop-opacity="0.55"/>
+      <stop offset="1" stop-color="#FF4632" stop-opacity="0"/>
+    </radialGradient>
+    <clipPath id="body"><rect x="100" y="100" width="824" height="824" rx="185"/></clipPath>
+  </defs>
+  <g clip-path="url(#body)">
+    <rect x="100" y="100" width="824" height="824" fill="url(#card)"/>
+    <rect x="100" y="100" width="824" height="45.3" fill="#FFAA3C"/>
+  </g>
+  <rect x="104" y="104" width="816" height="816" rx="181" fill="none" stroke="#3C3C44" stroke-width="8"/>
+  <circle cx="792.2" cy="264.8" r="70" fill="url(#glow)"/>
+  <circle cx="792.2" cy="264.8" r="30" fill="#FF4632"/>
+  <circle cx="783.2" cy="255.8" r="9" fill="#FFFFFF" fill-opacity="0.47"/>
+  <path d="M 294.78 765.22 A 307.2 307.2 0 1 1 729.22 765.22" fill="none" stroke="#3A3A40" stroke-width="46" stroke-linecap="round"/>
+  <path d="M 294.78 765.22 A 307.2 307.2 0 1 1 795.82 430.44" fill="none" stroke="#FFAA3C" stroke-width="46" stroke-linecap="round"/>
+  <circle cx="512" cy="548" r="227.3" fill="#1C1C1F" stroke="#5A5A5A" stroke-width="8"/>
+  <line x1="563.1" y1="526.8" x2="699.3" y2="470.4" stroke="#EBEBEB" stroke-width="34" stroke-linecap="round"/>
+</svg>

@@ -34,6 +34,8 @@ Render the promo video from `tools/promo_video/storyboard.toml` (the real app of
 cd tools/promo_video && cargo run                        # see tools/promo_video/README.md
 ```
 
+Releases and the download page (see `docs/releasing.md`): the version is only in `[workspace.package]` of the root `Cargo.toml`; `python3 scripts/release.py X.Y.Z` bumps it, dates `CHANGELOG.md`'s Unreleased section, commits and tags, and pushing the tag runs `.github/workflows/release.yml` (tests via `ci.yml`, then the NSIS/DMG/AppImage/.deb/APK packages from `[package.metadata.packager]` in `guitar_desktop/Cargo.toml`, published with SHA256SUMS). Add user-facing changes under Unreleased in `CHANGELOG.md`. `site/` is the static download page (`pages.yml` deploys it); its colors copy `frontend::style` (test `site_colors_match_the_palette`), its Portuguese is in `site/assets/js/i18n.js`, its screenshots come from `tools/ui_snapshots` with the `site` filter plus `scripts/make_site_images.py`, and `scripts/render_icons.py` draws the app icon in every size.
+
 Run a single test:
 ```
 cargo test --workspace --exclude guitar_android <test_name>

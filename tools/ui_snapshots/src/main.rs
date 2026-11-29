@@ -4,7 +4,8 @@
 //! defaults to `snapshots/`; FILTER renders only shots whose name contains
 //! it. `GVA_SNAPSHOT_TAB=<file.gp5>` adds a Tabs page shot with that tab
 //! open and the Loop and Practice toggles clicked. `GVA_SNAPSHOT_LANG=pt`
-//! renders in Portuguese (default English).
+//! renders in Portuguese (default English). The `site` filter renders
+//! the download page's screenshots instead (`site_shots`).
 //!
 //! The app runs without audio devices (`AudioSetup::without_audio`), and
 //! `XDG_CONFIG_HOME`/`XDG_DATA_HOME` point at a scratch folder so it never
@@ -42,12 +43,27 @@ fn language() -> LanguagePref {
     }
 }
 
-fn harness(mut settings: AppSettings, size: egui::Vec2, page: Option<Page>) -> (egui_kittest::Harness<'static, AudioApp>, crossbeam::channel::Sender<i16>) {
+fn harness(settings: AppSettings, size: egui::Vec2, page: Option<Page>) -> (egui_kittest::Harness<'static, AudioApp>, crossbeam::channel::Sender<i16>) {
+    harness_with(settings, size, page, 1.0, false)
+}
+
+/// `ppp` pixels per point; `clean` hides the no-audio-device banner (the
+/// website's shots, where it would read as an error in the app).
+fn harness_with(
+    mut settings: AppSettings,
+    size: egui::Vec2,
+    page: Option<Page>,
+    ppp: f32,
+    clean: bool,
+) -> (egui_kittest::Harness<'static, AudioApp>, crossbeam::channel::Sender<i16>) {
     settings.ui.language = language();
     let (audio_tx, audio_rx) = crossbeam::channel::bounded(VISUALIZER_CHANNEL_SAMPLES);
     let tx = audio_tx.clone();
-    let harness = egui_kittest::Harness::builder().with_size(size).build_eframe(move |_cc| {
+    let harness = egui_kittest::Harness::builder().with_size(size).with_pixels_per_point(ppp).build_eframe(move |_cc| {
         let mut app = AudioApp::new(audio_rx, AudioSetup::without_audio(audio_tx), settings);
+        if clean {
+            app.clear_device_error();
+        }
         if let Some(page) = page {
             app.set_page(page);
         }
@@ -63,12 +79,15 @@ fn save(harness: &mut egui_kittest::Harness<'_, AudioApp>, dir: &Path, name: &st
 }
 
 fn page_shot(shot: &Shot, dir: &Path) {
-    let mut settings = AppSettings::default();
+    page_shot_with(shot, dir, AppSettings::default(), 1.0, false);
+}
+
+fn page_shot_with(shot: &Shot, dir: &Path, mut settings: AppSettings, ppp: f32, clean: bool) {
     settings.ui.theme = shot.theme;
     if !shot.preset.is_empty() {
         settings.last_preset = Some(PresetRef::Factory(shot.preset.into()));
     }
-    let (mut harness, tx) = harness(settings, shot.size, Some(shot.page));
+    let (mut harness, tx) = harness_with(settings, shot.size, Some(shot.page), ppp, clean);
     for _ in 0..6 {
         if let Some(f) = shot.tone_hz {
             for i in 0..4096 {
@@ -295,6 +314,163 @@ fn library_shots(dir: &Path, scratch: &Path, filter: &str) {
     }
 }
 
+/// A short original tune (A minor, 8 bars of eighths) with a rhythm part,
+/// written as a GP5 file, so the website shows a tab nobody else owns.
+fn demo_tab(dir: &Path) -> PathBuf {
+    use guitar_core::shared::tab::model::{Bend, MasterBar, Score, ScoreTrack, TICKS_PER_QUARTER, TabBeat, TabNote, TrackBar};
+    const GUITAR: [u8; 6] = [64, 59, 55, 50, 45, 40];
+    let eighth = TICKS_PER_QUARTER / 2;
+    // (string, fret) per eighth; fret < 0 is a rest. Suffixes as flags.
+    let lead: [&str; 8] = [
+        "3:5 3:7 2:5 2:8 1:5 2:8 2:5 3:7",
+        "3:5 3:7 2:5 3:7 3:5 4:7 3:5h3:7 -",
+        "2:5 2:8 1:5 1:8 1:5 2:8 2:5 2:8b",
+        "2:5 3:7 3:5 4:7 4:5 4:7 3:5~ -",
+        "4:7 4:7m 4:7m 3:5 4:7 4:7m 4:7m 3:7",
+        "3:5 3:7 2:5 2:6 2:5 3:7 3:5 4:7",
+        "1:5 1:8 1:5 2:8 2:5 2:8 1:5 1:8",
+        "1:10b 1:8 1:5 2:8 2:5 3:7 3:5~ -",
+    ];
+    let chords: [&[(u8, i16)]; 8] = [
+        &[(6, 5), (5, 7), (4, 7), (3, 5)],
+        &[(6, 3), (5, 5), (4, 5), (3, 4)],
+        &[(6, 8), (5, 10), (4, 10), (3, 9)],
+        &[(5, 3), (4, 5), (3, 5), (2, 5)],
+        &[(6, 5), (5, 7), (4, 7), (3, 5)],
+        &[(5, 0), (4, 2), (3, 2), (2, 1)],
+        &[(6, 1), (5, 3), (4, 3), (3, 2)],
+        &[(6, 0), (5, 2), (4, 2), (3, 1)],
+    ];
+    let note = |token: &str| -> Option<TabNote> {
+        if token == "-" {
+            return None;
+        }
+        let (string, rest) = token.split_once(':').expect("string:fret");
+        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        let flags = &rest[digits.len()..];
+        Some(TabNote {
+            string: string.parse().expect("string"),
+            fret: digits.parse().expect("fret"),
+            velocity: 100,
+            palm_mute: flags.contains('m'),
+            vibrato: flags.contains('~'),
+            hammer: flags.contains('h'),
+            bend: flags.contains('b').then(|| Bend { points: vec![(0, 0), (6, 4), (12, 4)] }),
+            ..TabNote::default()
+        })
+    };
+    let lead_bars = lead
+        .iter()
+        .map(|bar| {
+            // "3:5h3:7" is a hammer-on: two notes in one eighth, as sixteenths.
+            let mut beats = Vec::new();
+            let mut start = 0;
+            for token in bar.split_whitespace() {
+                let parts: Vec<&str> = token.split_inclusive('h').collect();
+                let len = eighth / parts.len() as i64;
+                for part in parts {
+                    beats.push(TabBeat {
+                        start,
+                        duration: len,
+                        value: if len == eighth { 8 } else { 16 },
+                        notes: note(part).into_iter().collect(),
+                        ..TabBeat::default()
+                    });
+                    start += len;
+                }
+            }
+            TrackBar { voices: vec![beats] }
+        })
+        .collect();
+    let rhythm_bars = chords
+        .iter()
+        .map(|shape| TrackBar {
+            voices: vec![
+                (0..2)
+                    .map(|i| TabBeat {
+                        start: i * TICKS_PER_QUARTER * 2,
+                        duration: TICKS_PER_QUARTER * 2,
+                        value: 2,
+                        let_ring: true,
+                        notes: shape.iter().map(|&(string, fret)| TabNote { string, fret, velocity: 85, ..TabNote::default() }).collect(),
+                        ..TabBeat::default()
+                    })
+                    .collect(),
+            ],
+        })
+        .collect();
+    let track = |name: &str, program, bars| ScoreTrack { name: name.into(), tuning: GUITAR.to_vec(), program, volume: 100, bars, ..ScoreTrack::default() };
+    let score = Score {
+        title: "Pilot Light".into(),
+        artist: "Guitar Virtual Amp".into(),
+        initial_tempo: 96.0,
+        bars: (0..8)
+            .map(|i| MasterBar { numerator: 4, denominator: 4, tempo_changes: if i == 0 { vec![(0, 96.0)] } else { Vec::new() }, ..MasterBar::default() })
+            .collect(),
+        tracks: vec![track("Lead guitar", 29, lead_bars), track("Rhythm guitar", 27, rhythm_bars)],
+        ..Score::default()
+    };
+    let path = dir.join("Guitar Virtual Amp - Pilot Light.gp5");
+    std::fs::write(&path, guitar_core::shared::tab::export::score_to_gp5(&score).expect("gp5")).expect("write tab");
+    path
+}
+
+/// The download page's screenshots (`site/assets/img/screens/`): 2x pixels,
+/// no device banner, dark and light. `make_site_images.py` turns them into
+/// WebP.
+fn site_shots(dir: &Path, scratch: &Path) {
+    const PPP: f32 = 2.0;
+    // Pages cut to their content, so the page doesn't show empty space.
+    let board = egui::vec2(1280.0, 560.0);
+    let tuner = egui::vec2(1280.0, 720.0);
+    let shots = [
+        Shot { name: "pedals", size: board, page: Page::Pedalboard, theme: ThemePref::Dark, preset: "Metal High Gain", tone_hz: None },
+        Shot { name: "pedals_light", size: board, page: Page::Pedalboard, theme: ThemePref::Light, preset: "Metal High Gain", tone_hz: None },
+        Shot { name: "tuner", size: tuner, page: Page::Tuner, theme: ThemePref::Dark, preset: "", tone_hz: Some(110.4) },
+        Shot { name: "tuner_light", size: tuner, page: Page::Tuner, theme: ThemePref::Light, preset: "", tone_hz: Some(110.4) },
+        Shot { name: "phone", size: PHONE, page: Page::Pedalboard, theme: ThemePref::Dark, preset: "Blues Crunch", tone_hz: None },
+        Shot { name: "phone_light", size: PHONE, page: Page::Pedalboard, theme: ThemePref::Light, preset: "Blues Crunch", tone_hz: None },
+    ];
+    for shot in &shots {
+        page_shot_with(shot, dir, AppSettings::default(), PPP, true);
+    }
+    let mut library = AppSettings::default();
+    seed_library(scratch, &mut library);
+    for (theme, suffix) in [(ThemePref::Dark, ""), (ThemePref::Light, "_light")] {
+        let mut settings = library.clone();
+        settings.ui.theme = theme;
+        let (mut harness, _tx) = harness_with(settings, WIDE, Some(Page::Presets), PPP, true);
+        for _ in 0..10 {
+            harness.step();
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        save(&mut harness, dir, &format!("presets{suffix}"));
+    }
+    let tab = demo_tab(scratch);
+    // Without a SoundFont the Tabs page leads with a card asking for one.
+    let soundfont = std::env::var_os("GVA_SNAPSHOT_SOUNDFONT")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache/gva_promo/GeneralUser-GS.sf2")))
+        .filter(|p| p.is_file());
+    if soundfont.is_none() {
+        eprintln!("no SoundFont (GVA_SNAPSHOT_SOUNDFONT): the tabs shots show the SoundFont card");
+    }
+    for (theme, suffix) in [(ThemePref::Dark, ""), (ThemePref::Light, "_light")] {
+        let mut settings = AppSettings::default();
+        settings.ui.theme = theme;
+        settings.last_tab = Some(tab.clone());
+        settings.soundfont_path = soundfont.clone();
+        settings.ui.staff_view = StaffView::Both;
+        let (mut harness, _tx) = harness_with(settings, WIDE, Some(Page::Tabs), PPP, true);
+        // The tab and the SoundFont load on worker threads.
+        for _ in 0..60 {
+            harness.step();
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        save(&mut harness, dir, &format!("tabs{suffix}"));
+    }
+}
+
 fn main() {
     let mut args = std::env::args().skip(1);
     let dir = PathBuf::from(args.next().unwrap_or_else(|| "snapshots".into()));
@@ -307,6 +483,11 @@ fn main() {
         std::env::set_var("XDG_DATA_HOME", scratch.join("data"));
     }
 
+    if filter == "site" {
+        site_shots(&dir, &scratch);
+        let _ = std::fs::remove_dir_all(&scratch);
+        return;
+    }
     let shots = [
         Shot { name: "pedals_dark", size: WIDE, page: Page::Pedalboard, theme: ThemePref::Dark, preset: "Metal High Gain", tone_hz: None },
         Shot { name: "pedals_light", size: WIDE, page: Page::Pedalboard, theme: ThemePref::Light, preset: "Ambient Ping-Pong", tone_hz: None },

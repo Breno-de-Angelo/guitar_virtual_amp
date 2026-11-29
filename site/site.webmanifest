@@ -1,0 +1,12 @@
+{
+  "name": "Guitar Virtual Amp",
+  "short_name": "Guitar Amp",
+  "start_url": "./",
+  "display": "browser",
+  "background_color": "#161619",
+  "theme_color": "#1e1e22",
+  "icons": [
+    { "src": "assets/img/icon-512.png", "sizes": "512x512", "type": "image/png" },
+    { "src": "assets/img/icon.svg", "sizes": "any", "type": "image/svg+xml" }
+  ]
+}

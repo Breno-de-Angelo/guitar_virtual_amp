@@ -1,8 +1,8 @@
 [package]
 name = "guitar_desktop"
-version = "0.1.0"
-edition = "2024"
-license = "GPL-3.0-or-later"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
 default-run = "guitar_desktop"
 
 [[bin]]
@@ -30,3 +30,52 @@ eframe = "0.32.1"
 crossbeam = "0.8.4"
 cpal = "0.18"
 hound = "3.5"
+
+# The exe's icon and version info on Windows (build.rs). Host-specific, so
+# other platforms never build it.
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1.34"
+
+# Installers and bundles, built by `cargo packager` in
+# .github/workflows/release.yml (see docs/releasing.md). Only the app binary
+# ships; the helper binaries above stay developer tools.
+[package.metadata.packager]
+product-name = "Guitar Virtual Amp"
+identifier = "com.breno.guitar-virtual-amp"
+description = "Real-time guitar effects, tab player and practice tool"
+long-description = "Plug a guitar into an audio interface, build a pedalboard on screen and hear it with low latency. Includes NAM captures, a tuner, a metronome, a Guitar Pro tab player with practice mode and automatic tablature."
+homepage = "https://breno-de-angelo.github.io/guitar_virtual_amp/"
+authors = ["Breno de Angelo"]
+publisher = "Breno de Angelo"
+copyright = "Copyright (C) 2025-2026 Breno de Angelo"
+license-file = "../LICENSE"
+category = "Music"
+binaries = [{ path = "guitar_desktop", main = true }]
+icons = [
+    "../packaging/icons/32x32.png",
+    "../packaging/icons/64x64.png",
+    "../packaging/icons/128x128.png",
+    "../packaging/icons/256x256.png",
+    "../packaging/icons/512x512.png",
+    "../packaging/icons/1024x1024.png",
+    "../packaging/icons/icon.ico",
+]
+
+[package.metadata.packager.deb]
+package-name = "guitar-virtual-amp"
+section = "sound"
+# libasound2 is a virtual package on t64 distributions (libasound2t64
+# provides it). OpenGL and xkbcommon are opened at runtime by eframe/winit.
+depends = ["libasound2", "libgl1", "libxkbcommon0"]
+
+[package.metadata.packager.macos]
+minimum-system-version = "11.0"
+# Adds the microphone permission prompt; merged into the generated plist.
+info-plist-path = "../packaging/macos/Info.plist"
+
+[package.metadata.packager.nsis]
+# Per-user install: no administrator rights needed.
+installer-mode = "currentUser"
+installer-icon = "../packaging/icons/icon.ico"
+# The uninstaller offers (unticked) to delete settings, presets and tabs.
+appdata-paths = ["$APPDATA/guitar_virtual_amp"]

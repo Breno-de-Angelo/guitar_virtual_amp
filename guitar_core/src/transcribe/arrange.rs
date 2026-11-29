@@ -121,7 +121,7 @@ pub fn fret_unfretted(events: &[GridEvent], spec: &InstrumentSpec) -> Vec<Vec<Fr
         .iter()
         .map(|e| {
             let mut pitches = e.pitches.clone();
-            pitches.sort_by(|a, b| b.0.cmp(&a.0));
+            pitches.sort_by_key(|p| std::cmp::Reverse(p.0));
             let mut used = vec![false; spec.tuning.len()];
             let mut out = Vec::with_capacity(pitches.len());
             for (pitch, amplitude) in pitches {

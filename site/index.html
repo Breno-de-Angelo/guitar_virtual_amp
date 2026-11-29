@@ -1,0 +1,401 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <!-- Everything is served from this site; the only request elsewhere is the latest
+       release's metadata from the GitHub API (version, file sizes). -->
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self'; font-src 'self'; style-src 'self'; script-src 'self'; connect-src https://api.github.com; base-uri 'none'; form-action 'none'; object-src 'none'">
+  <meta name="referrer" content="strict-origin-when-cross-origin">
+  <title>Guitar Virtual Amp: free guitar effects, tabs and practice</title>
+  <meta name="description" content="Free, open-source guitar amp and effects for Windows, macOS, Linux and Android: 18 pedals, NAM captures, a tuner, a Guitar Pro tab player with practice mode and automatic tablature.">
+  <link rel="canonical" href="https://breno-de-angelo.github.io/guitar_virtual_amp/">
+  <meta name="color-scheme" content="dark light">
+  <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#1e1e22">
+  <meta name="theme-color" media="(prefers-color-scheme: light)" content="#eae8e4">
+
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="Guitar Virtual Amp">
+  <meta property="og:title" content="Guitar Virtual Amp">
+  <meta property="og:description" content="Free guitar effects, tabs and practice for Windows, macOS, Linux and Android.">
+  <meta property="og:url" content="https://breno-de-angelo.github.io/guitar_virtual_amp/">
+  <meta property="og:image" content="https://breno-de-angelo.github.io/guitar_virtual_amp/assets/img/og-image.png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:image:alt" content="The Guitar Virtual Amp pedalboard with a noise gate, distortion, amp and cabinet">
+  <meta property="og:locale" content="en_US">
+  <meta property="og:locale:alternate" content="pt_BR">
+  <meta name="twitter:card" content="summary_large_image">
+
+  <link rel="icon" href="assets/img/icon.svg" type="image/svg+xml">
+  <link rel="icon" href="assets/img/favicon-32.png" type="image/png" sizes="32x32">
+  <link rel="apple-touch-icon" href="assets/img/apple-touch-icon.png">
+  <link rel="manifest" href="site.webmanifest">
+  <link rel="preload" href="assets/fonts/Ubuntu-Light.ttf" as="font" type="font/ttf" crossorigin>
+  <link rel="stylesheet" href="assets/css/site.css">
+  <script src="assets/js/i18n.js" defer></script>
+  <script src="assets/js/site.js" defer></script>
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "SoftwareApplication",
+    "name": "Guitar Virtual Amp",
+    "applicationCategory": "MultimediaApplication",
+    "applicationSubCategory": "Guitar effects processor",
+    "operatingSystem": "Windows 10, macOS 11, Linux, Android 8",
+    "description": "Real-time guitar effects, NAM captures, tuner, metronome, Guitar Pro tab player with practice mode and automatic tablature.",
+    "url": "https://breno-de-angelo.github.io/guitar_virtual_amp/",
+    "downloadUrl": "https://github.com/Breno-de-Angelo/guitar_virtual_amp/releases/latest",
+    "image": "https://breno-de-angelo.github.io/guitar_virtual_amp/assets/img/og-image.png",
+    "license": "https://www.gnu.org/licenses/gpl-3.0.html",
+    "isAccessibleForFree": true,
+    "offers": { "@type": "Offer", "price": "0", "priceCurrency": "USD" },
+    "author": { "@type": "Person", "name": "Breno de Angelo" }
+  }
+  </script>
+</head>
+<body>
+  <a class="skip-link" href="#main" data-i18n="skip">Skip to content</a>
+
+  <header class="topbar">
+    <div class="wrap">
+      <a class="brand" href="#top" aria-label="Guitar Virtual Amp, home">
+        <img src="assets/img/icon.svg" alt="" width="34" height="34">
+        <span>Guitar Virtual Amp</span>
+      </a>
+      <nav aria-label="Sections" data-i18n-attr="aria-label:navLabel">
+        <ul class="nav">
+          <li><a href="#features" data-i18n="navFeatures">Features</a></li>
+          <li><a href="#screens" data-i18n="navScreens">Screenshots</a></li>
+          <li><a href="#install" data-i18n="navInstall">Install</a></li>
+          <li><a href="#faq" data-i18n="navFaq">FAQ</a></li>
+          <li><a href="https://github.com/Breno-de-Angelo/guitar_virtual_amp">GitHub</a></li>
+        </ul>
+      </nav>
+      <div class="lang" role="group" aria-label="Language" data-i18n-attr="aria-label:langLabel">
+        <button type="button" data-lang="en" aria-pressed="true" lang="en">EN</button>
+        <button type="button" data-lang="pt" aria-pressed="false" lang="pt-BR">PT</button>
+      </div>
+    </div>
+  </header>
+
+  <main id="main">
+    <section class="hero" id="top">
+      <div class="wrap">
+        <div class="hero-text">
+          <ul class="chain" aria-hidden="true">
+            <li>IN</li>
+            <li class="dynamics">Noise Gate</li>
+            <li class="drive">Distortion</li>
+            <li class="amp">Amp</li>
+            <li class="time">Delay</li>
+            <li>OUT</li>
+          </ul>
+          <h1 data-i18n="heroTitle">Your pedalboard, tabs and practice room in one free app</h1>
+          <p class="lead" data-i18n="heroLead">Plug your guitar into an audio interface, build a chain of effects on screen and play through it with low latency. Then open a Guitar Pro tab, or turn a song into one, and practice with an app that listens to every note.</p>
+
+          <div class="cta">
+            <a class="btn btn-primary" id="install-now" href="#install" data-os="">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M11 3h2v9.6l3.3-3.3 1.4 1.4L12 16.4l-5.7-5.7 1.4-1.4 3.3 3.3V3Zm-7 15h16v2H4v-2Z"/></svg>
+              <span id="install-label" data-i18n="installNow">Install now</span>
+            </a>
+            <a class="btn" href="https://github.com/Breno-de-Angelo/guitar_virtual_amp" data-i18n="sourceCode">Source code</a>
+          </div>
+          <p class="cta-meta" id="install-meta" aria-live="polite"></p>
+          <p class="cta-alt"><a href="#install" data-i18n="otherSystems">Other systems and install steps</a></p>
+
+          <div class="notice" id="after-download" hidden tabindex="-1">
+            <h3 data-i18n="afterTitle">Your download is starting</h3>
+            <ol id="after-steps"></ol>
+          </div>
+          <div class="notice" id="release-notice" hidden></div>
+
+          <ul class="platforms" aria-label="Platforms" data-i18n-attr="aria-label:platformsLabel">
+            <li>Windows</li>
+            <li>macOS</li>
+            <li>Linux</li>
+            <li>Android</li>
+          </ul>
+        </div>
+
+        <figure class="window">
+          <picture>
+            <!-- Phones get the phone layout: the desktop one would be too small to read. -->
+            <source media="(max-width: 640px) and (prefers-color-scheme: light)" type="image/webp" width="390" height="844"
+              srcset="assets/img/screens/en/phone_light-390.webp 390w, assets/img/screens/en/phone_light-780.webp 780w" sizes="320px">
+            <source media="(max-width: 640px)" type="image/webp" width="390" height="844"
+              srcset="assets/img/screens/en/phone-390.webp 390w, assets/img/screens/en/phone-780.webp 780w" sizes="320px">
+            <source media="(prefers-color-scheme: light)" type="image/webp"
+              srcset="assets/img/screens/en/pedals_light-1280.webp 1280w, assets/img/screens/en/pedals_light-2560.webp 2560w"
+              sizes="(max-width: 1208px) 100vw, 1160px">
+            <img src="assets/img/screens/en/pedals-1280.webp"
+              srcset="assets/img/screens/en/pedals-1280.webp 1280w, assets/img/screens/en/pedals-2560.webp 2560w"
+              sizes="(max-width: 1208px) 100vw, 1160px" width="1280" height="560" fetchpriority="high"
+              alt="The pedalboard: Noise Gate, Distortion, Amp and Cabinet pedals with knobs and bypass LEDs"
+              data-i18n-attr="alt:altPedals">
+          </picture>
+        </figure>
+      </div>
+    </section>
+
+    <section id="features" class="alt-band" aria-labelledby="features-title">
+      <div class="wrap">
+        <div class="section-head">
+          <h2 id="features-title" data-i18n="featuresTitle">Everything a practice session needs</h2>
+          <p class="lead" data-i18n="featuresLead">It runs on your computer or phone, works offline and asks for no account.</p>
+        </div>
+        <div class="cards">
+          <article class="card drive">
+            <h3 data-i18n="fPedalsT">18 effect pedals</h3>
+            <p data-i18n="fPedalsD">Amp, distortion, compressor, delay, reverb, chorus, wah, octaver, looper and more, as stompboxes with knobs and footswitches. Drag them into any order, compare two sounds with A/B and undo every change.</p>
+          </article>
+          <article class="card amp">
+            <h3 data-i18n="fNamT">NAM captures and IRs</h3>
+            <p data-i18n="fNamD">Load Neural Amp Modeler captures of real amps and pedals, and speaker impulse responses. Browse and download them from TONE3000 without leaving the app.</p>
+          </article>
+          <article class="card filter">
+            <h3 data-i18n="fPresetsT">Presets and setlists</h3>
+            <p data-i18n="fPresetsD">20 factory sounds from clean jazz to djent, plus your own, tagged by song and artist. Walk a setlist with the arrow keys or a MIDI footswitch.</p>
+          </article>
+          <article class="card dynamics">
+            <h3 data-i18n="fTunerT">Tuner and metronome</h3>
+            <p data-i18n="fTunerD">A tuner with 15 tunings and a fretboard view, and a sample-accurate metronome with tap tempo that also syncs your delays to the beat.</p>
+          </article>
+          <article class="card modulation">
+            <h3 data-i18n="fTabsT">Tab player with practice mode</h3>
+            <p data-i18n="fTabsD">Open Guitar Pro files (GP3 to GP8) as tab and notation, hear them with a synth or the original recording, loop bars and let the speed trainer push the tempo. Practice mode marks each note you play green or red.</p>
+          </article>
+          <article class="card pitch">
+            <h3 data-i18n="fTranscribeT">Automatic tablature</h3>
+            <p data-i18n="fTranscribeD">Turn an audio file or a YouTube search into a tab: the app separates the instruments, finds the beats and writes guitar, bass, keys and vocal tracks, with bends, slides and palm mutes.</p>
+          </article>
+          <article class="card time">
+            <h3 data-i18n="fToolsT">Recorder and analyzer</h3>
+            <p data-i18n="fToolsD">Record your guitar or the whole mix to WAV in one click. Look at your signal on a scope and a spectrum, before or after the pedals.</p>
+          </article>
+          <article class="card utility">
+            <h3 data-i18n="fMoreT">Made for real rigs</h3>
+            <p data-i18n="fMoreD">Pick your audio devices and buffer size, measure the real latency, map MIDI footswitches and expression pedals, and use it in English or Portuguese, dark or light.</p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section id="screens" aria-labelledby="screens-title">
+      <div class="wrap">
+        <div class="section-head">
+          <h2 id="screens-title" data-i18n="screensTitle">See it before you install it</h2>
+          <p class="lead" data-i18n="screensLead">Real screens of the app, in the theme your system uses.</p>
+        </div>
+        <div class="segmented" role="tablist" aria-label="Screenshots" data-i18n-attr="aria-label:navScreens" id="gallery-tabs">
+          <button type="button" role="tab" id="tab-tabs" aria-controls="shot-tabs" aria-selected="true" data-i18n="sTabs">Tabs</button>
+          <button type="button" role="tab" id="tab-tuner" aria-controls="shot-tuner" aria-selected="false" tabindex="-1" data-i18n="sTuner">Tuner</button>
+          <button type="button" role="tab" id="tab-presets" aria-controls="shot-presets" aria-selected="false" tabindex="-1" data-i18n="sPresets">Presets</button>
+          <button type="button" role="tab" id="tab-phone" aria-controls="shot-phone" aria-selected="false" tabindex="-1" data-i18n="sPhone">Phone</button>
+        </div>
+
+        <figure class="gallery-panel" role="tabpanel" id="shot-tabs" aria-labelledby="tab-tabs">
+          <div class="window">
+            <picture>
+              <source media="(prefers-color-scheme: light)" type="image/webp"
+                srcset="assets/img/screens/en/tabs_light-1280.webp 1280w, assets/img/screens/en/tabs_light-2560.webp 2560w"
+                sizes="(max-width: 1208px) 100vw, 1160px">
+              <img src="assets/img/screens/en/tabs-1280.webp"
+                srcset="assets/img/screens/en/tabs-1280.webp 1280w, assets/img/screens/en/tabs-2560.webp 2560w"
+                sizes="(max-width: 1208px) 100vw, 1160px" width="1280" height="820" loading="lazy"
+                alt="The tab player showing standard notation over tablature, with the track list and playback controls"
+                data-i18n-attr="alt:altTabs">
+            </picture>
+          </div>
+          <figcaption data-i18n="cTabs">Notation and tab together, the tracks you hear, speed, loop and practice mode.</figcaption>
+        </figure>
+
+        <figure class="gallery-panel" role="tabpanel" id="shot-tuner" aria-labelledby="tab-tuner" hidden>
+          <div class="window">
+            <picture>
+              <source media="(prefers-color-scheme: light)" type="image/webp"
+                srcset="assets/img/screens/en/tuner_light-1280.webp 1280w, assets/img/screens/en/tuner_light-2560.webp 2560w"
+                sizes="(max-width: 1208px) 100vw, 1160px">
+              <img src="assets/img/screens/en/tuner-1280.webp"
+                srcset="assets/img/screens/en/tuner-1280.webp 1280w, assets/img/screens/en/tuner-2560.webp 2560w"
+                sizes="(max-width: 1208px) 100vw, 1160px" width="1280" height="720" loading="lazy"
+                alt="The tuner with its needle on the A string and the metronome next to it"
+                data-i18n-attr="alt:altTuner">
+            </picture>
+          </div>
+          <figcaption data-i18n="cTuner">The tuner shows the note on the neck; the metronome sits next to it.</figcaption>
+        </figure>
+
+        <figure class="gallery-panel" role="tabpanel" id="shot-presets" aria-labelledby="tab-presets" hidden>
+          <div class="window">
+            <picture>
+              <source media="(prefers-color-scheme: light)" type="image/webp"
+                srcset="assets/img/screens/en/presets_light-1280.webp 1280w, assets/img/screens/en/presets_light-2560.webp 2560w"
+                sizes="(max-width: 1208px) 100vw, 1160px">
+              <img src="assets/img/screens/en/presets-1280.webp"
+                srcset="assets/img/screens/en/presets-1280.webp 1280w, assets/img/screens/en/presets-2560.webp 2560w"
+                sizes="(max-width: 1208px) 100vw, 1160px" width="1280" height="820" loading="lazy"
+                alt="The presets page with your own presets, tones estimated from songs and factory presets"
+                data-i18n-attr="alt:altPresets">
+            </picture>
+          </div>
+          <figcaption data-i18n="cPresets">Your presets, the tones estimated from transcribed songs and the factory ones.</figcaption>
+        </figure>
+
+        <figure class="gallery-panel phone" role="tabpanel" id="shot-phone" aria-labelledby="tab-phone" hidden>
+          <div class="window">
+            <picture>
+              <source media="(prefers-color-scheme: light)" type="image/webp"
+                srcset="assets/img/screens/en/phone_light-390.webp 390w, assets/img/screens/en/phone_light-780.webp 780w"
+                sizes="390px">
+              <img src="assets/img/screens/en/phone-390.webp"
+                srcset="assets/img/screens/en/phone-390.webp 390w, assets/img/screens/en/phone-780.webp 780w"
+                sizes="390px" width="390" height="844" loading="lazy"
+                alt="The pedalboard on a phone, with touch-size controls and the navigation at the bottom"
+                data-i18n-attr="alt:altPhone">
+            </picture>
+          </div>
+          <figcaption data-i18n="cPhone">On a phone the navigation moves to the bottom and every control grows to touch size.</figcaption>
+        </figure>
+      </div>
+    </section>
+
+    <section id="install" class="alt-band" aria-labelledby="install-title">
+      <div class="wrap">
+        <div class="section-head">
+          <h2 id="install-title" data-i18n="installTitle">Install</h2>
+          <p class="lead" id="release-line" data-i18n="installLead">Free for every system. Pick yours:</p>
+        </div>
+
+        <div class="segmented" role="tablist" aria-label="Operating system" data-i18n-attr="aria-label:osLabel" id="os-tabs">
+          <button type="button" role="tab" id="os-windows" aria-controls="panel-windows" aria-selected="true">Windows</button>
+          <button type="button" role="tab" id="os-macos" aria-controls="panel-macos" aria-selected="false" tabindex="-1">macOS</button>
+          <button type="button" role="tab" id="os-linux" aria-controls="panel-linux" aria-selected="false" tabindex="-1">Linux</button>
+          <button type="button" role="tab" id="os-android" aria-controls="panel-android" aria-selected="false" tabindex="-1">Android</button>
+        </div>
+
+        <div class="install-panel" role="tabpanel" id="panel-windows" aria-labelledby="os-windows">
+          <div class="install-grid">
+            <div class="downloads">
+              <a class="btn btn-primary" data-asset="windows" href="https://github.com/Breno-de-Angelo/guitar_virtual_amp/releases/latest/download/guitar-virtual-amp-windows-x64-setup.exe">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M11 3h2v9.6l3.3-3.3 1.4 1.4L12 16.4l-5.7-5.7 1.4-1.4 3.3 3.3V3Zm-7 15h16v2H4v-2Z"/></svg>
+                <span data-i18n="dlWindows">Download for Windows</span> <span class="size"></span>
+              </a>
+              <p class="reqs" data-i18n="reqWindows">Windows 10 or 11, 64-bit. Installs for your user only, no administrator rights needed.</p>
+            </div>
+            <ol class="steps" data-steps="windows">
+              <li data-i18n-html="winStep1">Open <code>guitar-virtual-amp-windows-x64-setup.exe</code>.</li>
+              <li data-i18n-html="winStep2">If Windows shows <strong>Windows protected your PC</strong>, click <strong>More info</strong>, then <strong>Run anyway</strong>. The installer isn't signed with a paid certificate yet.</li>
+              <li data-i18n-html="winStep3">Start <strong>Guitar Virtual Amp</strong> from the Start menu and pick your audio interface on the <strong>Settings</strong> page.</li>
+            </ol>
+          </div>
+        </div>
+
+        <div class="install-panel" role="tabpanel" id="panel-macos" aria-labelledby="os-macos" hidden>
+          <div class="install-grid">
+            <div class="downloads">
+              <a class="btn btn-primary" data-asset="macos" href="https://github.com/Breno-de-Angelo/guitar_virtual_amp/releases/latest/download/guitar-virtual-amp-macos-universal.dmg">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M11 3h2v9.6l3.3-3.3 1.4 1.4L12 16.4l-5.7-5.7 1.4-1.4 3.3 3.3V3Zm-7 15h16v2H4v-2Z"/></svg>
+                <span data-i18n="dlMac">Download for macOS</span> <span class="size"></span>
+              </a>
+              <p class="reqs" data-i18n="reqMac">macOS 11 Big Sur or later. One download for Apple silicon and Intel Macs.</p>
+            </div>
+            <ol class="steps" data-steps="macos">
+              <li data-i18n-html="macStep1">Open <code>guitar-virtual-amp-macos-universal.dmg</code> and drag <strong>Guitar Virtual Amp</strong> to <strong>Applications</strong>.</li>
+              <li data-i18n-html="macStep2">Open the app. macOS says it can't check it for malware, because it isn't notarized by Apple yet: click <strong>Done</strong>, go to <strong>System Settings › Privacy &amp; Security</strong> and click <strong>Open Anyway</strong>. You only do this once.</li>
+              <li data-i18n-html="macStep3">Allow microphone access when asked: that's how the app hears your audio interface.</li>
+            </ol>
+          </div>
+        </div>
+
+        <div class="install-panel" role="tabpanel" id="panel-linux" aria-labelledby="os-linux" hidden>
+          <div class="install-grid">
+            <div class="downloads">
+              <a class="btn btn-primary" data-asset="linux" href="https://github.com/Breno-de-Angelo/guitar_virtual_amp/releases/latest/download/guitar-virtual-amp-linux-x86_64.AppImage">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M11 3h2v9.6l3.3-3.3 1.4 1.4L12 16.4l-5.7-5.7 1.4-1.4 3.3 3.3V3Zm-7 15h16v2H4v-2Z"/></svg>
+                <span data-i18n="dlAppImage">Download AppImage</span> <span class="size"></span>
+              </a>
+              <a class="btn" data-asset="deb" href="https://github.com/Breno-de-Angelo/guitar_virtual_amp/releases/latest/download/guitar-virtual-amp-linux-amd64.deb">
+                <span data-i18n="dlDeb">Debian / Ubuntu package (.deb)</span> <span class="size"></span>
+              </a>
+              <p class="reqs" data-i18n="reqLinux">64-bit (x86_64) with glibc 2.35 or newer: Ubuntu 22.04, Debian 12, Fedora 36 or later. Sound goes through ALSA, so PipeWire and PulseAudio work too.</p>
+            </div>
+            <ol class="steps" data-steps="linux">
+              <li data-i18n-html="linStep1"><strong>AppImage</strong> (any distribution): make it executable and run it, <code>chmod +x guitar-virtual-amp-linux-x86_64.AppImage &amp;&amp; ./guitar-virtual-amp-linux-x86_64.AppImage</code>. If nothing happens, install FUSE 2 (<code>sudo apt install libfuse2t64</code> on Ubuntu 24.04, <code>libfuse2</code> on 22.04) or use the .deb.</li>
+              <li data-i18n-html="linStep2"><strong>.deb</strong>: <code>sudo apt install ./guitar-virtual-amp-linux-amd64.deb</code>, then open it from your app menu.</li>
+              <li data-i18n-html="linStep3">Pick your audio interface on the <strong>Settings</strong> page. A smaller buffer means less latency.</li>
+            </ol>
+          </div>
+        </div>
+
+        <div class="install-panel" role="tabpanel" id="panel-android" aria-labelledby="os-android" hidden>
+          <div class="install-grid">
+            <div class="downloads">
+              <a class="btn btn-primary" data-asset="android" href="https://github.com/Breno-de-Angelo/guitar_virtual_amp/releases/latest/download/guitar-virtual-amp-android.apk">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M11 3h2v9.6l3.3-3.3 1.4 1.4L12 16.4l-5.7-5.7 1.4-1.4 3.3 3.3V3Zm-7 15h16v2H4v-2Z"/></svg>
+                <span data-i18n="dlAndroid">Download the APK</span> <span class="size"></span>
+              </a>
+              <p class="reqs" data-i18n="reqAndroid">Android 8.0 or later, phones, tablets and Chromebooks. A USB audio interface or a headset adapter works best.</p>
+            </div>
+            <ol class="steps" data-steps="android">
+              <li data-i18n-html="andStep1">Open <code>guitar-virtual-amp-android.apk</code> from your downloads.</li>
+              <li data-i18n-html="andStep2">If Android asks, allow your browser to <strong>install unknown apps</strong>: the app isn't on Google Play.</li>
+              <li data-i18n-html="andStep3">Allow microphone access when the app asks. Use headphones to avoid feedback.</li>
+            </ol>
+          </div>
+        </div>
+
+        <p class="verify" data-i18n-html="verify">Every file is built from the public source code by GitHub Actions. Check a download against <a id="sums-link" href="https://github.com/Breno-de-Angelo/guitar_virtual_amp/releases/latest/download/SHA256SUMS.txt">SHA256SUMS.txt</a>, read the <a href="https://github.com/Breno-de-Angelo/guitar_virtual_amp/blob/main/CHANGELOG.md">changelog</a> or browse <a href="https://github.com/Breno-de-Angelo/guitar_virtual_amp/releases">all releases</a>. Prefer to build it yourself? See the <a href="https://github.com/Breno-de-Angelo/guitar_virtual_amp#build-and-run">README</a>.</p>
+      </div>
+    </section>
+
+    <section id="faq" aria-labelledby="faq-title">
+      <div class="wrap">
+        <div class="section-head">
+          <h2 id="faq-title" data-i18n="faqTitle">Questions</h2>
+        </div>
+        <div class="faq">
+          <details>
+            <summary data-i18n="q1">Is it really free?</summary>
+            <div><p data-i18n-html="a1">Yes. Guitar Virtual Amp is open-source software under the <a href="https://www.gnu.org/licenses/gpl-3.0.html">GPL 3.0</a>: no price, no ads, no account and no subscription. The source code is on <a href="https://github.com/Breno-de-Angelo/guitar_virtual_amp">GitHub</a>.</p></div>
+          </details>
+          <details>
+            <summary data-i18n="q2">What do I need to plug my guitar in?</summary>
+            <div><p data-i18n="a2">An audio interface with an instrument input (Hi-Z) gives the best sound and the lowest latency. A computer's line input or a USB guitar cable also works. Listen on headphones or monitors connected to the same interface.</p></div>
+          </details>
+          <details>
+            <summary data-i18n="q3">Why do Windows and macOS warn me about the installer?</summary>
+            <div><p data-i18n="a3">Both systems warn about apps that aren't signed with a paid developer certificate. The files are built in the open by GitHub Actions from the code you can read, and you can check them against SHA256SUMS.txt. The install steps above show how to open the app anyway.</p></div>
+          </details>
+          <details>
+            <summary data-i18n="q4">Does the app send my data anywhere?</summary>
+            <div><p data-i18n="a4">No. Your sound is processed on your device and the app has no telemetry. It only goes online when you use TONE3000, Spotify or a YouTube search, and only to those services.</p></div>
+          </details>
+          <details>
+            <summary data-i18n="q5">How do I update?</summary>
+            <div><p data-i18n="a5">Download the new version from this page and install it over the old one. Your settings, presets and tabs stay where they are.</p></div>
+          </details>
+          <details>
+            <summary data-i18n="q6">Is there a version for iPhone or iPad?</summary>
+            <div><p data-i18n="a6">Not yet. The app runs on Windows, macOS, Linux and Android.</p></div>
+          </details>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <div class="wrap">
+      <div>
+        <p>Guitar Virtual Amp · © 2025-2026 Breno de Angelo</p>
+        <p data-i18n-html="license">Free software under the <a href="https://www.gnu.org/licenses/gpl-3.0.html">GNU GPL 3.0 or later</a>.</p>
+      </div>
+      <ul>
+        <li><a href="https://github.com/Breno-de-Angelo/guitar_virtual_amp" data-i18n="fSource">Source code</a></li>
+        <li><a href="https://github.com/Breno-de-Angelo/guitar_virtual_amp/releases" data-i18n="fReleases">Releases</a></li>
+        <li><a href="https://github.com/Breno-de-Angelo/guitar_virtual_amp/issues" data-i18n="fIssues">Report a problem</a></li>
+      </ul>
+    </div>
+  </footer>
+</body>
+</html>

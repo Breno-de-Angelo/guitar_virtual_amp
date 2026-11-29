@@ -5,6 +5,9 @@ take their colors and sizes from that module instead of hardcoding them. This is
 4.1. The direction below was chosen without a design review, so treat it as a first proposal:
 changing a value in `style.rs` changes it everywhere.
 
+The download page (`site/`) follows the same guide: `site/assets/css/site.css` copies the
+palette below, and the test `style::tests::site_colors_match_the_palette` fails when the two
+differ. Change a color in both places.
 ## Direction
 
 A dark pedalboard: near-black background, dark gray cards, and one warm amber accent
@@ -16,7 +19,7 @@ color so a chain can be read at a glance. A light theme mirrors it for daylight 
 
 | Role | Dark | Light | Used for |
 |---|---|---|---|
-| `accent` | `#FFAA3C` | `#CD6E00` | selection, active page, knob arcs without a family color |
+| `accent` | `#FFAA3C` | `#A85A00` | selection, active page, knob arcs without a family color |
 | `background` | `#161619` | `#F4F3F0` | page background |
 | `panel` | `#1E1E22` | `#EAE8E4` | top bar, navigation |
 | `card` / `card_stroke` | `#28282D` / `#3C3C44` | `#FCFCFA` / `#CDCAC4` | pedal cards, page sections |

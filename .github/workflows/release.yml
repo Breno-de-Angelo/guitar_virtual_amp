@@ -1,0 +1,250 @@
+# Builds the installers and publishes a GitHub release. See docs/releasing.md.
+#
+# - Pushing a tag vX.Y.Z (made by scripts/release.sh) runs the tests, builds every
+#   package and publishes the release with them, SHA256SUMS.txt and the version's
+#   CHANGELOG.md section as notes. Versions with a suffix (v1.0.0-beta.1) are
+#   prereleases, which the website's "Install" button skips.
+# - Running it by hand (Actions > Release > Run workflow) builds the same packages
+#   as workflow artifacts and publishes nothing: a dry run.
+#
+# Asset names have no version in them, so the website can link to
+# https://github.com/<repo>/releases/latest/download/<name>. Keep them in sync
+# with ASSETS in site/assets/js/site.js.
+name: Release
+on:
+  push:
+    tags: ["v[0-9]+.[0-9]+.[0-9]+*"]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+env:
+  CARGO_TERM_COLOR: always
+  PRODUCT: guitar-virtual-amp
+jobs:
+  check:
+    name: Check the version
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - id: version
+        name: Tag matches Cargo.toml and CHANGELOG.md
+        run: |
+          version=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "Cargo.toml version: $version"
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+              echo "::error::Tag $GITHUB_REF_NAME doesn't match the workspace version $version (run scripts/release.sh)"
+              exit 1
+            fi
+            if ! grep -q "^## \[$version\]" CHANGELOG.md; then
+              echo "::error::CHANGELOG.md has no section for $version"
+              exit 1
+            fi
+          fi
+
+  test:
+    name: Tests
+    uses: ./.github/workflows/ci.yml
+
+  linux:
+    name: Linux packages
+    needs: check
+    # The oldest supported runner, so the binary runs on glibc 2.35 and newer
+    # (Ubuntu 22.04, Debian 12, Fedora 36...).
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install system libraries
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libasound2-dev pkg-config
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install cargo-packager
+        run: cargo install cargo-packager --locked --version 0.11.8
+      - name: Build
+        run: cargo build --release --locked -p guitar_desktop --bin guitar_desktop
+      - name: Package (.deb and AppImage)
+        env:
+          # linuxdeploy is itself an AppImage; the runner has no FUSE.
+          APPIMAGE_EXTRACT_AND_RUN: "1"
+        run: |
+          cargo packager -p guitar_desktop --release --formats deb,appimage --out-dir dist-raw
+          mkdir dist
+          mv dist-raw/*.deb "dist/$PRODUCT-linux-amd64.deb"
+          mv dist-raw/*.AppImage "dist/$PRODUCT-linux-x86_64.AppImage"
+          ls -l dist
+      - uses: actions/upload-artifact@v7
+        with:
+          name: linux
+          path: dist/*
+          if-no-files-found: error
+
+  windows:
+    name: Windows installer
+    needs: check
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install cargo-packager
+        run: cargo install cargo-packager --locked --version 0.11.8
+      - name: Build
+        run: cargo build --release --locked -p guitar_desktop --bin guitar_desktop
+      - name: Package (NSIS installer)
+        shell: bash
+        run: |
+          cargo packager -p guitar_desktop --release --formats nsis --out-dir dist-raw
+          mkdir dist
+          mv dist-raw/*-setup.exe "dist/$PRODUCT-windows-x64-setup.exe"
+          ls -l dist
+      - uses: actions/upload-artifact@v7
+        with:
+          name: windows
+          path: dist/*
+          if-no-files-found: error
+
+  macos:
+    name: macOS disk image (universal)
+    needs: check
+    runs-on: macos-latest
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - name: Install cargo-packager
+        run: cargo install cargo-packager --locked --version 0.11.8
+      - name: Build (Apple silicon and Intel, joined into one binary)
+        run: |
+          for target in aarch64-apple-darwin x86_64-apple-darwin; do
+            cargo build --release --locked -p guitar_desktop --bin guitar_desktop --target "$target"
+          done
+          mkdir -p target/universal-apple-darwin/release
+          lipo -create -output target/universal-apple-darwin/release/guitar_desktop \
+            target/aarch64-apple-darwin/release/guitar_desktop \
+            target/x86_64-apple-darwin/release/guitar_desktop
+          lipo -info target/universal-apple-darwin/release/guitar_desktop
+      - name: Package (.app in a .dmg)
+        run: |
+          cargo packager -p guitar_desktop --release --formats app \
+            --binaries-dir target/universal-apple-darwin/release --out-dir dist-raw
+          app=$(find dist-raw -maxdepth 1 -name '*.app' | head -n 1)
+          # Ad-hoc signature over the whole bundle. Without a Developer ID the app
+          # isn't notarized, but a signed bundle gets macOS's "Open Anyway" path
+          # instead of the "app is damaged" error that unsigned bundles get.
+          codesign --force --deep --sign - "$app"
+          codesign --verify --deep --strict "$app"
+          mkdir dmg-root dist
+          cp -R "$app" dmg-root/
+          ln -s /Applications dmg-root/Applications
+          hdiutil create -volname "Guitar Virtual Amp" -srcfolder dmg-root -fs HFS+ -format UDZO \
+            -ov "dist/$PRODUCT-macos-universal.dmg"
+          ls -l dist
+      - uses: actions/upload-artifact@v7
+        with:
+          name: macos
+          path: dist/*
+          if-no-files-found: error
+
+  android:
+    name: Android APK
+    needs: check
+    runs-on: ubuntu-latest
+    env:
+      HAS_KEY: ${{ secrets.ANDROID_KEYSTORE_BASE64 != '' && secrets.ANDROID_KEYSTORE_PASSWORD != '' }}
+    steps:
+      - name: Release key present?
+        if: env.HAS_KEY != 'true'
+        run: |
+          echo "::warning::No ANDROID_KEYSTORE_BASE64/ANDROID_KEYSTORE_PASSWORD secrets: this release has no APK (docs/releasing.md explains how to add the key)."
+      - uses: actions/checkout@v7
+        if: env.HAS_KEY == 'true'
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        if: env.HAS_KEY == 'true'
+        with:
+          targets: armv7-linux-androideabi,aarch64-linux-android,x86_64-linux-android
+      - name: Install cargo-apk
+        if: env.HAS_KEY == 'true'
+        run: cargo install cargo-apk --locked --version 0.10.0
+      - name: Build and sign
+        if: env.HAS_KEY == 'true'
+        env:
+          # The runner's default NDK (ANDROID_NDK_ROOT) and SDK (ANDROID_HOME).
+          # These two override the debug keystore named in guitar_android/Cargo.toml.
+          CARGO_APK_RELEASE_KEYSTORE: ${{ runner.temp }}/release.keystore
+          CARGO_APK_RELEASE_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$CARGO_APK_RELEASE_KEYSTORE"
+          cargo apk build -p guitar_android --release
+          rm -f "$CARGO_APK_RELEASE_KEYSTORE"
+          mkdir dist
+          mv target/release/apk/guitar_virtual_amp.apk "dist/$PRODUCT-android.apk"
+          ls -l dist
+      - uses: actions/upload-artifact@v7
+        if: env.HAS_KEY == 'true'
+        with:
+          name: android
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    name: Publish the release
+    if: github.ref_type == 'tag'
+    needs: [check, test, linux, windows, macos, android]
+    runs-on: ubuntu-latest
+    permissions:
+      # The only job that can write to the repository; it runs no third-party actions.
+      contents: write
+    env:
+      VERSION: ${{ needs.check.outputs.version }}
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Checksums
+        working-directory: dist
+        run: sha256sum -- * | tee SHA256SUMS.txt
+      - name: Release notes from CHANGELOG.md
+        run: |
+          awk -v v="$VERSION" '
+            $0 ~ "^## \\[" v "\\]" { on = 1; next }
+            on && /^## \[/ { exit }
+            on { print }
+          ' CHANGELOG.md > notes.md
+          {
+            echo
+            echo "**Install:** https://breno-de-angelo.github.io/guitar_virtual_amp/"
+            echo
+            echo "Checksums are in \`SHA256SUMS.txt\` (\`sha256sum -c SHA256SUMS.txt --ignore-missing\`)."
+          } >> notes.md
+          cat notes.md
+      - name: Create the release (draft until every file is uploaded)
+        run: |
+          prerelease=()
+          case "$VERSION" in *-*) prerelease=(--prerelease) ;; esac
+          gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --draft \
+            --title "Guitar Virtual Amp $VERSION" --notes-file notes.md "${prerelease[@]}"
+          gh release edit "$GITHUB_REF_NAME" --draft=false
