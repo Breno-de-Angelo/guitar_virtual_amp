@@ -248,7 +248,7 @@ backing = [{ riff = "pads", preset = "Classic Rock Rhythm", gain_db = -7.0 }]
 bass = "bass_solo"
 drums = "solo"
 setup = [
-    { click = "🎯 Prática" },
+    { click = "🎯 Practice" },
     { key = "Space" },
 ]
 

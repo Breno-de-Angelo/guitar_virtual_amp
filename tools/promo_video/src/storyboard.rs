@@ -344,7 +344,7 @@ impl Storyboard {
             }
             let duration = self.duration(s);
             if let Some(p) = &s.page
-                && guitar_core::frontend::gui::Page::from_label(p).is_none()
+                && guitar_core::frontend::gui::Page::from_key(p).is_none()
             {
                 return Err(at(&format!("unknown page '{p}'")));
             }

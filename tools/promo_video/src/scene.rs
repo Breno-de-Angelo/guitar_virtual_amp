@@ -318,7 +318,7 @@ pub fn app_scene(ctx: &Ctx, scene: &Scene) -> Result<(AppDriver, SceneAudio), St
         settings.last_tab = Some(write_tab(ctx, scene)?);
     }
     let page = match &scene.page {
-        Some(p) => Page::from_label(p),
+        Some(p) => Page::from_key(p),
         None if scene.tab => Some(Page::Tabs),
         None => Some(Page::Pedalboard),
     };
@@ -453,7 +453,7 @@ impl AppDriver {
         } else if let Some(key) = &a.key {
             self.key(key);
         } else if let Some(page) = &a.page {
-            self.harness.state_mut().set_page(Page::from_label(page).expect("checked when loading"));
+            self.harness.state_mut().set_page(Page::from_key(page).expect("checked when loading"));
         } else {
             return Err(format!("scene '{}': setup actions can click, key or page", self.scene_id));
         }
@@ -536,7 +536,7 @@ impl AppDriver {
             } else if let Some(key) = &a.key {
                 self.key(key);
             } else if let Some(page) = &a.page {
-                let page = Page::from_label(page).expect("checked when loading");
+                let page = Page::from_key(page).expect("checked when loading");
                 self.harness.state_mut().set_page(page);
             } else if let Some(amount) = a.scroll {
                 let pos = self.cursor.unwrap_or(self.size.to_pos2() * 0.5);
