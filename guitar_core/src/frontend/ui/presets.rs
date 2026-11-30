@@ -217,7 +217,8 @@ pub struct PresetPanel {
     confirm_delete: Option<PathBuf>,
     /// Heading of the song whose estimated tones are about to be deleted.
     confirm_delete_song: Option<String>,
-    confirm_overwrite: Option<PathBuf>,
+    /// Exact destination and contents the user is being asked to replace.
+    confirm_overwrite: Option<(PathBuf, Preset)>,
     /// Whether the "Save current chain" form is shown.
     save_open: bool,
     /// Give the name field the keyboard focus on the next frame.
@@ -291,6 +292,7 @@ impl PresetPanel {
     /// saved as the user's own (no estimated tag, its track tag kept); a
     /// factory preset only lends its name.
     pub fn prefill_from(&mut self, preset_ref: &PresetRef) {
+        self.confirm_overwrite = None;
         let Some(preset) = load_preset_ref(preset_ref) else { return };
         let kind = PresetKind::of(preset_ref, &preset);
         self.save_name = if kind == PresetKind::Estimated { own_copy_name(&preset.name) } else { preset.name.clone() };
@@ -323,6 +325,7 @@ impl PresetPanel {
     /// Shows the "Save current chain" form with the name field focused (for
     /// Ctrl+S when the chain isn't a user preset yet).
     pub fn open_save_form(&mut self) {
+        self.confirm_overwrite = None;
         self.save_open = true;
         self.status = None;
         self.focus_save_name = true;
@@ -373,35 +376,104 @@ impl PresetPanel {
         }
     }
 
-    /// Saves the chain under the name in the form. Returns the saved file.
-    pub fn save(&mut self, pedals: &[PedalInstance], overwrite: bool) -> Option<PathBuf> {
+    /// A new name never overwrites silently. Only a readable, non-estimated
+    /// user preset can be offered for deliberate replacement.
+    fn save_as(&mut self, pedals: &[PedalInstance], dir: Option<&Path>) -> bool {
+        self.confirm_overwrite = None;
         if self.save_name.trim().is_empty() {
             self.set_status(tr("Enter a name before saving", "Digite um nome antes de salvar"), true);
-            return None;
+            return false;
         }
-        let Some(dir) = preset::user_preset_dir() else {
+        let Some(dir) = dir else {
             self.set_status(tr("No writable preset directory on this platform", "Sem pasta gravável para presets nesta plataforma"), true);
-            return None;
+            return false;
         };
         let preset = self.current_preset(pedals);
-        let path = dir.join(format!("{}.json", preset::sanitize_file_stem(&preset.name)));
-        if path.exists() && !overwrite {
-            self.confirm_overwrite = Some(path);
-            return None;
+        match preset::create_named(&preset, dir) {
+            Ok(path) => {
+                self.set_status(trf!("Saved \"{}\"", "\"{}\" salvo", preset.name), false);
+                self.events.push(PresetFileEvent::Saved(path, preset.name));
+                self.refresh();
+                true
+            }
+            Err(e) => {
+                let path = dir.join(format!("{}.json", preset::sanitize_file_stem(&preset.name)));
+                if matches!(&e, preset::PresetError::Io(e) if e.kind() == std::io::ErrorKind::AlreadyExists)
+                    && path.symlink_metadata().is_ok_and(|m| m.is_file())
+                    && let Ok(previous) = preset::load_from_file(&path)
+                    && !previous.is_estimated()
+                {
+                    self.confirm_overwrite = Some((path, previous));
+                    self.status = None;
+                } else {
+                    self.set_status(trf!("Save failed: {e}", "Falha ao salvar: {e}"), true);
+                }
+                false
+            }
         }
-        self.confirm_overwrite = None;
+    }
+
+    fn replace_confirmed(&mut self, pedals: &[PedalInstance]) -> bool {
+        let Some((path, previous)) = self.confirm_overwrite.take() else { return false };
+        let preset = self.current_preset(pedals);
+        let filename = format!("{}.json", preset::sanitize_file_stem(&preset.name));
+        if path.file_name() != Some(filename.as_ref()) || !path.symlink_metadata().is_ok_and(|m| m.is_file())
+            || preset::load_from_file(&path).ok().as_ref() != Some(&previous)
+        {
+            self.set_status(tr("The name or file changed. Press Save again.", "O nome ou arquivo mudou. Clique em Salvar de novo."), true);
+            return false;
+        }
         match preset::save_to_file(&preset, &path) {
             Ok(()) => {
                 self.set_status(trf!("Saved \"{}\"", "\"{}\" salvo", preset.name), false);
-                self.events.push(PresetFileEvent::Saved(path.clone(), preset.name.clone()));
+                self.events.push(PresetFileEvent::Saved(path, preset.name));
                 self.refresh();
-                Some(path)
+                true
             }
             Err(e) => {
                 self.set_status(trf!("Save failed: {e}", "Falha ao salvar: {e}"), true);
-                None
+                false
             }
         }
+    }
+
+    /// Returns whether the setlist changed. Even an in-place rename sends
+    /// an event so the live chain shows the new display name.
+    fn rename_preset(&mut self, from: &Path, name: &str, prefs: &mut UiPrefs) -> bool {
+        let name = name.trim();
+        if name.is_empty() {
+            self.set_status(tr("Enter a name before renaming", "Digite um nome antes de renomear"), true);
+            return false;
+        }
+        match preset::rename_file(from, name) {
+            Ok(to) => {
+                let mut changed = false;
+                for entry in &mut prefs.setlist {
+                    if let PresetRef::User(path) = entry && path.as_path() == from && to != from {
+                        *path = to.clone();
+                        changed = true;
+                    }
+                }
+                self.events.push(PresetFileEvent::Renamed { from: from.to_owned(), to, name: name.to_string() });
+                self.set_status(trf!("Renamed to \"{name}\"", "Renomeado para \"{name}\""), false);
+                changed
+            }
+            Err(e) => {
+                self.set_status(trf!("Rename failed: {e}", "Falha ao renomear: {e}"), true);
+                false
+            }
+        }
+    }
+
+    fn delete_preset(&mut self, path: &Path, prefs: &mut UiPrefs) -> bool {
+        if let Err(e) = preset::delete_file(path) {
+            self.set_status(trf!("Could not delete {}: {e}", "Não foi possível excluir {}: {e}", path.display()), true);
+            return false;
+        }
+        let before = prefs.setlist.len();
+        prefs.setlist.retain(|r| !matches!(r, PresetRef::User(p) if p == path));
+        self.events.push(PresetFileEvent::Deleted(path.to_owned()));
+        prefs.setlist.len() != before
     }
 
     /// Renders the page. Returns the preset the user loaded this frame, and
@@ -566,45 +638,14 @@ impl PresetPanel {
             }
 
             if let Some(path) = outcome.delete {
-                if let Err(e) = preset::delete_file(&path) {
-                    self.set_status(trf!("Delete failed: {e}", "Falha ao excluir: {e}"), true);
-                }
-                prefs.setlist.retain(|r| r != &PresetRef::User(path.clone()));
-                prefs_changed = true;
-                self.events.push(PresetFileEvent::Deleted(path.clone()));
+                prefs_changed |= self.delete_preset(&path, prefs);
                 self.confirm_delete = None;
                 self.refresh();
             }
 
             if let Some((old_path, new_name)) = outcome.rename {
-                if new_name.trim().is_empty() {
-                    self.set_status(tr("Enter a name before renaming", "Digite um nome antes de renomear"), true);
-                } else if let Ok(mut preset) = preset::load_from_file(&old_path) {
-                    preset.name = new_name.trim().to_string();
-                    let new_path =
-                        old_path.with_file_name(format!("{}.json", preset::sanitize_file_stem(&preset.name)));
-                    match preset::save_to_file(&preset, &new_path) {
-                        Ok(()) => {
-                            self.events.push(PresetFileEvent::Renamed {
-                                from: old_path.clone(),
-                                to: new_path.clone(),
-                                name: preset.name.clone(),
-                            });
-                            if new_path != old_path {
-                                let _ = preset::delete_file(&old_path);
-                                for entry in prefs.setlist.iter_mut() {
-                                    if *entry == PresetRef::User(old_path.clone()) {
-                                        *entry = PresetRef::User(new_path.clone());
-                                        prefs_changed = true;
-                                    }
-                                }
-                            }
-                            self.set_status(trf!("Renamed to \"{}\"", "Renomeado para \"{}\"", preset.name), false);
-                        }
-                        Err(e) => self.set_status(trf!("Rename failed: {e}", "Falha ao renomear: {e}"), true),
-                    }
-                    self.refresh();
-                }
+                prefs_changed |= self.rename_preset(&old_path, &new_name, prefs);
+                self.refresh();
             }
 
             ui.add_space(style::space::M);
@@ -782,11 +823,8 @@ impl PresetPanel {
                             );
                             if ui.button(tr("Delete", "Excluir")).clicked() {
                                 for listing in &list {
-                                    let _ = preset::delete_file(&listing.path);
-                                    prefs.setlist.retain(|r| r != &PresetRef::User(listing.path.clone()));
-                                    self.events.push(PresetFileEvent::Deleted(listing.path.clone()));
+                                    outcome.prefs_changed |= self.delete_preset(&listing.path, prefs);
                                 }
-                                outcome.prefs_changed = true;
                                 self.confirm_delete_song = None;
                                 self.refresh();
                             }
@@ -839,6 +877,9 @@ impl PresetPanel {
                         label.on_hover_text(tooltip);
                         field = field.on_hover_text(tooltip);
                     }
+                    if i == 0 && field.changed() {
+                        self.confirm_overwrite = None;
+                    }
                     if i == 0 && focus_name {
                         field.request_focus();
                     }
@@ -853,11 +894,12 @@ impl PresetPanel {
             } else {
                 ui.horizontal_wrapped(|ui| add_fields(ui, false));
             }
-            if self.confirm_overwrite.is_some() {
+            if let Some((_, previous)) = &self.confirm_overwrite {
+                let name = previous.name.clone();
                 ui.horizontal_wrapped(|ui| {
-                    ui.colored_label(palette.warn, trf!("\"{}\" already exists.", "\"{}\" já existe.", self.save_name.trim()));
-                    if ui.button(tr("Overwrite", "Substituir")).clicked() && self.save(current_pedals, true).is_some() {
-                        close = true;
+                    ui.colored_label(palette.warn, trf!("Replace the saved preset \"{name}\"?", "Substituir o preset salvo \"{name}\"?"));
+                    if ui.button(tr("Overwrite", "Substituir")).clicked() {
+                        close |= self.replace_confirmed(current_pedals);
                     }
                     if ui.button(tr("Cancel", "Cancelar")).clicked() {
                         self.confirm_overwrite = None;
@@ -871,7 +913,7 @@ impl PresetPanel {
                 });
             }
         });
-        if save && self.save(current_pedals, false).is_some() {
+        if !close && save && self.save_as(current_pedals, preset::user_preset_dir().as_deref()) {
             close = true;
         }
         if close {
@@ -892,6 +934,7 @@ impl PresetPanel {
                 .save_file()
         {
             let preset = self.current_preset(current_pedals);
+            // The desktop system save dialog already confirms replacement.
             match preset::save_to_file(&preset, &path) {
                 Ok(()) => self.set_status(trf!("Exported to {}", "Exportado para {}", path.display()), false),
                 Err(e) => self.set_status(trf!("Export failed: {e}", "Falha ao exportar: {e}"), true),
@@ -901,12 +944,12 @@ impl PresetPanel {
 
     #[cfg(target_os = "android")]
     fn export_button(&mut self, ui: &mut Ui, current_pedals: &[PedalInstance]) {
-        ui.label(tr("Export path:", "Caminho:"));
+        ui.label(tr("New export path:", "Novo caminho para exportar:"));
         ui.text_edit_singleline(&mut self.manual_path);
         if ui.button(tr("Export current", "Exportar atual")).clicked() && !self.manual_path.trim().is_empty() {
             let preset = self.current_preset(current_pedals);
             let path = PathBuf::from(self.manual_path.trim());
-            match preset::save_to_file(&preset, &path) {
+            match preset::save_new_to_file(&preset, &path) {
                 Ok(()) => self.set_status(trf!("Exported to {}", "Exportado para {}", path.display()), false),
                 Err(e) => self.set_status(trf!("Export failed: {e}", "Falha ao exportar: {e}"), true),
             }
@@ -1125,6 +1168,109 @@ fn setlist_star(ui: &mut Ui, prefs: &mut UiPrefs, preset_ref: &PresetRef) -> boo
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
+
+    #[test]
+    fn save_as_mine_never_overwrites_the_estimate() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut estimate = load_preset_ref(&PresetRef::Factory("Rock Lead".into())).unwrap();
+        estimate.name = "Solo (timbre estimado)".into();
+        estimate.tags = vec![ESTIMATED_TAG.into(), "faixa:solo".into()];
+        let source = dir.path().join("Solo.json"); // Same filename as the suggested copy.
+        preset::save_to_file(&estimate, &source).unwrap();
+        let original = fs::read(&source).unwrap();
+
+        let mut panel = PresetPanel::new();
+        panel.prefill_from(&PresetRef::User(source.clone()));
+        assert!(!panel.save_as(&[], Some(dir.path())));
+        assert!(panel.take_file_events().is_empty());
+        panel.save_name = "My solo".into();
+        assert!(panel.save_as(&[], Some(dir.path())));
+        let copy = dir.path().join("My_solo.json");
+        assert_eq!(panel.take_file_events(), [PresetFileEvent::Saved(copy.clone(), "My solo".into())]);
+        assert_eq!(preset::load_from_file(&copy).unwrap().tags, ["faixa:solo"]);
+        assert_eq!(fs::read(&source).unwrap(), original);
+    }
+
+    #[test]
+    fn confirmed_overwrite_is_bound_to_the_preset_shown() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut preset = load_preset_ref(&PresetRef::Factory("Rock Lead".into())).unwrap();
+        preset.name = "Encore".into();
+        let path = preset::create_named(&preset, dir.path()).unwrap();
+        let mut panel = PresetPanel::new();
+        panel.save_name = preset.name.clone();
+        assert!(!panel.save_as(&[], Some(dir.path())));
+        assert_eq!(preset::load_from_file(&path).unwrap(), preset, "first press must not replace");
+        panel.save_name = "Other".into();
+        assert!(!panel.replace_confirmed(&[]));
+        panel.save_name = preset.name.clone();
+        assert!(!panel.save_as(&[], Some(dir.path())));
+        preset.artist = Some("External edit".into());
+        preset::save_to_file(&preset, &path).unwrap();
+        assert!(!panel.replace_confirmed(&[]));
+        assert_eq!(preset::load_from_file(&path).unwrap(), preset);
+        assert!(!panel.save_as(&[], Some(dir.path())));
+        assert!(panel.replace_confirmed(&[]));
+        assert!(preset::load_from_file(&path).unwrap().pedals.is_empty());
+    }
+
+    #[test]
+    fn explicit_save_replaces_the_loaded_path_not_the_display_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut expected = load_preset_ref(&PresetRef::Factory("Rock Lead".into())).unwrap();
+        expected.song = Some("Encore".into());
+        let loaded = dir.path().join("imported.json");
+        let other = dir.path().join("Rock_Lead.json");
+        preset::save_to_file(&expected, &loaded).unwrap();
+        fs::write(&other, b"leave this file alone").unwrap();
+
+        let mut panel = PresetPanel::new();
+        panel.prefill_from(&PresetRef::User(loaded.clone()));
+        panel.save_changes(&loaded, &[]);
+        expected.pedals.clear();
+        assert_eq!(preset::load_from_file(&loaded).unwrap(), expected);
+        assert_eq!(panel.take_file_events(), [PresetFileEvent::Saved(loaded, expected.name)]);
+        assert_eq!(fs::read(other).unwrap().as_slice(), b"leave this file alone");
+    }
+
+    #[test]
+    fn setlist_and_file_events_follow_only_successful_renames_and_deletes() {
+        let dir = tempfile::tempdir().unwrap();
+        let preset = load_preset_ref(&PresetRef::Factory("Rock Lead".into())).unwrap();
+        let from = preset::create_named(&preset, dir.path()).unwrap();
+        let to = dir.path().join("Encore.json");
+        let blocked = dir.path().join("Busy.json");
+        fs::create_dir(&blocked).unwrap();
+        let keep = PresetRef::User(blocked.clone());
+        let old = PresetRef::User(from.clone());
+        let new = PresetRef::User(to.clone());
+        let mut prefs = UiPrefs { setlist: vec![old.clone(), keep.clone(), old.clone()], ..Default::default() };
+        let mut panel = PresetPanel::new();
+
+        assert!(!panel.rename_preset(&from, "Busy", &mut prefs));
+        assert_eq!(prefs.setlist, [old.clone(), keep.clone(), old]);
+        assert!(panel.take_file_events().is_empty());
+        assert_eq!(preset::load_from_file(&from).unwrap(), preset);
+        assert!(blocked.is_dir());
+
+        assert!(panel.rename_preset(&from, "Encore", &mut prefs));
+        assert!(!from.exists());
+        assert_eq!(preset::load_from_file(&to).unwrap().name, "Encore");
+        assert_eq!(prefs.setlist, [new.clone(), keep.clone(), new]);
+        assert_eq!(panel.take_file_events(), [PresetFileEvent::Renamed { from, to: to.clone(), name: "Encore".into() }]);
+        // The setlist path doesn't change, but the current preset still needs its new name.
+        assert!(!panel.rename_preset(&to, "encore", &mut prefs));
+        assert_eq!(panel.take_file_events(), [PresetFileEvent::Renamed { from: to.clone(), to: to.clone(), name: "encore".into() }]);
+
+        // As in a song-group deletion, only the successful member goes away.
+        assert!(!panel.delete_preset(&blocked, &mut prefs));
+        assert!(panel.delete_preset(&to, &mut prefs));
+        assert_eq!(prefs.setlist, [keep]);
+        assert_eq!(panel.take_file_events(), [PresetFileEvent::Deleted(to.clone())]);
+        assert!(!to.exists());
+        assert!(panel.status.unwrap().1, "the group still reports the failed deletion");
+    }
 
     #[test]
     fn stepping_wraps_and_starts_at_the_ends() {

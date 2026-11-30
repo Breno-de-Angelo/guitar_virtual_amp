@@ -1,8 +1,10 @@
 use std::fmt;
 use std::fs;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+use tempfile::NamedTempFile;
 
 use super::pedals::PedalInstance;
 
@@ -70,15 +72,90 @@ impl From<serde_json::Error> for PresetError {
     }
 }
 
-/// Serializes `preset` to pretty-printed JSON and writes it to `path`,
-/// creating any missing parent directories first.
+fn parent_dir(path: &Path) -> &Path {
+    path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."))
+}
+
+/// Finish writing the JSON before making any change to the destination.
+fn stage(preset: &Preset, path: &Path) -> Result<NamedTempFile, PresetError> {
+    let dir = parent_dir(path);
+    fs::create_dir_all(dir)?;
+    let mut file = NamedTempFile::new_in(dir)?;
+    file.write_all(&serde_json::to_vec_pretty(preset)?)?;
+    file.as_file().sync_all()?;
+    Ok(file)
+}
+
+/// Writes pretty-printed JSON, replacing `path` if it exists. Used for an
+/// explicit save of a loaded preset and for regenerated tone estimates.
+/// Missing parent directories are created first.
 pub fn save_to_file(preset: &Preset, path: &Path) -> Result<(), PresetError> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let json = serde_json::to_string_pretty(preset)?;
-    fs::write(path, json)?;
+    stage(preset, path)?.persist(path).map_err(|e| e.error)?;
     Ok(())
+}
+
+fn name_in_use(path: &Path) -> PresetError {
+    let message = crate::trf!("{} already exists; choose another name", "{} já existe; escolha outro nome", path.display());
+    io::Error::new(io::ErrorKind::AlreadyExists, message).into()
+}
+
+/// Publish to a new path only, even if it became occupied after the user
+/// chose it (including by a broken symlink, for which `exists()` is false).
+pub(crate) fn save_new_to_file(preset: &Preset, path: &Path) -> Result<(), PresetError> {
+    stage(preset, path)?.persist_noclobber(path).map_err(|e| {
+        if e.error.kind() == io::ErrorKind::AlreadyExists { name_in_use(path) } else { e.error.into() }
+    })?;
+    Ok(())
+}
+
+/// Compare actual directory entries, not display names or the cached listing:
+/// even a directory or an unreadable preset occupies its name. For a rename
+/// onto the source's own spelling (ignoring case), keep its original path.
+fn path_for_name(dir: &Path, name: &str, source: Option<&Path>) -> Result<PathBuf, PresetError> {
+    let filename = format!("{}.json", sanitize_file_stem(name));
+    let key = filename.to_lowercase();
+    let mut dest = dir.join(filename);
+    fs::create_dir_all(dir)?;
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let entry_name = entry.file_name();
+        if entry_name.to_str().is_some_and(|s| s.to_lowercase() == key) {
+            let Some(from) = source.filter(|p| p.file_name() == Some(entry_name.as_os_str())) else {
+                return Err(name_in_use(&entry.path()));
+            };
+            dest = from.to_owned();
+        }
+    }
+    Ok(dest)
+}
+
+/// Saves a new user preset without replacing another preset with a colliding name.
+pub(crate) fn create_named(preset: &Preset, dir: &Path) -> Result<PathBuf, PresetError> {
+    let path = path_for_name(dir, &preset.name, None)?;
+    save_new_to_file(preset, &path)?;
+    Ok(path)
+}
+
+/// Change the JSON name in place if its filename still fits. Otherwise
+/// publish the new file first; never unlink the source on a collision.
+pub(crate) fn rename_file(from: &Path, name: &str) -> Result<PathBuf, PresetError> {
+    let mut preset = load_from_file(from)?;
+    preset.name = name.to_string();
+    let to = path_for_name(parent_dir(from), name, Some(from))?;
+    if to == from {
+        save_to_file(&preset, from)?;
+    } else {
+        save_new_to_file(&preset, &to)?;
+        // Don't try to roll back by deleting a path another writer may now own.
+        fs::remove_file(from).map_err(|e| {
+            let message = crate::trf!(
+                "saved a copy at {}, but could not remove {}: {e}",
+                "uma cópia foi salva em {}, mas não foi possível remover {}: {e}", to.display(), from.display()
+            );
+            io::Error::new(e.kind(), message)
+        })?;
+    }
+    Ok(to)
 }
 
 /// Reads and deserializes a [`Preset`] from `path`.
@@ -246,6 +323,64 @@ mod tests {
 
         // Clean up.
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_destination_occupied_after_name_selection_is_not_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let preset = sample_preset();
+        let path = path_for_name(dir.path(), &preset.name, None).unwrap();
+        // A foreign file arrived after the name check. It is not in list_presets.
+        let bytes = b"keep even non-preset contents\x00";
+        fs::write(&path, bytes).unwrap();
+        assert!(save_new_to_file(&preset, &path).is_err());
+        assert_eq!(fs::read(&path).unwrap().as_slice(), bytes);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn sanitized_and_case_collisions_leave_both_files_intact() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut preset = sample_preset();
+        let source = create_named(&preset, dir.path()).unwrap();
+        preset.name = "Pré Amp".into();
+        preset.pedals.clear();
+        let occupied = create_named(&preset, dir.path()).unwrap();
+        let original = fs::read(&source).unwrap();
+        let other = fs::read(&occupied).unwrap();
+        for name in ["Pré/Amp", "PRÉ AMP"] {
+            preset.name = name.into();
+            assert!(create_named(&preset, dir.path()).is_err());
+            assert!(rename_file(&source, name).is_err());
+            assert_eq!(fs::read(&source).unwrap(), original);
+            assert_eq!(fs::read(&occupied).unwrap(), other);
+        }
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn rename_onto_own_stem_changes_only_the_display_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut expected = sample_preset();
+        let path = create_named(&expected, dir.path()).unwrap();
+        for name in ["Test/Preset", "test preset"] {
+            assert_eq!(rename_file(&path, name).unwrap(), path);
+            expected.name = name.into();
+            assert_eq!(load_from_file(&path).unwrap(), expected);
+        }
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_dangling_link_is_an_occupied_destination() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("link.json");
+        let missing = dir.path().join("missing.json");
+        std::os::unix::fs::symlink(&missing, &path).unwrap();
+        assert!(save_new_to_file(&sample_preset(), &path).is_err());
+        assert_eq!(fs::read_link(path).unwrap(), missing);
+        assert!(!missing.exists());
     }
 
     #[test]
