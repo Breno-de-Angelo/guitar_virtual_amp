@@ -695,17 +695,6 @@ impl DeviceManager {
             }
             ui.end_row();
 
-            if matches!(status, AudioStatus::Running | AudioStatus::NoOutput) && self.input_route.count() > 1 {
-                let label = ui.label(tr("Input channel", "Canal de entrada"));
-                let mut index = usize::from(self.input_route.selected());
-                if egui::ComboBox::from_id_salt("settings_input_channel").width(combo_width)
-                    .show_index(ui, &mut index, usize::from(self.input_route.count()), |i| trf!("Input {}", "Entrada {}", i + 1))
-                    .labelled_by(label.id).changed() {
-                    self.choose_input_channel(index as u16, settings);
-                }
-                ui.label("");
-                ui.end_row();
-            }
             ui.label("Buffer");
             if self.switching_buffer.is_some() {
                 ui.horizontal(|ui| {
@@ -740,6 +729,16 @@ impl DeviceManager {
             ui.label("");
             ui.end_row();
         });
+        if status.is_running() || status == AudioStatus::NoOutput {
+            let count = self.input_route.count();
+            if count > 1 {
+                let mut index = usize::from(self.input_route.selected());
+                if egui::ComboBox::new("settings_input_channel", tr("Input channel", "Canal de entrada")).width(95.0)
+                    .show_index(ui, &mut index, usize::from(count), |i| trf!("Input {}", "Entrada {}", i + 1)).changed() {
+                    self.choose_input_channel(index as u16, settings);
+                }
+            }
+        }
         // The live numbers only while both streams run; the problem box
         // above covers the rest, and the grid's spinners a switch.
         if status.is_running() {

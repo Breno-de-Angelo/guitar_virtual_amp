@@ -22,6 +22,7 @@ struct Capture {
     name: String,
     step: u8,
     no_audio: bool,
+    route_channel: bool,
     theme: ThemePref,
     size: Vec2,
 }
@@ -30,6 +31,7 @@ fn plan(lang: &str, needle: &str) -> Vec<Capture> {
     let mut captures = Vec::new();
     for (step, label, no_audio) in [
         (1, "devices", false),
+        (1, "routed", false),
         (1, "devices_no_audio", true),
         (2, "buffer", false),
         (3, "latency", false),
@@ -45,6 +47,7 @@ fn plan(lang: &str, needle: &str) -> Vec<Capture> {
                         name: format!("onboarding_{suffix}"),
                         step,
                         no_audio,
+                        route_channel: label == "routed",
                         theme,
                         size,
                     });
@@ -89,25 +92,7 @@ pub(super) fn render(dir: &Path, needle: &str) -> Result<(), String> {
         // Body content may scroll at phone size; the way forward and the exit must not.
         use egui_kittest::kittest::Queryable;
         use guitar_core::shared::i18n::tr;
-        let next = match capture.step {
-            4 => tr("Use tone & continue", "Usar timbre e continuar"),
-            5 => tr("Finish setup", "Concluir"),
-            _ => tr("Continue", "Continuar"),
-        };
-        for action in [next, tr("Later", "Depois")] {
-            let rect = harness
-                .query_by_label(action)
-                .ok_or_else(|| format!("{}: missing {action}", capture.name))?
-                .rect();
-            if rect.left() < 0.0 || rect.top() < 0.0 || rect.right() > capture.size.x || rect.bottom() > capture.size.y
-            {
-                return Err(format!("{}: {action} outside viewport: {rect:?}", capture.name));
-            }
-        }
-        save(&mut harness, dir, &capture.name);
-        if capture.step == 1 && !capture.no_audio {
-            // Exercise the same picker as a live stream, with the fixed stereo
-            // example: the player, not the recommendation, makes the routing choice.
+        if capture.route_channel {
             let action = tr("Use input 2", "Usar entrada 2");
             harness
                 .query_by_label(action)
@@ -124,11 +109,45 @@ pub(super) fn render(dir: &Path, needle: &str) -> Result<(), String> {
                     capture.name
                 ));
             }
-            save(
-                &mut harness,
-                dir,
-                &capture.name.replacen("01_devices_", "01_routed_", 1),
-            );
+        }
+        let next = match capture.step {
+            4 => tr("Use tone & continue", "Usar timbre e continuar"),
+            5 => tr("Finish setup", "Concluir"),
+            _ => tr("Continue", "Continuar"),
+        };
+        for action in [next, tr("Later", "Depois")] {
+            let rect = harness
+                .query_by_label(action)
+                .ok_or_else(|| format!("{}: missing {action}", capture.name))?
+                .rect();
+            if rect.left() < 0.0 || rect.top() < 0.0 || rect.right() > capture.size.x || rect.bottom() > capture.size.y
+            {
+                return Err(format!("{}: {action} outside viewport: {rect:?}", capture.name));
+            }
+        }
+        save(&mut harness, dir, &capture.name);
+        if capture.route_channel {
+            // Check the unrestricted manual picker too. kittest's accessibility
+            // click doesn't depend on the menu's position on phone vs desktop.
+            harness
+                .query_by_role_and_label(
+                    eframe::egui::accesskit::Role::ComboBox,
+                    tr("Interface channel", "Canal da interface"),
+                )
+                .ok_or("missing interface channel picker")?
+                .click();
+            harness.run_steps(3);
+            harness
+                .query_by_label(tr("Input 1", "Entrada 1"))
+                .ok_or("first channel not in picker")?
+                .click();
+            harness.run_steps(3);
+            if harness.query_by_label(tr("Use input 2", "Usar entrada 2")).is_none() {
+                return Err(format!(
+                    "{}: switching back manually did not restore jack guidance",
+                    capture.name
+                ));
+            }
         }
     }
     Ok(())
@@ -269,17 +288,25 @@ mod tests {
         let mut names = HashSet::new();
         for lang in ["en", "pt"] {
             let captures = plan(lang, "");
-            assert_eq!(captures.len(), 24);
+            assert_eq!(captures.len(), 28);
             for theme in [ThemePref::Dark, ThemePref::Light] {
                 for size in [PHONE, WIDE] {
                     let views: Vec<_> = captures
                         .iter()
                         .filter(|s| s.theme == theme && s.size == size)
-                        .map(|s| (s.step, s.no_audio))
+                        .map(|s| (s.step, s.no_audio, s.route_channel))
                         .collect();
                     assert_eq!(
                         views,
-                        [(1, false), (1, true), (2, false), (3, false), (4, false), (5, false)]
+                        [
+                            (1, false, false),
+                            (1, false, true),
+                            (1, true, false),
+                            (2, false, false),
+                            (3, false, false),
+                            (4, false, false),
+                            (5, false, false)
+                        ]
                     );
                 }
             }
@@ -302,5 +329,8 @@ mod tests {
         assert_eq!(captures.len(), 1);
         assert_eq!(captures[0].name, name);
         assert!(plan("en", needle).is_empty());
+        let routed = plan("pt", "01_routed_pt_light_390x844");
+        assert_eq!(routed.len(), 1);
+        assert!(routed[0].route_channel && !routed[0].no_audio);
     }
 }

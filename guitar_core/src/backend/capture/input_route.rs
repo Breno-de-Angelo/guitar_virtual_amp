@@ -54,8 +54,9 @@ impl InputRoute {
         std::array::from_fn(|i| self.peaks[i].swap(0, Ordering::Relaxed))
     }
 
-    /// One selection read per callback. With the wizard closed, only convert the
-    /// selected sample of each frame. No locks, allocations or per-sample atomics.
+    /// One selection read per callback. With the wizard closed, only convert
+    /// the selected sample of each frame. The route itself takes no locks,
+    /// allocates nothing, and publishes no per-sample diagnostics.
     pub(super) fn capture<T: Copy>(
         &self,
         data: &[T],

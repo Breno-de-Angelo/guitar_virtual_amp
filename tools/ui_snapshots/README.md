@@ -19,8 +19,8 @@ GVA_SNAPSHOT_YOUTUBE="metallica one" GVA_YTDLP=/path/to/yt-dlp cargo run -- snap
 
 ## Setup wizard (opt-in)
 
-From `tools/ui_snapshots`, render the 24 shots per language to the same directory. The names
-include the language, so the two runs produce 48 distinct PNGs:
+From `tools/ui_snapshots`, render the 28 shots per language to the same directory. The names
+include the language, so the two runs produce 56 distinct PNGs:
 
 ```bash
 out=/tmp/gva-onboarding-shots
@@ -29,8 +29,8 @@ GVA_SNAPSHOT_LANG=en cargo run --release --locked -- "$out" onboarding &&
 GVA_SNAPSHOT_LANG=pt cargo run --release --locked -- "$out" onboarding
 ```
 
-Each run covers devices, buffer, latency, starter tone and finish, plus a separate devices
-view with no audio. Each view is captured in dark and light at 390x844 and 1280x820, at one
+Each run covers devices, buffer, latency, starter tone and finish, plus a disconnected
+view and a second devices view after clicking “Use input 2” on the stereo example (`01_routed`). Each view is captured in dark and light at 390x844 and 1280x820, at one
 pixel per point. `onboarding_<substring>` filters the portion of the PNG name after
 `onboarding_` (without `.png`) *before* creating any app. For example:
 

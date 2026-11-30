@@ -68,32 +68,18 @@ impl ChannelGuide {
         let mut pick = None;
         ui.add_enabled_ui(!io.recording, |ui| {
             ui.horizontal_wrapped(|ui| {
-                let label = ui.label(tr("Interface channel", "Canal da interface"));
-                egui::ComboBox::from_id_salt("onboarding_input_jack")
-                    .selected_text(trf!("Input {}", "Entrada {}", selected + 1))
+                let mut index = usize::from(selected);
+                // A native label sets the AccessKit combo name as well as the
+                // visible caption. An id-only combo has an explicit empty name.
+                if egui::ComboBox::new("onboarding_input_jack", tr("Interface channel", "Canal da interface"))
                     .width(95.0)
-                    .show_ui(ui, |ui| {
-                        egui::ScrollArea::vertical().id_salt("jack_list").show_rows(
-                            ui,
-                            ui.spacing().interact_size.y,
-                            usize::from(count),
-                            |ui, rows| {
-                                for i in rows {
-                                    if ui
-                                        .selectable_label(
-                                            i == usize::from(selected),
-                                            trf!("Input {}", "Entrada {}", i + 1),
-                                        )
-                                        .clicked()
-                                    {
-                                        pick = Some(i as u16);
-                                    }
-                                }
-                            },
-                        );
+                    .show_index(ui, &mut index, usize::from(count), |i| {
+                        trf!("Input {}", "Entrada {}", i + 1)
                     })
-                    .response
-                    .labelled_by(label.id);
+                    .changed()
+                {
+                    pick = Some(index as u16);
+                }
             });
             if let Some(index) = candidate {
                 let n = index + 1;
