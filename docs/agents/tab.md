@@ -1,64 +1,185 @@
-# Tab agent — real-recording benchmark (2026-11-30)
+# Tab agent — real recordings, 2026-11-30
 
-Working in `agent/tab` from `319ac4c`. Read-only baseline artifacts: the 45 previously exported GP5/sidecar pairs at `~/gva_real/app_head` (app at `7734deb`), selected by `eval_real_auto.tsv`. No real-song audio, annotations, checkpoints or per-song outputs belong in Git.
+Branch `agent/tab`, based on `319ac4c`. The requested baseline is the archived `7734deb` app, not a rerun or a raw model score. All 45 recordings now have complete, scored GP5 exports for both frozen candidates. No audio, labels, checkpoints, per-song exports or personal corpus files are in Git.
 
-## Protocol fixed before inspecting per-song scores
+## Result
 
-Use the audio song ID: `key = Path(audio).stem.casefold()` from the first manifest column. Reserve `ac_dc_highway_to_hell` and `pantera_walk` as failed alignments, never select settings on them and never pool them into the primary result. For the other 43 items take `hashlib.sha256(key.encode('utf-8')).digest()[0] % 2`: 0 = dev (16: 6 distorted / 4 clean / 6 acoustic), 1 = held-out test (27: 11 / 11 / 5). Files in `~/gva_agents/tab-out/{dev,test,suspect}.tsv` preserve manifest order and all columns. Settings are chosen only on dev. Also break out the six low-confidence (not known failed) items named in the roadmap, without removing them after seeing a score. Metrics are macro means of song-level scores, one-to-one matching across pooled guitar tracks at 50 ms; report baseline and candidate on identical references and songs.
+On 27 held-out songs, the largest gain is the **opt-in local electric model**: note F50 .370 → .420, Tab F1 .207 → .232. Distorted recall .287 → .447. This is a precision/recall trade, not a general improvement in fingering: held-out precision .439 → .398 and matched-string accuracy .530 → .521. The default GAPS change is smaller: F50 .372, Tab F1 .211, recall .369, matched strings .542. Its mean F50 gain over the archive is not statistically resolved. Do not silently select electric by song or distribute its EGDB-trained weights.
 
-## References and scorer (17:53 BRT)
+Each cell is **note F50 / Tab F1 / matched-string accuracy / precision / recall**. Macro mean over the same songs and corrected references; no offset criterion. The two known failed alignments are excluded from both primary splits.
 
-The legacy reader decodes Windows-1251 fields without breaking Windows-1252 text and only rescues clearly named guitars (not a track named “melody” or “solo”). Parser-only track inclusion was unchanged on all 45 selected pairs. The two task-identified Paranoid parts have fretted articulations, non-guitar MIDI patches and ambiguous role names. They are included by an explicit **reference** review, bound to this source file's SHA-256, not by a song-specific exception in the reader. Replaying the frozen transpose on the original cached features exactly reproduced all 113 rounded bar anchors, both archived track files and their old union. The new union is 1,736 rather than 1,587 notes (+170/−21 rows with the original unrounded deduplication). No other song's reference changed.
+| Split | n | Archived GAPS | New GAPS (default) | New electric (local) |
+|---|---:|---|---|---|
+| Dev | 16 | .419/.274/.614/.492/.388 | .425/.276/.621/.474/.411 | .438/.285/.621/.440/.462 |
+| Dev distorted | 6 | .333/.158/.455/.461/.267 | .344/.165/.473/.456/.284 | .365/.163/.449/.425/.341 |
+| Dev clean | 4 | .555/.416/.737/.570/.543 | .559/.412/.723/.536/.585 | .577/.454/.777/.532/.634 |
+| Dev acoustic | 6 | .416/.295/.690/.470/.406 | .416/.296/.702/.450/.423 | .419/.294/.688/.394/.467 |
+| Held-out | 27 | .370/.207/.530/.439/.353 | .372/.211/.542/.419/.369 | .420/.232/.521/.398/.469 |
+| Held-out distorted | 11 | .341/.185/.540/.467/.287 | .349/.194/.556/.451/.302 | .420/.235/.546/.412/.447 |
+| Held-out clean | 11 | .379/.223/.539/.418/.373 | .378/.225/.549/.397/.391 | .418/.232/.506/.397/.466 |
+| Held-out acoustic | 5 | .413/.219/.490/.421/.454 | .407/.216/.496/.398/.470 | .426/.226/.501/.371/.523 |
+| All accepted (descriptive, not another test set) | 43 | .388/.232/.561/.458/.366 | .391/.235/.571/.439/.385 | .427/.252/.558/.414/.466 |
 
-| Split | References | Old → corrected tracks | Old → corrected union notes |
+Paired, song-level bootstrap (10,000 resamples, seed 20261130), held-out change vs archive:
+
+- GAPS: F50 +.0016 [−.0036, +.0067], Tab F1 +.0039 [−.0022, +.0108], recall +.0166 [+.0119, +.0220]. Sixteen of 27 F50s improved. Distorted F50 +.0075 [+.0009, +.0135]; the five acoustic songs averaged **−.0057 F50**, not a win in every genre.
+- Electric: F50 +.0503 [+.0214, +.0818], Tab F1 +.0257 [−.0089, +.0680], recall +.1158 [+.0765, +.1601]. Twenty of 27 F50s improved. Distorted F50 +.0783 [+.0252, +.1351]. On 61,920 held-out reference attacks, archive/GAPS/electric produced 47,737/53,548/70,947 estimates, with 19,881/21,094/26,977 pitch matches. These are counts, not macro F1s.
+
+## Shipping changes
+
+- `guitar_crnn.rs`, `transcribe/mod.rs`: on **successful lead/rhythm separation** with built-in GAPS, keep the stock .30 onset/.10 frame decode. Read the *same* posteriors at .05/.03 and add an attack only if its peak is >.08 and an original attack on that part starts within 50 ms at an absolute interval of 5, 7, 12 or 19 semitones. No duplicate stock attacks, no weak-to-weak support and no second model inference. A distinct re-strike can shorten an overlapping tail. The built-in electric checkpoint uses .15 onset/.075 frame instead; offset .30 and 30 ms minimum duration are unchanged.
+- On the second separator's **rhythm** output only, keep detected repeats: absence of a pick burst there is poor evidence of a held note. The isolated/lead sustain merger remains on. No chord is synthesized, and stereo lead gating, track admission, quantization and the learned string decoder are not loosened. No separator, first-stage-only, failed second-stage and pan fallbacks, Basic Pitch and custom checkpoints keep stock **extraction**. `d255785` narrowed eligibility to the measured path: every full real-song export verifies that its second stage succeeded, so this did not change a reported prediction. The actual decoder settings were frozen at `94168a4` before held-out scoring.
+- `arrange.rs`: the guitar's second-percentile pitch still proposes a tuning. Veto a proposed Drop D only when E2 is ≥10% of all attacks, the entire sub-E tail is <10%, and E2 is at least twice as frequent as that tail. No song-title logic or change to bass tuning.
+- `gp_tabs.py` / `relabel_real_tabs.py`: decode untagged legacy text field-by-field, preserve Western names, recognize explicit Cyrillic guitar/bass/drum labels, and keep ambiguous roles ambiguous. `score_real_tabs.py` now constructs only nearby onset edges instead of dense song-by-song distance matrices; it preserves mir_eval's exact matched pairs, including tie order. Other changes are research/evaluation tools and this handoff. Outside the named core modules, the small `basic_pitch.rs` hook shares identical model outputs **only in paired test builds**. No UI, separator, preset, installer, model distribution or shared roadmap edit.
+
+## Where the notes went
+
+Corrected archived dev: 48,572 reference attacks, 38,044 predictions, 18,630 pitch/onset matches. **29,942** reference attacks had no pitch match; another **6,885** could not match a string (11,745 Tab matches). Distorted alone: 13,049 without pitch and 2,395 further without string. Only 119 dev pitches were outside the union of the exported guitars' 0–22 fret ranges. Tuning matters more for placement than for recovering all the missing notes.
+
+For diagnostics only, replay the 31 **saved mono** dev parts, original track selection and verified native beat grids. This is not the full-stereo result above. Distorted F50 / recall by stage of the branch-start GAPS decoder:
+
+| Stage | Estimates | Matched | F50 / recall |
+|---|---:|---:|---|
+| Raw CRNN | 10,680 | 4,684 | .3271/.2643 |
+| Merge unstruck repeats | 9,656 | 4,238 | .3045/.2372 |
+| Prune weak | 9,656 | 4,238 | .3045/.2372 |
+| Techniques | 9,574 | 4,194 | .3026/.2349 |
+| Lead gate (mono power proxy) | 9,533 | 4,190 | .3027/.2347 |
+| Quantized | 9,425 | 4,260 | .3077/.2384 |
+| Fretted | 9,379 | 4,246 | .3075/.2378 |
+| Scored GP5 | 9,379 | 4,232 | .3069/.2371 |
+
+Most recall was already absent before assembly. The largest downstream loss was repeat merging: 1,024 estimates and 446 matches. `prune_weak` removed none here; `drop_bleed` applies to *other instruments*, not the guitar. Quantization can improve onset matches as well as remove events. GP5 evaluation interpolates within each bar rather than using the per-beat clock of the stage dumps. Restoring only rhythm repeats raises distorted post-merge F50 .3045 → .3271 and precision .4479 → .4537; restoring only lead repeats gives .3046 F50. The remainder cannot be attributed separately to separation, transcription and reference errors without trustworthy isolated recordings.
+
+Dev mono GP5 ablations, identical parts, scorer and labels:
+
+| Decoder / tuning | F50 | Tab F1 | Precision | Recall |
+|---|---:|---:|---:|---:|
+| Stock GAPS, old tuning, merge everywhere | .408 | .266 | .492 | .374 |
+| Conservative tuning only | .409 | .268 | .495 | .374 |
+| Tuning + rhythm repeats only | .418 | .276 | .497 | .385 |
+| Tuning + supported weak attacks only | .417 | .270 | .472 | .402 |
+| Tuning + both, GAPS | .425 | .276 | .475 | .411 |
+| Electric stock .30/.10 + tuning | .405 | .269 | .522 | .367 |
+| Electric .15/.075 + tuning, merge everywhere | .435 | .283 | .444 | .454 |
+| Electric .15/.075 + tuning + rhythm repeats | .438 | .284 | .442 | .460 |
+
+Uniform GAPS onset .20 gave .415/.269 F50/Tab F1 on this replay. The raw-posterior dev sweep also tested input normalization and tilt+normalization (both lost to unchanged waveforms at .15/.075); lowering electric further to .10/.05 gained <.001 gated F50 but lost .034 precision. No inference-time gain/tilt adjustment was kept.
+
+## Tuning and hand position
+
+A song can have multiple legitimate guitar setups. “All” = every predicted part has some reference tuning; “any” = at least one does; “same set” also requires every reference setup to appear. No artificial one-to-one pairing of separator parts with human GP tracks. Over **all 45** (including the two failed *timing* alignments for this tuning-only question):
+
+| Ordered physical open strings, ignoring capo | Archive | GAPS | Electric |
 |---|---:|---:|---:|
-| dev | 16 | 45 → 47 | 48,423 → 48,572 |
-| test | 27 | 68 → 68 | 61,920 → 61,920 |
-| failed (separate) | 2 | 5 → 5 | 2,783 → 2,783 |
+| All predicted parts match: dev / test / failed | 10/16, 17/27, 0/2 | 12/16, 19/27, 0/2 | 12/16, 20/27, 0/2 |
+| All / any / same set, out of 45 songs | 27 / 35 / 24 | 31 / 36 / 28 | 32 / 32 / 29 |
+| Matching individual parts | 59/84 | 63/84 | 60/85 |
+| All parts match including capo (literal setup) | 26/45 | 30/45 | 31/45 |
+| All parts match sounding open pitches (capo + frozen recording transpose) | 24/45 | 28/45 | 30/45 |
 
-`scripts/train/score_real_tabs.py` now builds the same bipartite matching on only nearby onsets instead of allocating a quadratic distance matrix. Exact pairs (including ambiguous matches), not just F1, agree with mir_eval in synthetic tests; all 16 original dev report rows match the archive verbatim. Corrected archived **dev** F50 / Tab F1 / string accuracy / P / R: .419/.274/.614/.492/.388 (original .420/.274/.614/.491/.389). Distorted corrected dev: .333/.158/.455/.461/.267. No held-out prediction scores used to select changes.
+GAPS corrects **Paranoid** and **The Trooper** to standard and preserves Afterlife's real Drop D on rhythm. It **does not** correct Sunshine of Your Love's rhythm part; electric does. Electric also calls Afterlife standard and leaves 2,583/113,275 pooled reference pitches outside the 0–22 fret ranges, vs 1,462 for archive and GAPS. Do not read the song-level “all” count as tuning accuracy on every part.
+
+No fingering decoder change. Replay of the archived pitches and grid events, corrected dev: current decoder .2734 Tab F1 / .6129 matched strings; per-note logit argmax .2779/.6225 but assigned colliding strings in **1,130/9,071 chords**. Enforcing distinct strings without stretch or movement costs gives .2740/.6147 and regresses the independent GuitarSet solo control from .5968 to .5891 Tab F1. On Paranoid the tagger itself ranks reference string 6 third on 254 matched MIDI-52 and 93 MIDI-50 notes, median logit gap 14.19. The original export had only 2/384 matched strings correct. The tuning fix does not fix this riff. Better audio-conditioned string/range evidence is the next experiment, not a title-specific 12th-fret bonus.
+
+## References, split and alignment sensitivity
+
+`316abc4` fixed the split before per-song scores: case-fold the first manifest column's audio stem, reserve `ac_dc_highway_to_hell` and `pantera_walk`, then use `sha256(id.encode()).digest()[0] % 2`: 0 dev, 1 held-out. Manifest order, tab variant, transpose, matching tolerance and alignment stay fixed. Pool all eligible guitar tracks on each side. Pitch matching is one-to-one within 50 ms; Tab F1 additionally requires the same string (not a separate fret-number match under different tunings). String accuracy uses the pitch-matched pairs. These metrics do not adjudicate note durations, bends or whether two playable voicings sound equivalent.
+
+Simply decoding Cyrillic changed **no** automatic track selection on the 45 selected pairs. Paranoid's two task-identified parts have fretted articulations, non-guitar MIDI patches and ambiguous role names. They were included by an explicit review bound to the original GP file's SHA-256, not by promoting every “solo” or “melody.” The retained transpose and cached DTW features reproduced all 113 archived bar anchors, both old track files and the old union byte-for-byte. The corrected union has 1,736 vs 1,587 notes (+170/−21 complete rows under the original unrounded 30 ms deduplication). Dev goes 45→47 tracks, 48,423→48,572 notes. Holdout (68 tracks / 61,920 notes) and failures (5 / 2,783) are unchanged. Existing dev JSON rows on original references match the archive verbatim. Original→corrected dev F50/Tab: archive .420/.274→.419/.274; new GAPS .426/.276→.425/.276; electric .440/.285→.438/.285.
+
+Predeclared sensitivity, **F50 / Tab F1** per song:
+
+| Alignment | Song | Archive | GAPS | Electric |
+|---|---|---|---|---|
+| Failed; excluded | Highway to Hell | .017/.005 | .023/.005 | .122/.019 |
+| Failed; excluded | Walk | .080/.042 | .081/.050 | .040/.017 |
+| Low confidence; dev | Paranoid | .301/.002 | .332/.002 | .420/.014 |
+| Low confidence; held-out | Purple Haze | .292/.155 | .282/.149 | .316/.143 |
+| Low confidence; held-out | Smells Like Teen Spirit | .128/.110 | .139/.121 | .347/.313 |
+| Low confidence; held-out | Creep | .218/.058 | .215/.053 | .260/.042 |
+| Low confidence; held-out | The Boxer | .216/.057 | .240/.063 | .325/.090 |
+| Low confidence; held-out | Every Breath You Take | .408/.129 | .405/.139 | .606/.218 |
+
+The two failures separately average .049/.024 → .052/.028 (GAPS) or .081/.018 (electric); these are not reliable accuracy estimates. The six low-confidence songs **remain** in the primary 43. On just the other 22 held-out songs: .397/.231 → .398/.235 or .431/.249, so the electric improvement is not entirely driven by suspect labels. Fan tabs still need manual alignment/part audits; more estimates are not automatically better tabs.
+
+## Fidelity and controls
+
+- Full stereo, not the mono diagnostic: exact installed BS-RoFormer SW and listra92 outputs cached as FLOAT WAVs; source and second-stage input PCM verified by SHA-256. `eval_cached_real_exports` runs **`transcribe::run`**, same request as the batch CLI with `--no-others --fingering learned`. No human notes or timing enter inference. Track admission, stereo lead gate, bass, techniques, arrangement and GP5 export run in Rust. All 129 common GAPS track FLACs were byte-identical to the archive; electric added two parts and omitted one, with all 128 common FLACs identical.
+- CRNN acceleration used the same model weights, FP32 with TF32 off. Model bytes, exact Rust-resampled mono samples, output shape and posterior bytes are hash-bound; the first 10 s check vs installed ONNX differed by at most .0000116 (GAPS) / .0000118 (electric). For 9 songs per candidate the beat net ran natively, for 36 it used CPU ONNX logits and the **native beat decoder**, with every archived app bar anchor verified before use. Candidate note extents still select their own bars. Independent check on all 45: **6,279/6,279** archived app bar anchors identical; on 16 dev songs all **10,084** intra-bar beat times and all meters identical to native. Three CPU cores on `spark-ef6b` used its existing read-only WAVs; no recording/labels transferred, no Spark GPU work. Paired exports reuse only identical beat and Basic Pitch outputs, never note decisions between models. Research sidecars identify this path.
+- Native CLI controls use the same cached stereo waveforms but run all note/beat inference natively. Rooster GAPS and Paranoid electric produced byte-identical GP5s, including 2,810 / 929 pooled guitar attacks. The three held-out control songs were selected before their results by minimum SHA-256 of `validation:<id>` within each test genre; all three native GAPS GP5s and bar clocks also matched byte-for-byte/exactly. This validates the acceleration on checked songs, not a claim that 90 native CLI inferences were run.
+- Native GuitarSet 03–05 (12 evenly spread excerpts, no separation, learned fingering; the project's own 80 ms final / 50 ms raw metric): **all 12 per-excerpt score lines identical** before/after, median final F1 .85, raw .89, matched string/fret 79%. No gains claimed there. Independent first-stage-only control: native GAPS stock vs hypothetically relaxed .7589→.7688 note F50, precision .7901→.7821; electric .8266→.8288, precision .8589→.8146. Used all 12 available held-out EGDB Marshall BS-only stems (267.30 s; 12/41 broader manifest entries exist locally), same raw/post-repeat/prune pipeline, one-to-one 50 ms, original labels. This does not establish that calibration should be broadened to arbitrary pan/first-stage inputs; those remain stock.
+
+## Reproduce / resume
+
+Linux laptop variables and ordinary release verification:
 
 ```sh
 cd ~/gva_agents/tab
-S=~/gva_agents/tab-out; R=~/gva_real; AL=~/.local/share/guitar_virtual_amp/tools/align-venv/bin/python
+S=~/gva_agents/tab-out; R=~/gva_real; D="$S/score-94168a4"
+AL=~/.local/share/guitar_virtual_amp/tools/align-venv/bin/python
+BENCH=~/.cache/gva_test/bench-venv/bin/python
+sdk=~/.local/alsa-dev/usr/lib/x86_64-linux-gnu
+export PKG_CONFIG_PATH="$sdk/pkgconfig" LIBRARY_PATH="$sdk" CARGO_BUILD_JOBS=6
 export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 NUMBA_NUM_THREADS=1 MKL_NUM_THREADS=1
-"$AL" -B scripts/train/relabel_real_tabs.py --splits "$S" --pairs "$R/pairs.tsv" --trusted-feature-cache "$R/cache" --reviewed "$S/reviewed-tracks.tsv" --out "$S/frozen-refs"
+cargo build --release --workspace --exclude guitar_android --locked
+cargo test --release --workspace --exclude guitar_android --locked -- --test-threads=2
+cargo clippy --release --workspace --exclude guitar_android --locked -- -D warnings
 GVA_CHECK_DEV_BASELINE=1 "$AL" -B -m unittest discover -s scripts/train -p 'test_*.py' -v
-for ref in old corrected; do "$AL" -B scripts/train/score_real_tabs.py --repo "$R/app_head" --names "$R/app_in" --manifest "$S/frozen-refs/$ref/dev.tsv"; done
+"$AL" -B -m doctest scripts/train/score_real_tunings.py
 ```
 
-`$S/frozen-refs/{audit.tsv,reproduce.txt}` record per-reference provenance and the independent cold replay. Keep all corpus-derived files outside Git.
+Verified locally: release workspace build; **439 tests passed, 17 ignored**; Clippy with `--all-targets -- -D warnings`; 18 Python unit tests and five tuning doctest examples. The ignored real-recording and GuitarSet benchmarks above were run separately.
 
-## Development diagnostics (18:14 BRT, no real-song test scoring yet)
+The frozen `{dev,test,suspect}.tsv`, review, warp and all derived data stay in scratch. `frozen-refs/{audit.tsv,reproduce.txt}` gives the exact reference-only cold replay. To rescore the canonical exports (change `test` to `dev` or `suspect` throughout):
 
-- Baseline(raw) and candidates use the same 31 saved mono guitar parts, corrected 16-song dev references and 50 ms scorer. Raw GAPS .30/.10 F50 .4160; weak power-chord support .4215. With the saved-mono lead gate: .4174 → .4231, distorted .3273 → .3395, acoustic .4180 → .4190, clean .5517 → .5545. Uniform onset .20, unchanged frame .10: .4217 gated. Electric .30/.10 → .15/.075: .4075 → .4332 raw, .4104 → .4386 gated (distorted .3112 → .3684). These are NOT app GP5 results. Lowering electric still further (.10/.05) lost .034 precision for <.001 pooled gated F50. Level normalization and spectral tilt+normalization both lost to the unmodified wave at .15/.075. Commands: `PYTHONPATH=scripts/train "$AL" -B "$S/raw_dev.py" "$S/frozen-refs/corrected/dev.tsv" "$R" "$S" gaps electric --report indep-raw-fixed-both`; `PYTHONPATH=scripts/train "$AL" -B "$S/probe_support.py"`. Full scratch summaries: `$S/note_extraction_fixed_summary.tsv`.
-- Keep the fingering decoder unchanged. `finger_position_controls.py` / `finger_position_octaves.py` in `$S` replayed the archived pitches/times, scored against the corrected dev. Current replay vs per-note argmax Tab F1 .2734 vs .2779, but argmax put several notes on the same string in 1,130/9,071 chords. Distinct-string decoding without stretch/motion costs: .2740 on dev; GuitarSet solo control .5968 → .5891 Tab F1. On Paranoid the tagger itself put the 254 MIDI-52 and 93 MIDI-50 matched notes on string 4; reference string 6 ranked third in all 347. Removing the ergonomic costs cannot fix that. Reference-specific rewards would not generalize.
+```sh
+"$AL" -B scripts/train/relabel_real_tabs.py --splits "$S" --pairs "$R/pairs.tsv" \
+  --trusted-feature-cache "$R/cache" --reviewed "$S/reviewed-tracks.tsv" --out "$S/frozen-refs"
+for model in archive gaps electric; do
+  p="$S/gpu-94168a4/$model"; [ "$model" != archive ] || p="$R/app_head"
+  "$AL" -B scripts/train/score_real_tabs.py --repo "$p" --names "$R/app_in" \
+    --manifest "$S/frozen-refs/corrected/test.tsv" --out "$D/$model-corrected-test.json"
+  "$AL" -B scripts/train/score_real_tunings.py --repo "$p" --names "$R/app_in" \
+    --pairs "$R/pairs" --manifest "$S/frozen-refs/corrected/test.tsv"
+done
+"$AL" -B scripts/train/compare_real_tabs.py "$D/archive-corrected-test.json" "$D/electric-corrected-test.json"
+```
 
-## Development stage ablation and frozen candidates (18:44 BRT)
+`$S/final_report.py` ran all three splits, asserted **zero missing or duplicate songs**, and checked the independent summary against the canonical scorer row-for-row. `$D/{summary-gpu.json,final-paired-summary.txt,parity.json}` and the per-model/per-split score and tuning reports contain the underlying numbers. Dev `old` vs `corrected` manifests differ for Paranoid only.
 
-`score_tab_stages.py --run "$S/saved-tabs/runs/baseline" --manifest "$S/frozen-refs/corrected/dev.tsv" --out "$S/stages-dev.json"` scores all predicted attacks before/after each stage. This control uses the current project (including its repeat merger), old tuning and .30/.10 GAPS thresholds; it is not the `7734deb` app. Source = saved mono parts, recorded track selection, verified beat anchors, GPU posteriors. Distorted F50 / recall: raw .3271/.2643, repeat merger .3045/.2372, prune **unchanged**, technique rules .3026/.2349, mono lead gate .3027/.2347, quantized .3077/.2384, fretted .3075/.2378, GP5 .3069/.2371. Main loss after the model: 1,024 of 10,680 distorted attacks removed by the repeat merger (446 fewer reference matches). Only 46 of 9,425 quantized notes failed placement. `drop_bleed` is for other instruments, not the guitar.
+To replay exports with the existing, verified local caches, put **only** absolute `app_in/Artist - Title.wav` alias paths, one per line, in `$S/aliases.lst` (e.g. `python3 -c 'import json,sys;print("\n".join(r["app_in"] for r in json.load(open(sys.argv[1]))))' "$S/stereo-sep-v1/queue.json" > "$S/aliases.lst"`). Use a **fresh** output dir, or list only unfinished songs. The native check needs no posterior cache:
 
-`PYTHONPATH=scripts/train "$AL" -B "$S/repeat_study.py"`: retaining repeats only on the separator's *rhythm* output improves distorted post-merge GAPS .3045→.3271, precision .4479→.4537, recall .2372→.2624; all .4073→.4161. Retaining lead repeats alone leaves distorted .3046. The chosen rule preserves the solo/DI sustain detector. The dev-only mono GP5 replay with the merger/tuning unchanged gave F50/Tab .4083/.266; fixing tuning alone .409/.268; uniform GAPS .20/.10 and fixed tuning .415/.269; electric .15/.075 and fixed tuning .435/.283.
+```sh
+unset GVA_EVAL_CACHE GVA_GUITAR_MODEL
+GVA_EVAL_EXPORT_LIST="$S/aliases.lst" GVA_EVAL_EXPORT_REPO="$S/owner-paired" GVA_EVAL_GUITAR_MODEL=both \
+ GVA_EVAL_CRNN_POSTS="$S/verified-posts/v1" GVA_EVAL_BEAT_POSTS="$S/beat-posts" GVA_EVAL_BEAT_ARCHIVE="$R/app_head" \
+ bash "$S/stereo-sep-v1/with-cache.sh" cargo test --release --workspace --exclude guitar_android \
+ eval_cached_real_exports -- --ignored --nocapture --test-threads=1
+bash "$S/stereo-sep-v1/with-cache.sh" target/release/transcribe --repo "$S/owner-native" --no-others \
+ --guitar-model electric "$R/app_in/Black Sabbath - Paranoid.wav"
+```
 
-Frozen for real evaluation before opening **any** held-out prediction score: regular built-in GAPS keeps stock notes and adds weak fourth/fifth/octave-supported attacks; opt-in local electric uses .15/.075; both retain repeated attacks on the lead/rhythm model's rhythm output only. Retain conservative E2 veto and original fingering decoder. Primary endpoint default GAPS, electric reported separately, even if the result is negative. No model switching by song, no held-out threshold search. Verify both with exported GP5s, using exact stereo separator outputs when possible.
+Prefill/provenance: `$S/stereo-sep-v1/{start.sh,produce.py,identity.json}`, `$S/verified-posts/v1/_producer/{start.sh,validation-gaps.json,validation-electric.json}`, `$S/beat-cache/{start-worker.sh,worker.py,validate_grids.py}`. The final two launchers have **session deadline guards**; old caches do not require starting those jobs. Use the normal native CLI without the wrapper for new audio. GAPS ONNX SHA-256 starts `8b3b3dbe3758`, electric `c9fb6c4aca45` (`runs/spark_tf32/model.onnx`). No changes were made to the user's installed models, app config, original datasets or other branches.
 
-## Full stereo evaluation (19:03 BRT, predictions frozen at `94168a4`)
+Additional exact commands (scratch scripts and `.log`/`.json` outputs live next to their inputs):
 
-Corrected archived holdout baseline: F50 .370, Tab F1 .207, matched-string accuracy .530, precision .439, recall .353 (27 songs). Distorted holdout .341/.185/.540/.467/.287. Known failures are **not** in those means: the two together give .049/.024/.400/.171/.031. Of the 45 archive exports, all predicted guitar setups match some reference setup on 26 songs (10/16 dev, 16/27 test, 0/2 failed); at least one predicted part matches on 34 (12+21+1). The stricter *set equality* metric also demands that every reference setup is represented.
+```sh
+GVA_GUITARSET="$HOME/.cache/gva_test/guitarset" GVA_EVAL_PLAYERS=03,04,05 GVA_EVAL_LIMIT=12 \
+ GVA_EVAL_FINGERING=learned GVA_EVAL_CACHE="$S/solo-cache-final" cargo test --release --workspace \
+ --exclude guitar_android eval_guitarset -- --ignored --nocapture --test-threads=1
+for c in baseline tuning rhythm-only chords-only final-gaps electric-stock electric15 final-electric; do
+  bash "$S/saved-tabs/replay.sh" dev "$c"
+  "$AL" -B scripts/train/score_real_tabs.py --repo "$S/saved-tabs/runs/$c/repo" --names "$R/app_in" \
+    --manifest "$S/frozen-refs/corrected/dev.tsv" --out "$S/saved-tabs/$c-dev.json"
+done
+"$AL" -B scripts/train/score_tab_stages.py --run "$S/saved-tabs/runs/baseline" \
+ --manifest "$S/frozen-refs/corrected/dev.tsv" --out "$S/stages-dev.json"
+PYTHONPATH=scripts/train "$AL" -B "$S/raw_dev.py" "$S/frozen-refs/corrected/dev.tsv" "$R" "$S" gaps electric --report raw-recheck
+PYTHONPATH=scripts/train "$AL" -B "$S/probe_support.py"
+PYTHONPATH=scripts/train "$AL" -B "$S/repeat_study.py"
+for f in inputs study controls octaves; do PYTHONPATH=scripts/train "$BENCH" -B "$S/finger_position_$f.py"; done
+"$AL" -B "$S/whole-stem-control/build_and_score.py"
+```
 
-To make fresh predictions without changing the separator or guessing its stereo gate, `$S/stereo-sep-v1/start.sh` caches the actual installed BS-RoFormer SW and listra92 model outputs as stereo FLOAT WAVs. `$S/stereo-sep-v1/with-cache.sh` isolates XDG data/config/temp and serves only PCM-hash-matched inputs, including the second-stage guitar input. No notes, track-selection decisions, bar ranges, or bass parts from an archived GP5 enter the full runs. `$S/verified-posts/v1/_producer/start.sh` evaluates the corresponding GAPS/electric weights on the exact Rust-resampled 16 kHz mono rhythm and lead waveforms. Format: four f32 planes with sidecar-verified audio/model SHA-256, shape and payload digest. FP32 with TF32 off: vs the installed ONNX on a 10 s dev segment, max absolute posterior error was 0.0000116 (GAPS), 0.0000118 (electric). This is numerical parity, not a score.
-
-The ignored `eval_cached_real_exports` calls `transcribe::run` with the same request as `transcribe --no-others --fingering learned`. Only CRNN inference is substituted in the Rust test build; sidecars explicitly mark it. Actual separator decisions, stereo lead gate, techniques, beat clock, bass, tuning, fingering, export and scorer remain in the evaluation. Fresh native CLI controls use the same separated floats, no posterior substitution. All weights stay outside Git; electric remains an opt-in local model (no distribution license). Scratch launchers: `$S/run_native_frozen.py`, `$S/run_paired_frozen.py`; per-stage provenance in `$S/stereo-sep-v1/{queue,identity}.json`, `$S/verified-posts/v1/_producer/validation-{gaps,electric}.json`. With the machine under load, running multiple native full-song inferences simultaneously caused swapping; run one paired export worker instead.
-
-## Verification checkpoint (19:22 BRT)
-
-- Error accounting on the corrected archived dev GP5s (micro counts, **not** the reported macro F1s): 48,572 reference attacks, 38,044 predicted; 18,630 matched by pitch/onset and 11,745 by pitch/onset/string. Thus 29,942 reference attacks lacked a pitch match; a further 6,885 could not match a string. Distorted alone: 13,049 without a pitch match and 2,395 more without a string match. Only 119/48,572 dev reference pitches were outside the union of the archive guitars’ 0–22 fret ranges. Range errors are not the main source of missed attacks.
-- Fresh native GAPS (Rooster) and electric (Paranoid) CLI exports from `94168a4` produced **byte-identical GP5s** to the verified-CRNN-cache runs, identical bar clocks and all 2,810 / 929 pooled guitar attacks/strings. These are two full-song checks, not proof of bit parity on every song. The three earliest fresh electric exports also had byte-identical track FLACs to the matching archived stems; Paranoid actually gains a new solo track. Full-set control selection (before scoring held-out candidates): minimum SHA-256 of `validation:<id>` in each held-out genre (More Than Words, Smells Like Teen Spirit, Wind of Change); run subject to memory and time.
-- Native solo before/after: `GVA_GUITARSET=$HOME/.cache/gva_test/guitarset GVA_EVAL_PLAYERS=03,04,05 GVA_EVAL_LIMIT=12 GVA_EVAL_FINGERING=learned GVA_EVAL_CACHE=$S/solo-cache-final cargo test --release --workspace --exclude guitar_android eval_guitarset -- --ignored --nocapture --test-threads=1`. All 12 per-excerpt P/R/F1/raw/placement results and the summary match the before log (`$S/{build-solo-before-sdk,solo-final}.log`): median final F1 .85, raw .89, matched string/fret 79%. No solo, DI, Basic Pitch or custom-model threshold change.
-- The Spark used three CPU cores, not its GPU, for optional Beat This! activation prefill on its existing read-only WAVs. No recording or label was transferred. `$S/beat-cache` binds source PCM, resampling and both ONNX hashes. The benchmark can use `GVA_EVAL_BEAT_POSTS=$S/beat-posts GVA_EVAL_BEAT_ARCHIVE=$R/app_head`; it decodes with the production beat/bar decoder, verifies every archived **app** bar anchor within 1 ms, and falls back to native tracking on missing entries/anchor disagreement. Never substitutes human timing, and candidate note extents still select their own first/last bar. Paired GAPS/electric exports share only the beat result and Basic Pitch outputs keyed by identical input samples.
-
-### Scope of the shipped setting (19:33 BRT)
-
-The development corpus supplied only successful second-stage lead/rhythm splits, not ordinary first-stage or pan-split guitar stems. Restrict the calibrated extractor to **a successful lead/rhythm split**; preserve stock extraction for no separator, a failed or absent second stage, pan fallback, DI/solo, and custom checkpoints. This narrows only previously unvalidated fallbacks, not a single scored real-song request: the full evaluator rejects any missing split, and both the old and new guards are true on every reported export. No real-song threshold, role, model choice or tuning setting has changed since `94168a4`. A separate fixed comparison on the entire locally available BS-only EGDB Marshall control cohort (12/12 of that group, 12/41 of the broader manifest) will describe what *hypothetically* broad activation would do; do not use it to fit a threshold or widen the shipped scope.
-
-The corrected **full stereo dev** result (16/16) is now available. Archive → GAPS → electric: note F50 .419 → .425 → .438, Tab F1 .274 → .276 → .285, matched strings .614 → .621 → .621, precision .492 → .474 → .440, recall .388 → .411 → .462. Distorted dev recall .267 → .284 → .341. With the original references the corresponding pooled F50s were .420/.426/.440. Against the corrected reference, literal part tuning hits go from 22/31 to 24/31 GAPS and 24/32 electric; electric emits an additional part. All 10,084 beat-grid times and all meters on the 16 dev recordings agreed **exactly** between native-tract grids and the independent CPU-logit grids (`$S/beat-cache/validate_grids.py`). The release workspace builds and the full suite passes (438 passed, 17 ignored), as do all 18 Python reader/scoring tests and the tuning doctests. Held-out exports are in flight; no more tuning.
+Next: verify the six suspect alignments manually before adding any training labels; collect independent distorted recordings with known strings/tunings to test audio-conditioned positions. Open tunings, shared tuning between guitars and capo inference remain unsolved. Preserve the native CLI controls and the frozen real-song test: do not use it for another threshold search.
