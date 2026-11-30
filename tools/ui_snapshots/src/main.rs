@@ -479,6 +479,11 @@ fn main() {
     let filter = args.next().unwrap_or_default();
     std::fs::create_dir_all(&dir).expect("create output dir");
     let scratch = std::env::temp_dir().join(format!("gva_ui_snapshots_{}", std::process::id()));
+    if filter == "looper" {
+        // This shot set creates and deletes real fixture takes and installs
+        // a mock opener. Never reuse a stale directory from a prior process.
+        std::fs::create_dir(&scratch).expect("reserve fresh looper fixture directory");
+    }
     // SAFETY: single-threaded here, before the app (and any thread) starts.
     unsafe {
         std::env::set_var("XDG_CONFIG_HOME", scratch.join("config"));

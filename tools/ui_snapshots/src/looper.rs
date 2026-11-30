@@ -58,6 +58,23 @@ fn exercise_take_actions(h: &mut egui_kittest::Harness<'_, AudioApp>, folder: &P
         }
         panic!("library never showed {label}");
     };
+    #[cfg(target_os = "linux")]
+    {
+        let marker = PathBuf::from(std::env::var_os("GVA_TEST_FOLDER_RESULT").unwrap());
+        assert!(!marker.exists());
+        h.get_by_label(tr("Open folder", "Abrir pasta")).click();
+        for _ in 0..80 {
+            h.step();
+            if std::fs::read_to_string(&marker).is_ok_and(|s| Path::new(&s) == folder) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(12));
+        }
+        assert_eq!(Path::new(&std::fs::read_to_string(marker).unwrap()), folder);
+        println!(
+            "Take library: Open folder passed the scratch recordings path to the Linux file manager stand-in"
+        );
+    }
     h.get_by_label(tr("Re-amp", "Reamplificar")).click();
     settle(h, "Verse 01-reamp-2");
     let di = std::fs::read(folder.join("Verse 01.gvatake/di.wav")).unwrap();
@@ -119,7 +136,34 @@ fn exercise_take_actions(h: &mut egui_kittest::Harness<'_, AudioApp>, folder: &P
     );
 }
 
+/// Use a harmless file-manager stand-in on Linux: clicking the real app's
+/// Open folder must pass the scratch recordings path as exactly one argument.
+/// This tool is a separate process and must not open a desktop window.
+#[cfg(target_os = "linux")]
+fn install_test_opener(scratch: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let bin = scratch.join("opener");
+    std::fs::create_dir_all(&bin).unwrap();
+    let opener = bin.join("xdg-open");
+    std::fs::write(
+        &opener,
+        b"#!/bin/sh\n[ \"$#\" = 1 ] || exit 2\nprintf '%s' \"$1\" > \"$GVA_TEST_FOLDER_RESULT\"\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&opener, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let original = std::env::var_os("PATH").unwrap_or_default();
+    let path =
+        std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&original))).unwrap();
+    // SAFETY: `looper` is dispatched before the audio fixture, workers or renderer start.
+    unsafe {
+        std::env::set_var("PATH", path);
+        std::env::set_var("GVA_TEST_FOLDER_RESULT", scratch.join("opened-folder"));
+    }
+}
+
 pub(super) fn shots(dir: &Path, scratch: &Path) {
+    #[cfg(target_os = "linux")]
+    install_test_opener(scratch);
     // Both file operations and the app itself use the scratch data home.
     guitar_core::shared::paths::set_app_data_dir(scratch.join("data"));
     let folder = recorder::recordings_dir().unwrap();
