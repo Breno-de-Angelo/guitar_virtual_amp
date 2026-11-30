@@ -485,8 +485,10 @@ fn main() {
         std::env::set_var("XDG_DATA_HOME", scratch.join("data"));
     }
 
-    if filter == "matrix" || filter == "site" {
-        if filter == "matrix" {
+    if matches!(filter.as_str(), "matrix" | "batch-error" | "site") {
+        if filter == "batch-error" {
+            matrix::batch_error(&dir, &scratch);
+        } else if filter == "matrix" {
             matrix::render(&dir, &scratch);
         } else {
             site_shots(&dir, &scratch);

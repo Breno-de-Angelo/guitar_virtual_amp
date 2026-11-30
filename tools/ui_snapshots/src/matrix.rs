@@ -3,6 +3,46 @@
 
 use super::*;
 
+/// Exercise the real batch failure view without a Spotify account, YouTube
+/// request, fake worker messages, or writing a tab. The missing executable
+/// is a path in the tool's private scratch directory, never a PATH lookup.
+pub(super) fn batch_error(dir: &Path, scratch: &Path) {
+    use guitar_core::frontend::{BatchItem, BatchJob, style};
+    use guitar_core::transcribe::Request;
+    guitar_core::shared::i18n::set_language(language().resolve());
+    let request = Request {
+        audio_path: PathBuf::new(), title: String::new(), artist: String::new(), separate: false,
+        guitar_model: Default::default(), fingering: Default::default(), tone: false, guitar_colour: None,
+        guitar: true, bass: false, others: false, output_dir: scratch.join("batch"),
+        spotify_track_id: None, youtube_video_id: None,
+    };
+    let item = BatchItem { title: "Pilot Light".into(), artist: "Guitar Virtual Amp".into(), spotify_track_id: None, duration_secs: None };
+    let mut job = BatchJob::start(scratch.join("missing-yt-dlp"), request, vec![item]);
+    let mut settings = AppSettings::default();
+    for _ in 0..100 {
+        job.poll(&mut settings);
+        if !job.is_running() { break; }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(!job.is_running(), "offline batch fixture did not finish");
+    for (theme, mode) in [(ThemePref::Dark, "dark"), (ThemePref::Light, "light")] {
+        settings.ui.theme = theme;
+        for size in [PHONE, egui::vec2(720.0, 820.0), WIDE] {
+            let output = dir.join(format!("{mode}-{}", size.x as u32));
+            std::fs::create_dir_all(&output).expect("batch output directory");
+            let mut last = None;
+            let mut h = egui_kittest::Harness::builder().with_size(size).build_ui(|ui| {
+                style::apply(ui.ctx(), &settings.ui, size.x < style::NARROW_WIDTH, &mut last);
+                job.ui(ui);
+            });
+            h.run_steps(4);
+            let path = output.join("batch.png");
+            h.render().expect("batch render").save(&path).expect("write batch image");
+            println!("{}", path.display());
+        }
+    }
+}
+
 pub(super) fn render(dir: &Path, scratch: &Path) {
     let mut library = AppSettings::default();
     seed_library(scratch, &mut library);
