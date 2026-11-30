@@ -74,7 +74,7 @@ Each cell below is **correct accepted / wrong rejected / omitted rejected / plai
 | Hammer-on | 4 / 4 / 4 / 0 | 4 / 4 / 4 / 0 | 4 / 4 / 4 / 4 |
 | Pull-off | 4 / 4 / 4 / 0 | 4 / 4 / 4 / 0 | 4 / 4 / 4 / 4 |
 
-Balanced correct-vs-deliberately-wrong accuracy: **120/120 dry, 102/120 (85%) Crunch**. All 18 missed correct Crunch performances were bends, pre-bend releases or unlinked slides. One normal dry fret was mistaken for a natural harmonic. This is why the control recommends dry analysis; the user can still hear their pedals. No rules were retuned on these results.
+Balanced correct-vs-deliberately-wrong accuracy: **120/120 dry, 102/120 (85%) Crunch**. All 18 missed correct Crunch performances were bends, pre-bend releases or unlinked slides. One normal dry fret was mistaken for a natural harmonic. This raw-input comparison motivated the independent grading feed below; it does not describe a limitation of playing through the app’s pedalboard with that feed enabled. No rules were retuned on these results.
 
 ## Build and visual verification
 
@@ -82,8 +82,37 @@ Balanced correct-vs-deliberately-wrong accuracy: **120/120 dry, 102/120 (85%) Cr
 - The above holdout ran against the just-built Cargo test executable (`measure_practice_techniques --ignored --nocapture --test-threads=1`): **4.07 s** including synthesis, factory renders and 960 replays. `~/gva_agents/technique-out/holdout.log` contains the exact executable command, per-family counts/abstentions and timings. `full-workspace.log`, `integration.log` and `visual.log` retain the verification output.
 - All **eight PNGs** rendered and were visually inspected: `~/gva_agents/technique-out/shots/technique_{wide,phone}_{dark,light}_{en,pt}.png`, plus `contact.jpg`. Wide is 1280×820, phone is 390×844. In both languages the study shows 1/2 on screen, the successful first bend, and the flat second bend measured at +1 cent vs +200 requested. On phone the controls scroll independently of the score and the text wraps. Used software Vulkan (`VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json`, `LP_NUM_THREADS=2`) without a window. The Linux host had only the ALSA runtime, so verification used the matching `libasound2-dev` package extracted locally, via `PKG_CONFIG_PATH` and `LIBRARY_PATH`; no system package change was needed.
 
+## Follow-up: keep the pedalboard, grade the DI (19:48 BRT)
+
+The original experiment measured the *algorithm* with post-chain PCM, but a player should not have to change the sound they hear, their recording, or their analyzer to get dry-input accuracy. `3988e8f` now splits only the practice feed. No extra toggle: it follows **Check techniques**. Ordinary practice/calibration/tuner/analyzer retain their previous routing. This does not remove effects baked into an interface or microphone signal upstream of the app.
+
+| Blues Crunch monitor and post-pedal analyzer, both runs | Correct accepted | Deliberate errors rejected | Omissions rejected | Plain falsely accepted |
+|---|---:|---:|---:|---:|
+| Former shared processed feed | 42/60 (70%) | 60/60 | 60/60 | 0/60 |
+| Dedicated dry grading feed | **60/60 (100%)** | 60/60 | 60/60 | **1/60** |
+
+Paired result: **18 more correct performances accepted (30 percentage points)**, with one extra plain-note false positive, not a blanket improvement in every metric. No ungraded cases and no changes to the detectors, thresholds or frozen input performances. These are still synthetic, single-guitar examples, not a live player study.
+
+**Measurement:** `practice_technique/measurement/routing.rs` replays all 240 fixed performances twice through the real `OfflineOutput`, fresh **Blues Crunch** chain each time, same i16 input, 48 kHz, 768 samples per block. In both runs the ordinary analyzer was explicitly wet, and the recorder received the processed guitar. With practice disabled vs enabled, **17,700,940 speaker samples, 17,700,940 guitar-recorder samples and 17,700,940 wet analyzer samples were identical**. The coach received all 17,700,940 gained pre-pedal input samples in order. The old/new scores above use the respective actual callback outputs and the same practice clock. Runtime 9.37 s; command and full output in `~/gva_agents/technique-out/dry-routing.log`.
+
+```
+cargo test --release --locked --offline --workspace --exclude guitar_android measure_practice_dry_routing -- --ignored --nocapture --test-threads=1
+```
+
+Merge surface for this follow-up: one new packet publisher in `backend/practice_input.rs` and a one-line hook before `PedalChain::process_block` in `capture.rs`. `AudioControls` shares the tap across output-device rebuilds. The audio thread uses preallocated, fixed 256-sample packets and `try_send`; the queue is allocated **on the UI thread**, only on first use. Inactive cost in the renderer is an atomic state check per processing block, not per sample. The UI uses run IDs to discard old packets and clears the practice history on overflow instead of scoring a discontinuity. `frontend/gui.rs` chooses the two feeds; the Settings label and practice card distinguish them. No new edits to the timing agent's `frontend/lib/practice.rs`. Verified run-boundary, uneven callback and overflow recovery tests. Full workspace release tests: **444 passed, 0 failed, 17 ignored** (`dry-full.log`; 18.05 s core suite). No live audio-device or Android build run.
+
+The desktop release build passed. All eight new EN/PT × dark/light × wide/phone screenshots were rendered and visually inspected (`~/gva_agents/technique-out/shots-dry/`, `contact.jpg`). They show Blues Crunch selected, **Dry input / Entrada seca**, the 1/2 score and the missed bend's measured shortfall. The harness also asserts the monitor actually differs from DI and the analyzer preference remains wet. Reproduce with:
+
+```sh
+export CARGO_TARGET_DIR="$PWD/target"
+cargo build --release --locked --offline --manifest-path tools/ui_snapshots/Cargo.toml
+for lang in en pt; do
+  GVA_SNAPSHOT_LANG="$lang" "$CARGO_TARGET_DIR/release/ui_snapshots" "$HOME/gva_agents/technique-out/shots-dry" technique_dry
+done
+```
+
 ## Release / next steps
 
-- Suggested CHANGELOG: *Tabs practice can optionally check bends and releases, slides, vibrato, harmonics, dead and ghost notes, and legato. See a technique score and fret badges, plus how high and how quickly your bend landed.*
+- Suggested CHANGELOG: *Tabs practice can optionally check bends and releases, slides, vibrato, harmonics, dead and ghost notes, and legato. Hear and record the pedalboard while the coach grades the clean guitar. See fret badges, a technique score, and how high and how quickly your bend landed.*
 - ROADMAP: single-note articulation practice implemented; human DI/player validation, more effects/noise conditions and polyphonic technique attribution remain open. Keep this panel frozen across revisions and use a different development set for future tuning.
 - Promo scene: use the generated **Two Bends** study; show the first full bend reaching the target, play the second fret without bending, then pause on the green check/red cross, 1/2 score and measured shortfall. Repeat in PT with `Avaliar técnicas`.
