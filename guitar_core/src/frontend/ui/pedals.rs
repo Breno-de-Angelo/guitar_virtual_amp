@@ -212,6 +212,7 @@ fn reset_to_defaults(description: &mut PedalDescription) {
         PedalDescription::TapeEcho(p) => *p = Default::default(),
         PedalDescription::Fuzz(p) => *p = Default::default(),
         PedalDescription::HarmonicTremolo(p) => *p = Default::default(),
+        PedalDescription::SpringReverb(p) => *p = Default::default(),
         PedalDescription::Nam(p) => {
             let d = NamParams::default();
             p.input_gain_db = d.input_gain_db;
@@ -250,6 +251,7 @@ pub fn pedal_controls(
         PedalDescription::TapeEcho(p) => analog::tape_echo(ui, p, color),
         PedalDescription::Fuzz(p) => analog::fuzz(ui, p, color),
         PedalDescription::HarmonicTremolo(p) => analog::harmonic_tremolo(ui, p, color),
+        PedalDescription::SpringReverb(p) => analog::spring_reverb(ui, p, color),
         PedalDescription::Cabinet(params) => {
             let (updated, cabinet_request) = cabinet_ui(ui, params, color);
             request = cabinet_request;
@@ -823,6 +825,7 @@ mod tests {
             (PedalDescription::EnvelopeFilter(EnvelopeFilterParams { base_hz: 800.0, ..Default::default() }), PedalDescription::EnvelopeFilter(Default::default())),
             (PedalDescription::HarmonicTremolo(HarmonicTremoloParams { rate_hz: 11.0, ..Default::default() }), PedalDescription::HarmonicTremolo(Default::default())),
             (PedalDescription::TapeEcho(TapeEchoParams { time_ms: 35.0, ..Default::default() }), PedalDescription::TapeEcho(Default::default())),
+            (PedalDescription::SpringReverb(crate::shared::pedals::SpringReverbParams { drip: 0.0, ..Default::default() }), PedalDescription::SpringReverb(Default::default())),
         ] {
             reset_to_defaults(&mut edited);
             assert_eq!(edited, default);

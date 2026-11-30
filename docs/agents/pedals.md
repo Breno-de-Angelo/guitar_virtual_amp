@@ -92,6 +92,20 @@ cargo test --release --locked --offline --workspace --exclude guitar_android
 
 The WAV example uses seeded synthetic plucks, sets the dry peak **once**, then runs identical PCM through dry and each default pedal; it refuses to overwrite an existing output WAV. Use a fresh directory on repeat. Keep WAVs/PNGs/logs out of git.
 
+## Return session: spring tank
+
+The fifth pedal is Spring Reverb (Delay & Reverb). Load **Surf Tank** under Clean for a bright clean amp into a two-spring tank, or add it to another board. **Surf Rock** and every previous factory preset keep their original recipes. Decay (0.35–3.5 s) sets nominal low-frequency decay, Drip spreads high and low partials, Tone sets loss on each return, and Mix blends the pickup with the immediate dry signal. No downloaded IR. The two 23/32 ms paths have twelve short allpasses apiece with different tap spacing. Gains are computed when controls change, not per sample; the line rings through knob edits and resets on reinstall.
+
+Measured through fresh wet-only `PedalChain`s using the same 8 ms Hann bursts, 12,000 PCM peak scale, at 48 kHz (see `guitar_desktop/tests/spring_response.rs`). Energy centroids in the first-return window [8, 45) ms from note-on, **375 Hz / 4 kHz**: room **38.165 / 39.595 ms**; spring Drip 0 **31.702 / 31.588 ms**; spring Drip 1 **35.560 / 30.822 ms**. The spring's treble lead increased from **0.114 to 4.737 ms**; the unmodified room had a **−1.430 ms** lead. This is a dispersive response, not just a longer or louder room tail.
+
+Decay protocol: after the same burst, integrate remaining energy backwards over a 5 s capture; report three times the −5 to −25 dB interval (RT60 estimate, not time to digital zero). Drip 0.7, Tone 0.8. At Decay 0.35 vs 3.5 s: **375 Hz 0.312 → 3.361 s**, **4 kHz 0.251 → 0.770 s**. The same room reference measured **0.276 / 0.223 s**. At 400 Hz versus 6 kHz the dark/bright first-return RMS ratios were **0.968 / 0.313**. End-stop, DC, silence, active-tank edit, bit-exact dry, reset, preset compatibility and factory-generator tests passed. Run:
+
+```sh
+cargo test --release --locked --offline --workspace --exclude guitar_android -- spring_ drip_increases decay_knob --nocapture
+```
+
+On the same host/protocol as the budget table, a separate five-run `--palette` measurement gave Spring Reverb **5.46 / 10.90 µs** per 64/128 frames, room **3.24 / 6.40 µs**, absolute buffer budgets **1333.33 / 2666.67 µs**. The five new pedals together took **13.81 / 27.37 µs** (about 1.03% of a period). Raw: `$OUT/spring-bench.log`, `$OUT/spring-tests.log`. The expanded allocator positive control counted **40 fresh-board vs 0 live allocations** across five edits and 240,000 samples (`$OUT/spring-allocation.log`).
+
 ## Merge and release notes
 
 Shared hooks are limited to the pedal registry/chain/cards, mono output board updates, metronome sync, three factory groups/recipes and the offscreen tool. No settings migration, crate dependency, platform-specific DSP or edit to TONE3000, looper transport or tone search. `tone::preset_candidates` and its fitted prior will now see three extra factory boards. The nearest-preset comparison renders them; the search template does not fit the new controls. Recheck the tone agent's held-out benchmark after merge if comparing search scores across catalog versions.

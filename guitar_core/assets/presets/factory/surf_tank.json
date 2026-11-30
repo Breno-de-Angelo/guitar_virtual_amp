@@ -1,0 +1,31 @@
+{
+  "name": "Surf Tank",
+  "author": "Factory",
+  "pedals": [
+    {
+      "enabled": true,
+      "Amp": {
+        "gain": 1.1,
+        "voicing": "Clean",
+        "bass": -1.5,
+        "mid": 0.0,
+        "treble": 2.0
+      }
+    },
+    {
+      "enabled": true,
+      "SpringReverb": {
+        "decay_s": 2.1,
+        "drip": 0.88,
+        "tone": 0.76,
+        "mix": 0.43
+      }
+    }
+  ],
+  "tags": [
+    "surf",
+    "spring-reverb"
+  ],
+  "song": null,
+  "artist": null
+}

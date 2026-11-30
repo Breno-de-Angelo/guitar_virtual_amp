@@ -4,7 +4,7 @@ use strum_macros::EnumIter;
 use crate::shared::i18n::tr;
 
 mod analog;
-pub use analog::{EnvelopeFilterParams, FuzzParams, HarmonicTremoloParams, TapeEchoParams};
+pub use analog::{EnvelopeFilterParams, FuzzParams, HarmonicTremoloParams, SpringReverbParams, TapeEchoParams};
 
 #[derive(Clone, Debug, PartialEq, EnumIter, Serialize, Deserialize)]
 pub enum PedalDescription {
@@ -30,6 +30,7 @@ pub enum PedalDescription {
     TapeEcho(TapeEchoParams),
     Fuzz(FuzzParams),
     HarmonicTremolo(HarmonicTremoloParams),
+    SpringReverb(SpringReverbParams),
 }
 
 /// One entry in a pedal chain: a [`PedalDescription`] plus whether it's
@@ -92,6 +93,7 @@ impl PedalDescription {
             PedalDescription::TapeEcho(_) => "Tape Echo",
             PedalDescription::Fuzz(_) => "Fuzz",
             PedalDescription::HarmonicTremolo(_) => "Harmonic Tremolo",
+            PedalDescription::SpringReverb(_) => "Spring Reverb",
         }
     }
 
@@ -115,7 +117,7 @@ impl PedalDescription {
             PedalDescription::Delay(_) | PedalDescription::Reverb(_) => PedalCategory::Time,
             PedalDescription::Looper(_) => PedalCategory::Utility,
             PedalDescription::EnvelopeFilter(_) => PedalCategory::Filter,
-            PedalDescription::TapeEcho(_) => PedalCategory::Time,
+            PedalDescription::TapeEcho(_) | PedalDescription::SpringReverb(_) => PedalCategory::Time,
             PedalDescription::Fuzz(_) => PedalCategory::Drive,
             PedalDescription::HarmonicTremolo(_) => PedalCategory::Modulation,
         }
@@ -131,6 +133,10 @@ impl PedalDescription {
             PedalDescription::Delay(_) => tr(
                 "Echoes with feedback, several taps and damping",
                 "Ecos com feedback, várias repetições e amortecimento",
+            ),
+            PedalDescription::SpringReverb(_) => tr(
+                "A two-spring tank: turn up Drip for a falling splash on muted picks",
+                "Tanque de duas molas: aumente o Drip para ouvir o som metálico nas palhetadas abafadas",
             ),
             PedalDescription::Reverb(_) => tr("Room ambience", "Ambiência de sala"),
             PedalDescription::LowPass(_) => tr("Cuts the highs above a frequency", "Corta os agudos acima de uma frequência"),

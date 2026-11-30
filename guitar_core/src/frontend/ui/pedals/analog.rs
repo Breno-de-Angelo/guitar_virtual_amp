@@ -1,7 +1,19 @@
 use super::{Color32, K, Ui, knobs};
 use crate::shared::pedals::{
-    EnvelopeFilterParams, FuzzParams, HarmonicTremoloParams, TapeEchoParams,
+    EnvelopeFilterParams, FuzzParams, HarmonicTremoloParams, SpringReverbParams, TapeEchoParams,
 };
+
+pub(super) fn spring_reverb(ui: &mut Ui, p: &mut SpringReverbParams, color: Color32) -> bool {
+    let d = SpringReverbParams::default();
+    let k = K { color };
+    knobs(ui, |ui| {
+        let mut c = k.log(ui, &mut p.decay_s, 0.35..=3.5, "Decay", " s", d.decay_s);
+        c |= k.unit(ui, &mut p.drip, "Drip", d.drip);
+        c |= k.unit(ui, &mut p.tone, "Tone", d.tone);
+        c |= k.unit(ui, &mut p.mix, "Mix", d.mix);
+        c
+    })
+}
 
 pub(super) fn fuzz(ui: &mut Ui, p: &mut FuzzParams, color: Color32) -> bool {
     let d = FuzzParams::default();

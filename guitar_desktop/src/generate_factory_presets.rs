@@ -8,7 +8,7 @@ use guitar_core::shared::pedals::{
     AmpParams, AmpVoicing, CabinetParams, ChorusParams, CompressorParams, DelayParams,
     DistortionParams, EqParams, LooperCommand, LooperParams, NoiseGateParams, OctaverParams,
     PedalDescription, PedalInstance, PhaserParams, PitchShifterParams, ReverbParams,
-    TremoloParams, WahWahParams, EnvelopeFilterParams, FuzzParams, HarmonicTremoloParams, TapeEchoParams,
+    TremoloParams, WahWahParams, EnvelopeFilterParams, FuzzParams, HarmonicTremoloParams, SpringReverbParams, TapeEchoParams,
 };
 use guitar_core::shared::preset::{sanitize_file_stem, save_to_file, Preset};
 
@@ -17,7 +17,7 @@ use guitar_core::shared::preset::{sanitize_file_stem, save_to_file, Preset};
 fn pedal_palette_matches_the_embedded_factory_pack() {
     let embedded = guitar_core::shared::factory_presets::factory_presets();
     let generated = factory_presets();
-    for name in ["Velvet Fuzz", "Touch Funk", "Tidal Tremolo"] {
+    for name in ["Velvet Fuzz", "Touch Funk", "Tidal Tremolo", "Surf Tank"] {
         let source = generated.iter().find(|p| p.name == name).expect("generator recipe");
         assert_eq!(embedded.iter().find(|p| p.name == name), Some(source), "{name}");
     }
@@ -507,6 +507,13 @@ fn factory_presets() -> Vec<Preset> {
             vec![
                 PedalDescription::EnvelopeFilter(EnvelopeFilterParams { sensitivity: 0.82, base_hz: 230.0, resonance: 2.2, release_ms: 95.0, mix: 0.76 }),
                 PedalDescription::Amp(AmpParams { gain: 1.2, mid: 1.5, treble: 0.5, ..Default::default() }),
+            ],
+        ),
+        preset(
+            "Surf Tank", &["surf", "spring-reverb"], None, None,
+            vec![
+                PedalDescription::Amp(AmpParams { gain: 1.1, bass: -1.5, treble: 2.0, ..Default::default() }),
+                PedalDescription::SpringReverb(SpringReverbParams { decay_s: 2.1, drip: 0.88, tone: 0.76, mix: 0.43 }),
             ],
         ),
         preset(

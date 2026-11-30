@@ -84,10 +84,51 @@ impl Default for TapeEchoParams {
     }
 }
 
+#[derive(Copy, Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SpringReverbParams {
+    /// Nominal low-frequency decay to -60 dB, in seconds.
+    pub decay_s: f32,
+    /// Dispersion: how far the high and low partials spread on each lap.
+    pub drip: f32,
+    pub tone: f32,
+    pub mix: f32,
+}
+
+impl Default for SpringReverbParams {
+    fn default() -> Self {
+        Self {
+            decay_s: 1.6,
+            drip: 0.68,
+            tone: 0.62,
+            mix: 0.32,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::shared::pedals::{PedalDescription as D, PedalInstance};
+
+    #[test]
+    fn spring_preset_can_set_one_knob_and_inherit_the_rest() {
+        let loaded: PedalInstance =
+            serde_json::from_str(r#"{"SpringReverb":{"drip":0.9}}"#).unwrap();
+        assert_eq!(
+            loaded,
+            D::SpringReverb(SpringReverbParams {
+                drip: 0.9,
+                ..Default::default()
+            })
+            .into()
+        );
+        let saved = serde_json::to_string(&loaded).unwrap();
+        assert_eq!(
+            loaded,
+            serde_json::from_str::<PedalInstance>(&saved).unwrap()
+        );
+    }
 
     #[test]
     fn partial_palette_presets_load_defaults_and_round_trip_bypass() {
