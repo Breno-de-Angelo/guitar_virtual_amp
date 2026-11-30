@@ -19,7 +19,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use crossbeam::channel::{Receiver, Sender, TryRecvError, unbounded};
-use eframe::egui::{self, Color32, RichText, Ui};
+use eframe::egui::{self, RichText, Ui};
 
 use crate::frontend::ui::transcribe::DURATION_WARNING_SECS;
 use crate::shared::i18n::tr;
@@ -389,7 +389,7 @@ impl BatchJob {
                     egui::ScrollArea::vertical().max_height(160.0).show(ui, |ui| {
                         for (item, outcome) in problems {
                             let (reason, color) = match outcome {
-                                Outcome::Failed(e) => (e.as_str(), Color32::LIGHT_RED),
+                                Outcome::Failed(e) => (e.as_str(), ui.visuals().error_fg_color),
                                 Outcome::Skipped(why) => (why.as_str(), ui.visuals().weak_text_color()),
                                 _ => continue,
                             };

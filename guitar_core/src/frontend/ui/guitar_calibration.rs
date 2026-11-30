@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use crossbeam::channel::{Receiver, unbounded};
-use eframe::egui::{self, Color32, RichText, Ui};
+use eframe::egui::{self, RichText, Ui};
 
 use crate::shared::i18n::tr;
 use crate::shared::settings::{AppSettings, save_settings};
@@ -266,7 +266,7 @@ impl GuitarCalibrationPanel {
             });
         }
         if let Some(e) = &self.error {
-            ui.colored_label(Color32::LIGHT_RED, e);
+            ui.colored_label(ui.visuals().error_fg_color, e);
         }
         if let Some(notice) = &self.notice {
             ui.add(egui::Label::new(RichText::new(notice).small()).wrap());
@@ -291,7 +291,7 @@ impl GuitarCalibrationPanel {
             let mut cancel = false;
             ui.horizontal_wrapped(|ui| {
                 ui.label(
-                    RichText::new(format!("⏺ {}:{:02}", secs as u64 / 60, secs as u64 % 60)).color(Color32::LIGHT_RED),
+                    RichText::new(format!("⏺ {}:{:02}", secs as u64 / 60, secs as u64 % 60)).color(ui.visuals().error_fg_color),
                 );
                 let db = 20.0 * take.level.max(1e-6).log10();
                 ui.label(RichText::new(format!("{db:.0} dBFS")).small().weak());
@@ -312,7 +312,7 @@ impl GuitarCalibrationPanel {
             });
             if secs == 0.0 && waited > NO_SIGNAL_SECS {
                 ui.colored_label(
-                    Color32::YELLOW,
+                    ui.visuals().warn_fg_color,
                     tr(
                         "No signal: is the audio running and the guitar's input selected?",
                         "Sem sinal: o áudio está ligado e a entrada da guitarra escolhida?",

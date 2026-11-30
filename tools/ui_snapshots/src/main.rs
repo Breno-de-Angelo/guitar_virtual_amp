@@ -152,6 +152,23 @@ fn tab_shot(dir: &Path, tab: PathBuf, name: &str, size: egui::Vec2, view: StaffV
     save(&mut harness, dir, name);
 }
 
+/// The form's options in the same four layouts/themes as each main page.
+fn form_shots(dir: &Path) {
+    for (theme, color) in [(ThemePref::Dark, "dark"), (ThemePref::Light, "light")] {
+        for (size, layout) in [(WIDE, "desktop"), (PHONE, "phone")] {
+            let mut settings = AppSettings::default();
+            settings.ui.theme = theme;
+            let (mut harness, _tx) = harness(settings, size, Some(Page::Tabs));
+            harness.run_steps(3);
+            harness.state_mut().show_transcription_form("", "");
+            harness.run_steps(3);
+            harness.get_by_label_contains(tr("⚙ Options", "⚙ Opções")).click();
+            harness.run_steps(4);
+            save(&mut harness, dir, &format!("transcribe_form_{color}_{layout}"));
+        }
+    }
+}
+
 /// The Transcribe form's "My guitar" row: closed, opened, then recording
 /// (no audio here, so it warns that there is no signal).
 fn calibration_shots(dir: &Path) {
@@ -571,6 +588,9 @@ fn main() {
     }
     if "add_menu knob_drag shortcuts".contains(&filter) || filter.is_empty() {
         interaction_shots(&dir);
+    }
+    if filter == "transcribe_form" || filter.is_empty() {
+        form_shots(&dir);
     }
     if "transcribe_calibration_open_recording".contains(&filter) || filter.is_empty() {
         calibration_shots(&dir);

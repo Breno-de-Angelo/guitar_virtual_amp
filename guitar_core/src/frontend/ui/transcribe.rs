@@ -917,7 +917,7 @@ impl TranscribePanel {
                 0.0,
                 egui::TextFormat::simple(body_font, ui.visuals().text_color()),
             );
-            let summary_color = if missing { Color32::YELLOW } else { ui.visuals().weak_text_color() };
+            let summary_color = if missing { ui.visuals().warn_fg_color } else { ui.visuals().weak_text_color() };
             header.append(
                 &summary,
                 8.0,
@@ -928,7 +928,7 @@ impl TranscribePanel {
                 .default_open(false)
                 .show(ui, |ui| self.options_ui(ui, settings));
             if let Some(error) = &self.error {
-                ui.colored_label(Color32::LIGHT_RED, error);
+                ui.colored_label(ui.visuals().error_fg_color, error);
             }
             ui.horizontal(|ui| {
                 let label = match self.source {
@@ -1023,7 +1023,7 @@ impl TranscribePanel {
                             "Separator not installed: run scripts/install_bs_roformer.sh (or install_demucs.sh)",
                             "Separador não instalado: rode scripts/install_bs_roformer.sh (ou install_demucs.sh)",
                         ))
-                            .color(Color32::YELLOW),
+                            .color(ui.visuals().warn_fg_color),
                     )
                     .on_hover_text(tr(
                         "Without separation, guitar and bass are transcribed from the whole mix (worse with a band).",
@@ -1134,7 +1134,7 @@ impl TranscribePanel {
                     "Guitar/beat models not installed: run scripts/install_transcription_models.sh",
                     "Modelos de guitarra/tempo não instalados: rode scripts/install_transcription_models.sh",
                 ))
-                    .color(Color32::YELLOW),
+                    .color(ui.visuals().warn_fg_color),
             )
             .on_hover_text(tr(
                 "A model trained on guitar only (more accurate notes) and the Beat This! beat detector \
@@ -1239,7 +1239,7 @@ impl TranscribePanel {
                     "yt-dlp not installed: run scripts/install_ytdlp.sh and reopen this form.",
                     "yt-dlp não instalado: rode scripts/install_ytdlp.sh e reabra este formulário.",
                 ))
-                .color(Color32::YELLOW),
+                .color(ui.visuals().warn_fg_color),
             );
             return;
         }
@@ -1325,7 +1325,7 @@ impl TranscribePanel {
                             ui.label(RichText::new("·").small().weak());
                             match self.duration_hint.filter(|h| (d - h).abs() > DURATION_WARNING_SECS) {
                                 Some(hint) => {
-                                    ui.label(RichText::new(format_secs(d)).small().color(Color32::YELLOW))
+                                    ui.label(RichText::new(format_secs(d)).small().color(ui.visuals().warn_fg_color))
                                         .on_hover_text(trf!(
                                             "The song on Spotify is {} long: this may be live or have an intro.",
                                             "A música no Spotify tem {}: pode ser ao vivo ou ter introdução.",
