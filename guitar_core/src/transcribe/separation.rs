@@ -23,6 +23,8 @@
 //! both sit in the middle of the mix; this model hears the difference.
 //! `GVA_LEAD_RHYTHM=0` turns it off.
 
+pub(super) mod vocal_isolation;
+
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -72,6 +74,7 @@ pub fn find_demucs() -> Option<PathBuf> {
 
 /// Sample rate BS-RoFormer SW was trained at; its input is resampled to it.
 pub const ROFORMER_RATE: u32 = 44_100;
+const MIX_WAV: &str = "input_44k.wav";
 const ROFORMER_CHECKPOINT: &str = "BS-Rofo-SW-Fixed.ckpt";
 const ROFORMER_CONFIG: &str = "BS-Rofo-SW-Fixed.yaml";
 
@@ -335,31 +338,12 @@ pub fn separate(
     let input = match separator {
         Separator::Demucs(_) => input.to_path_buf(),
         Separator::BsRoformer(_) => {
-            let wav = work_dir.join("input_44k.wav");
+            let wav = work_dir.join(MIX_WAV);
             write_stereo_wav(input, &wav, ROFORMER_RATE)?;
             wav
         }
     };
-    check_cancel(cancel)?;
-    // Progress never goes back, even when the CPU run starts over.
-    let mut shown = 0.0f32;
-    let mut report = |p: f32| {
-        if p > shown {
-            shown = p;
-            progress(p);
-        }
-    };
-    let command = |device| separator_command(separator, &input, work_dir, &stems.dir, device);
-    match run_tool(command(None), label, &mut report, cancel) {
-        Err(log) if is_gpu_out_of_memory(&log) => {
-            log::warn!("{label}: GPU out of memory, separating on the CPU");
-            run_tool(command(Some("cpu")), label, &mut |p| report(p), cancel)
-                .map_err(|log| failure(label, &log))?
-        }
-        Err(log) if log == CANCELLED => return Err(CANCELLED.into()),
-        Err(log) => return Err(failure(label, &log)),
-        Ok(()) => {}
-    }
+    run_with_retry(label, |dev| separator_command(separator, &input, work_dir, &stems.dir, dev), progress, cancel)?;
     for stem in ["guitar", "bass", "drums"] {
         if !stems.path(stem).is_file() {
             return Err(trf!(
@@ -390,25 +374,7 @@ pub fn split_lead(
         .map_err(|e| trf!("couldn't create {}: {e}", "não foi possível criar {}: {e}", out_dir.display()))?;
     let input = work_dir.join(format!("{}_input_44k.wav", model.dir));
     write_stereo_wav(guitar, &input, ROFORMER_RATE)?;
-    check_cancel(cancel)?;
-    let mut shown = 0.0f32;
-    let mut report = |p: f32| {
-        if p > shown {
-            shown = p;
-            progress(p);
-        }
-    };
-    let command = |device| lead_rhythm_command(model, &input, &out_dir, device);
-    match run_tool(command(None), label, &mut report, cancel) {
-        Err(log) if is_gpu_out_of_memory(&log) => {
-            log::warn!("{label}: GPU out of memory, separating on the CPU");
-            run_tool(command(Some("cpu")), label, &mut |p| report(p), cancel)
-                .map_err(|log| failure(label, &log))?
-        }
-        Err(log) if log == CANCELLED => return Err(CANCELLED.into()),
-        Err(log) => return Err(failure(label, &log)),
-        Ok(()) => {}
-    }
+    run_with_retry(label, |dev| lead_rhythm_command(model, &input, &out_dir, dev), progress, cancel)?;
     let lead = out_dir.join(format!("{}.wav", model.target));
     if !lead.is_file() {
         return Err(trf!(
@@ -518,6 +484,37 @@ fn write_stereo_wav(input: &Path, output: &Path, rate: u32) -> Result<(), String
 }
 
 const CANCELLED: &str = "cancelado";
+
+/// One auto-device attempt and, only on GPU OOM, one CPU retry. Keep the
+/// high-water mark across attempts and propagate cancellation verbatim.
+fn run_with_retry(
+    label: &str,
+    mut command: impl FnMut(Option<&str>) -> Command,
+    progress: &mut dyn FnMut(f32),
+    cancel: &AtomicBool,
+) -> Result<(), String> {
+    let mut shown = 0.0;
+    let mut report = |p: f32| {
+        let p = p.clamp(0.0, 1.0);
+        if p > shown {
+            shown = p;
+            progress(p);
+        }
+    };
+    let mut run = |device: Option<&str>| {
+        check_cancel(cancel)?;
+        run_tool(command(device), label, &mut report, cancel)
+    };
+    let result = match run(None) {
+        Err(log) if is_gpu_out_of_memory(&log) => {
+            log::warn!("{label}: GPU out of memory, separating on the CPU");
+            run(Some("cpu"))
+        }
+        result => result,
+    };
+    check_cancel(cancel)?;
+    result.map_err(|log| if log == CANCELLED { log } else { failure(label, &log) })
+}
 
 fn is_gpu_out_of_memory(log: &str) -> bool {
     log.contains("CUDA out of memory") || log.contains("OutOfMemoryError")

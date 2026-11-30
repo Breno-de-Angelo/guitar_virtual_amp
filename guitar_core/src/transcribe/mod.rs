@@ -995,7 +995,10 @@ pub fn separate_tab_tracks(
     let sep_share = 0.9 - 0.15 * second as f32;
     let work_dir = std::env::temp_dir().join(format!("gva_tracks_{}_{}", std::process::id(), meta.source.sha256.get(..12).unwrap_or("tab")));
     let result = (|| {
-        let stems = separation::separate(&separator, &source, &work_dir, &mut |p| progress(sep_share * p), cancel)?;
+        let stems = separation::vocal_isolation::separate_for_tracks(
+            &separator, &source, &work_dir, separation::vocal_isolation::requested_by(&meta),
+            &mut |p| progress(sep_share * p), cancel,
+        )?;
         let guitar = crate::backend::audio_file::decode_file_stereo(&stems.path("guitar")).ok();
         let split = match (&lead_model, &guitar) {
             (Some(model), Some(st)) if !st.mono_source => {
@@ -1064,6 +1067,7 @@ pub fn separate_tab_tracks(
             .iter()
             .map(|a| a.as_ref().map(|m| repository::TrackAudio { samples: &m.samples, sample_rate: m.rate }))
             .collect();
+        // Rebuilding audio does not change which models transcribed the notes.
         repository::write_track_audio(tab_path, &mut meta, &audio);
         repository::save_metadata(tab_path, &meta)?;
         progress(1.0);
@@ -1121,10 +1125,11 @@ pub fn run(
             let second_stages = lead_model.is_some() as usize + vocal_model.is_some() as usize;
             let first = if second_stages > 0 { 0.8 } else { 1.0 };
             let stage_share = (1.0 - first) / second_stages.max(1) as f32;
-            let stems = separation::separate(
+            let stems = separation::vocal_isolation::separate_for_tracks(
                 separator,
                 &request.audio_path,
                 &work_dir,
+                request.others,
                 &mut |p| {
                     progress(Progress {
                         stage: Stage::Separating,
@@ -1229,6 +1234,7 @@ pub fn run(
                 (Some(_), Some(model)) => format!("{} + {}", separator.name(), model.name()),
                 _ => separator.name(),
             };
+            stems.record_recipe(&mut name);
             if let (true, Some(model)) = (vocals_split, &vocal_model) {
                 name = format!("{name} + {}", model.name());
             }
