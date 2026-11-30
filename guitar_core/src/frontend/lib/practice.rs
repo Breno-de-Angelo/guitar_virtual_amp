@@ -3,33 +3,34 @@
 //!
 //! ## How a note is judged
 //!
-//! The guitar signal (the same post-chain samples the tuner and oscilloscope
-//! use) is kept in a short history, with every UI frame's batch of samples
-//! tagged with the song position at that moment. For each beat of the tab,
-//! once enough audio has arrived, a window starting at the beat's time (plus
-//! the audio round-trip latency, plus a small search offset to forgive early
-//! or late picking) is analysed:
+//! The default dry analysis tap never includes the song or click. Short
+//! overlapping spectra find rises in the expected pitch's harmonics (or a
+//! broadband attack for a muted chug). A fretted note also has to match the
+//! pitch after that attack, against neighboring semitones and, for single
+//! notes, confusable fourths/fifths. An already ringing string isn't a pick.
+//! Chords keep the existing three-out-of-four rule; string and octave errors
+//! that share a spectrum cannot always be distinguished.
 //!
-//! - For every expected pitch, Goertzel filters measure the power at its
-//!   first harmonics. The share of the window's power they explain must
-//!   reach a threshold that scales with [`PracticeSettings::strictness`]
-//!   and with how many notes the beat has (a chord splits the power).
-//! - The pitch must also explain more power than the semitones next to it
-//!   (catches "one fret off") and, for single notes, than the pitches a
-//!   fourth/fifth away, whose harmonics overlap with its own (catches
-//!   "wrong string, same fret").
-//!
-//! A beat counts as correct when all of its notes are found (chords of 3+
-//! notes allow one in four to be missing, since strummed chords often lose a
-//! string). Octave errors are accepted (the harmonics overlap), and the same
-//! pitch on another string is indistinguishable by ear, so it's accepted too.
-//!
-//! This runs on the UI thread, never on the audio callback.
+//! Expected attacks are dated on the continuous input sample clock, with the
+//! interface and user latency added once. Loop wraps are queued *after* the
+//! pass's notes, so delayed audio can finish their judgements in order. All
+//! of this runs on the UI thread, never in the real-time callback.
 
 use std::collections::{HashMap, VecDeque};
 
+use crate::shared::practice_timing::{NoteAttempt, TimingSummary, TimingTake};
 use crate::shared::tab::model::ScoreTrack;
 use crate::shared::tab::timeline::Timeline;
+
+mod onsets;
+mod transport;
+#[cfg(test)]
+mod boundaries;
+#[cfg(test)]
+mod holdout;
+use onsets::Onsets;
+use transport::{Clock, DueBeat};
+pub(crate) use transport::LoopClock;
 
 /// Analysis window: 64 ms at 48 kHz. Long enough to separate semitones on
 /// the low strings through their upper harmonics, short enough for 16ths.
@@ -37,8 +38,9 @@ const WINDOW: usize = 3072;
 /// Highest harmonic considered, and the frequency ceiling for harmonics.
 const MAX_HARMONICS: usize = 10;
 const MAX_HARMONIC_HZ: f64 = 4000.0;
-/// Step of the early/late search inside the timing tolerance.
-const OFFSET_STEP_SECS: f64 = 0.02;
+/// Outside the MIDI range: a deliberately pitchless attack, never passed
+/// to a pitch filter. Keeps the public `(NoteKey, u8)` expectation format.
+const RHYTHM_ONLY: u8 = u8::MAX;
 /// Guitar audio kept for analysis.
 const HISTORY_SECS: f64 = 4.0;
 /// Below this RMS (full scale = 1.0) the window counts as silence.
@@ -67,13 +69,15 @@ pub struct NoteKey {
 #[derive(Clone, Debug, PartialEq)]
 pub struct ExpectedBeat {
     pub secs: f64,
-    /// `(where it is on the tab, sounding MIDI pitch)`.
+    /// `(where it is on the tab, sounding MIDI pitch)`; `u8::MAX` means
+    /// rhythm only (a dead, ghost or palm-muted attack).
     pub notes: Vec<(NoteKey, u8)>,
 }
 
-/// Lists the notes of `track` in playing order (repeats expanded). Skips
-/// what can't or shouldn't be checked by pitch: percussion tracks, tied
-/// notes (not re-picked), dead notes, ghost notes and harmonics.
+/// Lists the attacks of `track` in playing order (repeats expanded). No
+/// re-pick is expected for a tie. Pure muted/dead/ghost beats are rhythmic;
+/// a muted string in an otherwise pitched chord isn't a separately audible
+/// thud. Percussion and harmonics are outside the pitch check.
 pub fn expected_beats(track: &ScoreTrack, timeline: &Timeline) -> Vec<ExpectedBeat> {
     if track.percussion {
         return Vec::new();
@@ -85,26 +89,30 @@ pub fn expected_beats(track: &ScoreTrack, timeline: &Timeline) -> Vec<ExpectedBe
         };
         for (voice_index, voice) in bar.voices.iter().enumerate() {
             for (beat_index, beat) in voice.iter().enumerate() {
-                let notes: Vec<(NoteKey, u8)> = beat
+                let mut notes: Vec<(NoteKey, u8)> = beat
                     .notes
                     .iter()
                     .enumerate()
-                    .filter(|(_, n)| !n.tie && !n.dead && !n.ghost && n.harmonic.is_none())
+                    .filter(|(_, n)| !n.tie && n.harmonic.is_none())
                     .filter_map(|(note_index, n)| {
+                        let key = NoteKey {
+                            bar: occ.bar,
+                            voice: voice_index as u8,
+                            beat: beat_index as u16,
+                            note: note_index as u8,
+                        };
+                        if beat.palm_mute || n.palm_mute || n.dead || n.ghost {
+                            return Some((key, RHYTHM_ONLY));
+                        }
                         let string = (n.string as usize).clamp(1, track.string_count());
-                        let open = *track.tuning.get(string - 1)? as i32;
+                        let open = i32::from(*track.tuning.get(string - 1)?);
                         let pitch = open + track.capo + n.semitones();
-                        (0..=127).contains(&pitch).then(|| {
-                            let key = NoteKey {
-                                bar: occ.bar,
-                                voice: voice_index as u8,
-                                beat: beat_index as u16,
-                                note: note_index as u8,
-                            };
-                            (key, pitch as u8)
-                        })
+                        (0..=127).contains(&pitch).then_some((key, pitch as u8))
                     })
                     .collect();
+                if notes.iter().any(|&(_, p)| p != RHYTHM_ONLY) {
+                    notes.retain(|&(_, p)| p != RHYTHM_ONLY);
+                }
                 if !notes.is_empty() {
                     beats.push(ExpectedBeat {
                         secs: occ.tick_to_secs(beat.start),
@@ -128,7 +136,7 @@ pub fn expected_beats(track: &ScoreTrack, timeline: &Timeline) -> Vec<ExpectedBe
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PracticeSettings {
     /// Audio round-trip latency: how much later the guitar reaches the app
-    /// than the moment the song was heard. Score seconds.
+    /// than the moment the song was heard, in real (not score) seconds.
     pub latency_secs: f64,
     /// How early or late a note may be picked and still count.
     pub tolerance_secs: f64,
@@ -225,19 +233,19 @@ impl Frame {
         if self.power <= 0.0 {
             return 0.0;
         }
+        self.harmonics(pitch, sample_rate).iter().sum::<f64>() / self.power
+    }
+
+    fn harmonics(&self, pitch: u8, sample_rate: f64) -> [f64; MAX_HARMONICS] {
         let f0 = midi_to_hz(pitch);
         let ceiling = MAX_HARMONIC_HZ.min(sample_rate * 0.45);
-        let mut explained = 0.0;
-        for h in 1..=MAX_HARMONICS {
-            let f = f0 * h as f64;
-            if f > ceiling {
-                break;
-            }
-            let magnitude = goertzel_power(&self.windowed, f, sample_rate).sqrt();
-            let amplitude = 2.0 * magnitude / self.window_sum;
-            explained += amplitude * amplitude / 2.0;
+        let mut powers = [0.0; MAX_HARMONICS];
+        for (i, power) in powers.iter_mut().enumerate() {
+            let f = f0 * (i + 1) as f64;
+            if f > ceiling { break; }
+            *power = 2.0 * goertzel_power(&self.windowed, f, sample_rate) / self.window_sum.powi(2);
         }
-        explained / self.power
+        powers
     }
 }
 
@@ -296,32 +304,21 @@ pub struct PracticeSession {
     sample_rate: f64,
     hann: Vec<f64>,
     beats: Vec<ExpectedBeat>,
-    /// Next beat to judge.
-    next: usize,
+    clock: Clock,
+    /// Mono analysis samples on a continuous wall-time clock, even in a loop.
     samples: VecDeque<f32>,
-    /// Absolute index (samples fed since the history was last cleared) of
-    /// `samples[0]`.
     first_index: u64,
-    /// `(absolute index one past a fed batch, score time when it was fed)`.
-    anchors: VecDeque<(u64, f64)>,
+    onsets: Onsets,
+    /// Last consumed attack, per pitch (and separately for rhythm-only).
+    used: [Option<u64>; 256],
+    last_expected: [Option<f64>; 256],
     marks: HashMap<NoteKey, bool>,
+    offsets: HashMap<NoteKey, i16>,
     stats: PracticeStats,
+    pass_timing: TimingSummary,
+    last_pass: Option<TimingSummary>,
+    run: TimingTake,
     pub settings: PracticeSettings,
-    /// No beat is judged from samples before this index (the jump back of
-    /// a loop wrap: earlier audio belongs to the end of the pass).
-    context_start: u64,
-    /// The end of the pass before a loop wrap, still being judged.
-    tail: Option<Tail>,
-}
-
-/// Beats played just before a jump back (a loop wrap). Their audio arrives
-/// after the jump, so they keep being judged against the guitar stream with
-/// the score time carried on past the jump.
-struct Tail {
-    anchors: VecDeque<(u64, f64)>,
-    next: usize,
-    /// One past the last beat played before the jump.
-    end: usize,
 }
 impl PracticeSession {
     pub fn new(beats: Vec<ExpectedBeat>, sample_rate: f64, settings: PracticeSettings) -> Self {
@@ -332,15 +329,19 @@ impl PracticeSession {
             sample_rate: sample_rate.max(1.0),
             hann,
             beats,
-            next: 0,
+            clock: Clock::default(),
             samples: VecDeque::new(),
             first_index: 0,
-            anchors: VecDeque::new(),
+            onsets: Onsets::new(sample_rate.max(1.0)),
+            used: [None; 256],
+            last_expected: [None; 256],
             marks: HashMap::new(),
+            offsets: HashMap::new(),
             stats: PracticeStats::default(),
+            pass_timing: TimingSummary::default(),
+            last_pass: None,
+            run: TimingTake::default(),
             settings,
-            context_start: 0,
-            tail: None,
         }
     }
 
@@ -352,6 +353,15 @@ impl PracticeSession {
     pub fn marks(&self) -> &HashMap<NoteKey, bool> {
         &self.marks
     }
+
+    /// Signed wall-clock milliseconds for matched attacks; a miss has no time.
+    pub fn timing_marks(&self) -> &HashMap<NoteKey, i16> { &self.offsets }
+
+    pub fn current_timing(&self) -> &TimingSummary { &self.pass_timing }
+
+    pub fn last_pass_timing(&self) -> Option<&TimingSummary> { self.last_pass.as_ref() }
+
+    pub fn take_run_timing(&mut self) -> TimingTake { std::mem::take(&mut self.run) }
 
     pub fn stats(&self) -> PracticeStats {
         self.stats
@@ -372,158 +382,27 @@ impl PracticeSession {
     /// keeping the statistics.
     pub fn clear_marks_in(&mut self, bars: std::ops::RangeInclusive<usize>) {
         self.marks.retain(|key, _| !bars.contains(&key.bar));
+        self.offsets.retain(|key, _| !bars.contains(&key.bar));
     }
 
     /// Clears results and statistics (keeps settings).
     pub fn reset(&mut self) {
         self.marks.clear();
         self.stats = PracticeStats::default();
-        let resume_at = self.anchors.back().map(|a| a.1);
+        self.offsets.clear();
+        self.pass_timing = TimingSummary::default();
+        self.last_pass = None;
+        self.run = TimingTake::default();
         self.clear_history();
-        if let Some(secs) = resume_at {
-            self.reposition(secs);
-        }
     }
 
     fn clear_history(&mut self) {
         self.samples.clear();
-        self.anchors.clear();
         self.first_index = 0;
-        self.context_start = 0;
-        self.tail = None;
-    }
-
-    /// The end of a loop pass is still being judged after the wrap.
-    pub fn settling(&self) -> bool {
-        self.tail.is_some()
-    }
-
-    /// Skips beats that can no longer be judged from `score_secs` on.
-    fn reposition(&mut self, score_secs: f64) {
-        let perf = score_secs - self.settings.latency_secs - self.settings.tolerance_secs;
-        self.next = self.beats.partition_point(|b| b.secs < perf);
-    }
-
-    fn window_secs(&self) -> f64 {
-        WINDOW as f64 / self.sample_rate
-    }
-
-    /// Feeds the guitar samples that arrived since the last call. `score_secs`
-    /// is the song position now; `playing` whether the song is running.
-    /// Judges every beat that has enough audio after it.
-    pub fn feed(&mut self, samples: &[f32], score_secs: f64, playing: bool) {
-        if !playing {
-            self.clear_history();
-            return;
-        }
-        let batch_secs = samples.len() as f64 / self.sample_rate;
-        match self.anchors.back() {
-            None => self.reposition(score_secs - batch_secs),
-            Some(&(end, last)) => {
-                let back = score_secs < last - 0.05;
-                let forward = score_secs > last + SEEK_JUMP_SECS + 2.0 * batch_secs;
-                if back {
-                    // Keep the samples: the guitar didn't jump, and the beats
-                    // just before the jump are still to be judged from them.
-                    let played = self.beats.partition_point(|b| b.secs < last);
-                    let anchors = std::mem::take(&mut self.anchors);
-                    self.tail = (self.next < played).then_some(Tail { anchors, next: self.next, end: played });
-                    self.context_start = end;
-                    self.reposition(score_secs - batch_secs);
-                } else if forward {
-                    self.clear_history();
-                    self.reposition(score_secs - batch_secs);
-                }
-            }
-        }
-
-        self.samples.extend(samples.iter().copied());
-        let end = self.first_index + self.samples.len() as u64;
-        // A batch that brought no samples carries no new timing information.
-        if self.anchors.back().is_none_or(|a| a.0 < end) {
-            self.anchors.push_back((end, score_secs));
-        }
-        let max_len = (HISTORY_SECS * self.sample_rate) as usize;
-        if self.samples.len() > max_len {
-            let drop = self.samples.len() - max_len;
-            self.samples.drain(..drop);
-            self.first_index += drop as u64;
-        }
-        while self.anchors.len() > 2 && self.anchors[1].0 <= self.first_index {
-            self.anchors.pop_front();
-        }
-        if self.judge_tail(end, batch_secs) {
-            // Leave the new pass for the next batch, so a caller sees the
-            // finished pass on its own (see `settling`).
-            return;
-        }
-        self.judge_ready_beats();
-    }
-
-    /// Judges what's ready of the tail. Returns whether it just finished.
-    fn judge_tail(&mut self, end: u64, batch_secs: f64) -> bool {
-        let Some(mut tail) = self.tail.take() else { return false };
-        let now = tail.anchors.back().map_or(0.0, |a| a.1) + batch_secs;
-        tail.anchors.push_back((end, now));
-        let settings = self.settings;
-        let performed_until = now - settings.latency_secs;
-        while tail.next < tail.end {
-            let beat = self.beats[tail.next].clone();
-            if beat.secs + settings.tolerance_secs + self.window_secs() > performed_until {
-                break;
-            }
-            tail.next += 1;
-            if let Some(results) = self.judge(&beat, &tail.anchors, self.first_index, end) {
-                self.record(&beat, &results);
-            }
-        }
-        if tail.next < tail.end {
-            self.tail = Some(tail);
-            false
-        } else {
-            true
-        }
-    }
-
-    /// Absolute sample index that was being fed at score time `secs`,
-    /// interpolating between batch anchors (extrapolating at the ends).
-    fn index_at(anchors: &VecDeque<(u64, f64)>, sample_rate: f64, secs: f64) -> Option<f64> {
-        let last = *anchors.back()?;
-        let segment = if anchors.len() == 1 {
-            None
-        } else {
-            let idx = anchors
-                .partition_point(|a| a.1 <= secs)
-                .clamp(1, anchors.len() - 1);
-            Some((anchors[idx - 1], anchors[idx]))
-        };
-        match segment {
-            Some(((i0, t0), (i1, t1))) if t1 - t0 > 1e-6 => {
-                let rate = (i1 as f64 - i0 as f64) / (t1 - t0);
-                Some(i0 as f64 + (secs - t0) * rate)
-            }
-            _ => Some(last.0 as f64 + (secs - last.1) * sample_rate),
-        }
-    }
-
-    fn judge_ready_beats(&mut self) {
-        let Some(&(end_index, now)) = self.anchors.back() else {
-            return;
-        };
-        let settings = self.settings;
-        // Score time of the newest guitar sample, as the player heard it.
-        let performed_until = now - settings.latency_secs;
-        while let Some(beat) = self.beats.get(self.next) {
-            if beat.secs + settings.tolerance_secs + self.window_secs() > performed_until {
-                break;
-            }
-            let beat = beat.clone();
-            self.next += 1;
-            let min_index = self.first_index.max(self.context_start);
-            if let Some(results) = self.judge(&beat, &self.anchors, min_index, end_index) {
-                self.record(&beat, &results);
-            }
-        }
+        self.onsets.reset();
+        self.clock = Clock::default();
+        self.used.fill(None);
+        self.last_expected.fill(None);
     }
 
     fn frame_at(&self, offset: usize) -> Frame {
@@ -533,68 +412,84 @@ impl PracticeSession {
         )
     }
 
-    /// Best match of `beat` over the allowed timing offsets, or `None` if
-    /// the history doesn't cover it (e.g. right after pressing play).
-    fn judge(
-        &self,
-        beat: &ExpectedBeat,
-        anchors: &VecDeque<(u64, f64)>,
-        min_index: u64,
-        end_index: u64,
-    ) -> Option<Vec<bool>> {
-        let pitches: Vec<u8> = beat.notes.iter().map(|(_, p)| *p).collect();
-        let tolerance = self.settings.tolerance_secs.max(0.0);
-        let steps = (tolerance / OFFSET_STEP_SECS).round() as i64;
-        let min_fraction = self.settings.min_fraction(pitches.len());
-        // Pick the offset where the expected pitches are strongest (cheap:
-        // no neighbor checks), then run the full match only there.
-        let mut best: Option<(usize, f64, usize)> = None;
-        for step in -steps..=steps {
-            let start_secs =
-                beat.secs + self.settings.latency_secs + step as f64 * OFFSET_STEP_SECS;
-            let Some(start) = Self::index_at(anchors, self.sample_rate, start_secs) else {
-                continue;
-            };
-            let start = start.round();
-            if start < min_index as f64 || start + WINDOW as f64 > end_index as f64 {
-                continue;
-            }
-            let offset = (start as u64 - self.first_index) as usize;
-            let frame = self.frame_at(offset);
-            let fractions: Vec<f64> = if frame.rms < SILENCE_RMS {
-                vec![0.0; pitches.len()]
-            } else {
-                pitches
-                    .iter()
-                    .map(|&p| frame.pitch_fraction(p, self.sample_rate))
-                    .collect()
-            };
-            let strong = fractions.iter().filter(|f| **f >= min_fraction).count();
-            let score: f64 = fractions.iter().sum();
-            if best.is_none_or(|(n, s, _)| strong > n || (strong == n && score > s)) {
-                best = Some((strong, score, offset));
-            }
-        }
-        let (_, _, offset) = best?;
-        let matched = match_pitches(
-            &self.frame_at(offset),
-            &pitches,
-            &self.settings,
-            self.sample_rate,
-        );
-        Some(matched.into_iter().map(|m| m.0).collect())
+    /// A broadband transient over a sustained chord isn't a re-pick of
+    /// every ringing string. Check for fresh energy in this pitch's own
+    /// partials across the attack, discounting shared harmonics when the
+    /// chord has other strings to explain them.
+    fn pitched_attack(&self, at: u64, pitches: &[u8]) -> Vec<bool> {
+        let offset = (at - self.first_index) as usize;
+        let after = self.frame_at(offset);
+        let pad = WINDOW.saturating_sub(offset);
+        let samples = self.samples.range(offset.saturating_sub(WINDOW)..offset).copied();
+        let before = Frame::new(std::iter::repeat_n(0.0, pad).chain(samples), &self.hann);
+        match_pitches(&after, pitches, &self.settings, self.sample_rate)
+            .into_iter().zip(pitches).map(|((matched, _), &p)| {
+                if !matched || before.rms < SILENCE_RMS { return matched; }
+                let old = before.harmonics(p, self.sample_rate);
+                let new = after.harmonics(p, self.sample_rate);
+                let mut isolated = (0.0, 0.0);
+                let mut all = (0.0, 0.0);
+                for (h, (a, b)) in old.into_iter().zip(new).enumerate() {
+                    let hz = midi_to_hz(p) * (h + 1) as f64;
+                    let rise = (b.sqrt() - 1.1 * a.sqrt()).max(0.0).powi(2);
+                    all.0 += rise;
+                    all.1 += b;
+                    let shared = pitches.iter().filter(|&&q| q != p).any(|&q| {
+                        let other = midi_to_hz(q);
+                        (hz - (hz / other).round().max(1.0) * other).abs() < self.sample_rate / WINDOW as f64
+                    });
+                    if !shared { isolated.0 += rise; isolated.1 += b; }
+                }
+                let (rise, sounding) = if isolated.1 > 0.01 * all.1 { isolated } else { all };
+                rise > 0.006 * sounding
+            }).collect()
     }
 
-    fn record(&mut self, beat: &ExpectedBeat, results: &[bool]) {
-        let hits = results.iter().filter(|h| **h).count();
-        for ((key, _), &hit) in beat.notes.iter().zip(results) {
-            self.marks.insert(*key, hit);
+    fn judge(&mut self, due: DueBeat) {
+        let beat = &self.beats[due.index];
+        let pitched: Vec<_> = beat.notes.iter().map(|n| n.1).filter(|&p| p < 128).collect();
+        let mut verified = HashMap::<u64, Vec<bool>>::new();
+        let mut picks = Vec::with_capacity(beat.notes.len());
+        for &(_, p) in &beat.notes {
+            let rhythm = p == RHYTHM_ONLY;
+            if !rhythm && p >= 128 { picks.push(None); continue; }
+            let relevant = |i: usize| rhythm || i == p as usize || i == RHYTHM_ONLY as usize;
+            let last = self.last_expected.iter().enumerate().filter(|(i, _)| relevant(*i)).filter_map(|(_, &t)| t).reduce(f64::max);
+            let used = self.used.iter().enumerate().filter(|(i, _)| relevant(*i)).filter_map(|(_, &s)| s).max();
+            let mut lo = (due.center - due.tolerance).max(self.first_index as f64);
+            if let Some(last) = last { lo = lo.max((last + due.center) * 0.5); }
+            let mut hi = due.center + due.tolerance;
+            if let Some(next) = self.clock.next_competitor(&self.beats, p, due.center + 2.0 * due.tolerance) {
+                hi = hi.min((next + due.center) * 0.5);
+            }
+            let picked = self.onsets.candidates(p, lo, hi).into_iter().find(|&at| {
+                if used.is_some_and(|old| at as f64 <= old as f64 + self.sample_rate * 0.025) { return false; }
+                if rhythm { return true; }
+                let matches = verified.entry(at).or_insert_with(|| self.pitched_attack(at, &pitched));
+                pitched.iter().zip(matches).any(|(&q, found)| q == p && *found)
+            });
+            picks.push(picked);
         }
+        let hits = picks.iter().flatten().count();
+        for (&(key, pitch), picked) in beat.notes.iter().zip(picks) {
+            self.last_expected[pitch as usize] = Some(due.center);
+            let offset_ms = picked.map(|at| {
+                self.used[pitch as usize] = Some(at);
+                ((at as f64 - due.center) * 1000.0 / self.sample_rate).round() as i16
+            });
+            self.marks.insert(key, picked.is_some());
+            if let Some(ms) = offset_ms { self.offsets.insert(key, ms); } else { self.offsets.remove(&key); }
+            let attempt = NoteAttempt { bar: key.bar, voice: key.voice, beat: key.beat, note: key.note,
+                offset_ms, rhythm_only: pitch == RHYTHM_ONLY };
+            self.pass_timing.record(&attempt);
+            self.run.record(attempt);
+        }
+        let notes = beat.notes.len();
         let stats = &mut self.stats;
-        stats.notes_judged += results.len() as u32;
+        stats.notes_judged += notes as u32;
         stats.notes_hit += hits as u32;
         stats.beats_judged += 1;
-        if beat_is_correct(hits, results.len()) {
+        if beat_is_correct(hits, notes) {
             stats.beats_hit += 1;
             stats.streak += 1;
             stats.best_streak = stats.best_streak.max(stats.streak);
@@ -609,11 +504,11 @@ mod tests {
     use super::*;
     use crate::shared::tab::model::{MasterBar, Score, TabBeat, TabNote, TrackBar};
 
-    const SR: f64 = 48_000.0;
+    pub(super) const SR: f64 = 48_000.0;
     const STANDARD: [u8; 6] = [64, 59, 55, 50, 45, 40];
 
     /// A plucked-string-like tone: decaying harmonics with 1/h amplitudes.
-    fn tone(pitches: &[u8], secs: f64) -> Vec<f32> {
+    pub(super) fn tone(pitches: &[u8], secs: f64) -> Vec<f32> {
         let n = (secs * SR) as usize;
         (0..n)
             .map(|i| {
@@ -812,7 +707,7 @@ mod tests {
 
     /// Feeds `audio` to the session in UI-frame-sized batches, with the score
     /// clock running at normal speed and starting at `start_secs`.
-    fn play(session: &mut PracticeSession, audio: &[f32], start_secs: f64) {
+    pub(super) fn play(session: &mut PracticeSession, audio: &[f32], start_secs: f64) {
         let batch = 800; // one 60 fps frame at 48 kHz
         let mut fed = 0;
         for chunk in audio.chunks(batch) {
@@ -952,8 +847,11 @@ mod tests {
             PracticeSettings::default(),
         );
 
-        // Start playing at 2.5 s: beats at 0, 1 and 2 s are never judged.
-        play(&mut session, &tone(&[45], 1.5), 2.5);
+        // Start playing at 2.5 s and pick at 3.0 s: beats at 0, 1 and 2 s
+        // are never judged. A tone already ringing at 2.5 isn't this pick.
+        let mut after_seek = vec![0.0; (SR * 0.5) as usize];
+        after_seek.extend(tone(&[45], 1.0));
+        play(&mut session, &after_seek, 2.5);
         assert_eq!(session.stats().beats_judged, 1);
         assert_eq!(session.stats().beats_hit, 1);
 

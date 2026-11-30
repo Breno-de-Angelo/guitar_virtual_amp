@@ -1,0 +1,239 @@
+//! Convert the actually traversed score interval of each UI batch to the
+//! continuous sample clock. A pass boundary is queued behind its last beat:
+//! an input buffer arriving after the wrap still belongs to the right pass.
+
+use std::collections::VecDeque;
+
+use super::{ExpectedBeat, HISTORY_SECS, PracticeSession, PracticeSettings, SEEK_JUMP_SECS, TimingSummary, WINDOW};
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct LoopClock {
+    pub start: f64,
+    pub end: f64,
+    /// The audio player's wrap counter, not the UI's last scored pass.
+    pub passes: u32,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct DueBeat {
+    pub index: usize,
+    /// Ideal attack time on the input clock, including device latency.
+    pub center: f64,
+    pub tolerance: f64,
+}
+
+#[derive(Clone, Copy)]
+enum Event {
+    Beat(DueBeat),
+    EndPass(u32),
+}
+
+#[derive(Default)]
+pub(super) struct Clock {
+    last_score: Option<f64>,
+    last_loop: Option<LoopClock>,
+    next: usize,
+    pending: VecDeque<Event>,
+    finished: VecDeque<(u32, Option<f32>)>,
+}
+
+impl Clock {
+    fn seek(&mut self, beats: &[ExpectedBeat], secs: f64) {
+        self.next = beats.partition_point(|b| b.secs < secs - 1e-8);
+    }
+
+    /// Map every crossed beat, rather than waiting to reconstruct its score
+    /// time later (when speed, backing sync or even loop pass may differ).
+    fn span(
+        &mut self,
+        beats: &[ExpectedBeat],
+        start: (f64, f64),
+        until: f64,
+        samples_per_score_sec: f64,
+        latency: f64,
+        tolerance: f64,
+        exclusive: bool,
+    ) {
+        while let Some(b) = beats.get(self.next) {
+            if if exclusive {
+                b.secs >= until - 1e-8
+            } else {
+                b.secs > until + 1e-8
+            } {
+                break;
+            }
+            let center = start.1 + (b.secs - start.0) * samples_per_score_sec + latency;
+            self.pending.push_back(Event::Beat(DueBeat {
+                index: self.next,
+                center,
+                tolerance,
+            }));
+            self.next += 1;
+        }
+    }
+
+    /// Neighboring expectations for the same string sound share a border
+    /// at their midpoint. One attack on beat two isn't also a late beat one.
+    pub(super) fn next_competitor(&self, beats: &[ExpectedBeat], pitch: u8, before: f64) -> Option<f64> {
+        for event in &self.pending {
+            if let Event::Beat(b) = event {
+                if b.center >= before {
+                    break;
+                }
+                if beats[b.index]
+                    .notes
+                    .iter()
+                    .any(|&(_, p)| p == pitch || p == super::RHYTHM_ONLY || pitch == super::RHYTHM_ONLY)
+                {
+                    return Some(b.center);
+                }
+            }
+        }
+        None
+    }
+}
+
+impl PracticeSession {
+    /// Entries become available in order, only after all audible notes up
+    /// to the exclusive loop end have been judged. No wall-clock timeout.
+    pub(crate) fn take_finished_pass(&mut self) -> Option<(u32, Option<f32>)> {
+        self.clock.finished.pop_front()
+    }
+
+    /// A loop has wrapped but some of that pass's input has yet to arrive.
+    pub fn settling(&self) -> bool {
+        self.clock.pending.iter().any(|e| matches!(e, Event::EndPass(_)))
+    }
+
+    /// Basic score-clock feed. Without a player's range/counter a backwards
+    /// jump is treated as one wrap, as in the original API. The tab player
+    /// uses `feed_transport` so it can distinguish a real wrap from a seek.
+    pub fn feed(&mut self, samples: &[f32], score_secs: f64, playing: bool) {
+        self.feed_batch(samples, score_secs, playing, 1.0, None, true);
+    }
+
+    pub(crate) fn feed_transport(
+        &mut self,
+        samples: &[f32],
+        score_secs: f64,
+        playing: bool,
+        speed: f64,
+        looping: Option<LoopClock>,
+    ) {
+        self.feed_batch(samples, score_secs, playing, speed, looping, false);
+    }
+
+    fn feed_batch(
+        &mut self,
+        samples: &[f32],
+        score: f64,
+        playing: bool,
+        speed: f64,
+        looping: Option<LoopClock>,
+        infer_wrap: bool,
+    ) {
+        if !playing || !score.is_finite() {
+            if self.clock.last_score.is_some() {
+                self.clear_history();
+            }
+            return;
+        }
+        if samples.is_empty() {
+            return;
+        }
+        let rate = self.sample_rate;
+        let dt = samples.len() as f64 / rate * speed.clamp(0.05, 8.0);
+        let previous = self.clock.last_score;
+        let range = |l: LoopClock| (l.start, l.end);
+        let changed = looping.map(range) != self.clock.last_loop.map(range);
+        let mut wrap = looping.and_then(|l| {
+            let old = self.clock.last_loop?;
+            let n = l.passes.checked_sub(old.passes)?;
+            (!changed && n > 0 && l.end > l.start).then_some((l, n))
+        });
+        if infer_wrap
+            && let Some(last) = previous
+            && score < last - 0.05
+        {
+            wrap = Some((
+                LoopClock {
+                    start: score,
+                    end: last + dt,
+                    passes: 1,
+                },
+                1,
+            ));
+        }
+        // A seek jumps in score time with no matching distance on the sample
+        // clock. Don't score the skipped section, or splice audio across it.
+        let traveled = previous.map(|last| score - last + wrap.map_or(0.0, |(l, n)| (l.end - l.start) * f64::from(n)));
+        if changed || traveled.is_some_and(|d| d < -0.0001 || d > SEEK_JUMP_SECS + 2.0 * dt) {
+            self.clear_history();
+            wrap = None;
+        }
+        let mut start = self.clock.last_score.unwrap_or(score - dt);
+        if self.clock.last_score.is_none() {
+            self.clock.seek(&self.beats, start);
+            self.pass_timing = TimingSummary::default();
+        }
+        let mut at = (self.first_index + self.samples.len() as u64) as f64;
+        let distance = score - start + wrap.map_or(0.0, |(l, n)| (l.end - l.start) * f64::from(n));
+        let slope = if distance > 1e-8 {
+            samples.len() as f64 / distance
+        } else {
+            rate / speed.max(0.05)
+        };
+        let PracticeSettings {
+            latency_secs,
+            tolerance_secs,
+            ..
+        } = self.settings;
+        let (latency, tolerance) = (latency_secs * rate, tolerance_secs.max(0.0) * rate);
+        if let Some((l, n)) = wrap {
+            for pass in l.passes - (n - 1)..=l.passes {
+                self.clock
+                    .span(&self.beats, (start, at), l.end, slope, latency, tolerance, true);
+                self.clock.pending.push_back(Event::EndPass(pass));
+                at += (l.end - start) * slope;
+                start = l.start;
+                self.clock.seek(&self.beats, start);
+            }
+        }
+        self.clock
+            .span(&self.beats, (start, at), score, slope, latency, tolerance, false);
+        self.clock.last_score = Some(score);
+        self.clock.last_loop = looping;
+
+        self.samples.extend(samples);
+        let drop = self.samples.len().saturating_sub((HISTORY_SECS * rate) as usize);
+        self.samples.drain(..drop);
+        self.first_index += drop as u64;
+        self.onsets.feed(&self.samples, self.first_index);
+        let end = (self.first_index + self.samples.len() as u64) as f64;
+        while let Some(&event) = self.clock.pending.front() {
+            match event {
+                Event::Beat(b) => {
+                    if b.center + b.tolerance + WINDOW as f64 > end {
+                        break;
+                    }
+                    self.clock.pending.pop_front();
+                    if b.center + b.tolerance >= self.first_index as f64 {
+                        self.judge(b);
+                    }
+                }
+                Event::EndPass(pass) => {
+                    self.clock.pending.pop_front();
+                    let summary = std::mem::take(&mut self.pass_timing);
+                    let accuracy = (summary.judged > 0).then(|| summary.matched as f32 / summary.judged as f32);
+                    self.last_pass = Some(summary);
+                    // The UI drains this every feed. Also bound it for API
+                    // callers that only inspect marks and never run a trainer.
+                    if self.clock.finished.len() == 32 {
+                        self.clock.finished.pop_front();
+                    }
+                    self.clock.finished.push_back((pass, accuracy));
+                }
+            }
+        }
+    }
+}
