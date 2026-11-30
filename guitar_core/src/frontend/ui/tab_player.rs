@@ -517,7 +517,7 @@ impl TabPlayerPanel {
 
     /// Drains exactly this session's run, including single-note runs. Use its
     /// track and path, not a newly selected track with the same name.
-    fn record_run(&mut self, settings: &mut AppSettings) {
+    pub(crate) fn record_run(&mut self, settings: &mut AppSettings) {
         let Some((path, index, session)) = &mut self.practice else { return };
         let Some(track) = self.tab.as_ref().filter(|tab| tab.path == *path).and_then(|tab| tab.score.tracks.get(*index)) else { return };
         if let Err(e) = timing::store_run(settings, path, *index, &track.name, session.take_run_timing()) {
@@ -1040,9 +1040,10 @@ impl TabPlayerPanel {
         self.ensure_practice();
         let settings = self.practice_settings(audio_latency_secs as f64);
         let status = self.player.status();
-        let (score_secs, playing) = (status.score_secs(), status.playing() && !status.counting_in());
+        let (score_secs, passes) = status.practice_position();
+        let playing = status.playing() && !status.counting_in();
         let speed = if self.recording_clock() { 1.0 } else { f64::from(self.speed) };
-        let looping = self.practice_loop.range.map(|(start, end)| LoopClock { start, end, passes: status.loop_passes() });
+        let looping = self.practice_loop.range.map(|(start, end)| LoopClock { start, end, passes });
         if let Some((_, _, session)) = &mut self.practice {
             session.settings = settings;
             session.set_transport(speed, looping);
@@ -1586,7 +1587,7 @@ impl TabPlayerPanel {
             if changed {
                 self.practice_loop.bars = (first.min(last) - 1, first.max(last) - 1);
             }
-            ui.label(RichText::new(trf!("· passes: {}", "· passadas: {}", self.practice_loop.good_passes)).color(palette.text_dim))
+            ui.label(RichText::new(trf!("· good passes: {}", "· passadas boas: {}", self.practice_loop.good_passes)).color(palette.text_dim))
                 .on_hover_text(tr(
                     "Good passes (with practice mode, above the trainer's pass mark)",
                     "Passadas boas (com o modo prática, acima da exigência do treino)",
@@ -1731,16 +1732,12 @@ impl TabPlayerPanel {
         let mut loop_bar = None;
         ui.horizontal_wrapped(|ui| {
             if let Some(record) = record {
-                let best = record.best_accuracy.get(&track_name).map(|a| format!("{:.0}%", a * 100.0));
-                ui.label(
-                    RichText::new(trf!(
-                        "History: best {} · {} sessions",
-                        "Histórico: melhor {} · {} sessões",
-                        best.unwrap_or_else(|| "—".into()),
-                        record.runs
-                    ))
-                    .color(palette.text_dim),
-                );
+                let runs = if record.runs == 1 { tr("1 session", "1 sessão").to_owned() }
+                    else { trf!("{} sessions", "{} sessões", record.runs) };
+                let text = if let Some(best) = record.best_accuracy.get(&track_name) {
+                    trf!("History: best {:.0}% · {runs}", "Histórico: melhor {:.0}% · {runs}", best * 100.0)
+                } else { trf!("History: {runs}", "Histórico: {runs}") };
+                ui.label(RichText::new(text).color(palette.text_dim));
                 ui.separator();
             }
             if !weak.is_empty() {

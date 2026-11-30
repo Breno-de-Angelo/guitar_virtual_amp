@@ -6,7 +6,11 @@ use std::marker::PhantomData;
 
 use serde::{de, Deserialize, Deserializer, Serialize};
 
-const MAX_ATTEMPTS: usize = 128;
+/// One shared detail budget across saved tabs, not 128 notes per take:
+/// a normal full song keeps its opening and its ending. Only very long,
+/// uninterrupted looping can exhaust it in one take. Summaries never sample.
+pub(crate) const DETAIL_BUDGET: usize = 12_288;
+const MAX_ATTEMPTS: usize = DETAIL_BUDGET;
 const MAX_RUNS_PER_TAB: usize = 8;
 
 /// One judgement, not one fret: repeated visits to the same note stay distinct.
@@ -99,6 +103,20 @@ impl TimingHistory {
 
     pub(crate) fn push(&mut self, run: TimingRun) {
         push_recent(&mut self.runs, run, MAX_RUNS_PER_TAB);
+    }
+
+    /// Keep the newest attempts in the shared storage budget, leaving run
+    /// and rhythm/timing summaries complete even when details age out.
+    pub(crate) fn trim_details(&mut self, remaining: &mut usize) -> bool {
+        let mut trimmed = false;
+        for run in self.runs.iter_mut().rev() {
+            let rows = &mut run.take.attempts;
+            let drop = rows.len().saturating_sub(*remaining);
+            rows.drain(..drop);
+            *remaining -= rows.len();
+            trimmed |= drop != 0;
+        }
+        trimmed
     }
 
     pub(crate) fn for_track(&self, track: usize, name: &str) -> impl Iterator<Item = &TimingRun> {

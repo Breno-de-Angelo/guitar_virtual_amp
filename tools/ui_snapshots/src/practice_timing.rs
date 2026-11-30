@@ -141,6 +141,10 @@ fn shot(dir: &Path, tab: &Path, name: &str, size: Vec2, theme: ThemePref) {
     h.get_by_label("⏹").click_accesskit();
     h.run_steps(2);
     assert!(!player.status().playing(), "tab transport did not stop");
+    let restored = guitar_core::shared::settings::load_settings();
+    let record = &restored.practice_log[&tab.display().to_string()];
+    assert_eq!(record.runs, 1, "the stopped run must survive reloading from disk");
+    assert_ne!(record.timing, Default::default());
 
     // The live row is empty in the next pass's rest. These measured values must therefore
     // be in the completed pass, not merely a panel with an idle timing legend.
@@ -157,6 +161,18 @@ fn shot(dir: &Path, tab: &Path, name: &str, size: Vec2, theme: ThemePref) {
         "unexpected last-pass timing: mean={mean}, spread={spread}, last={last}"
     );
     super::save(&mut h, dir, name);
+
+    // A stopped run can be reviewed per note, including a miss (which has
+    // no invented timestamp) and the measured unpitched strike on beat 7.
+    h.get_by_label(tr("Recent runs for this track", "Sessões recentes desta faixa")).click_accesskit();
+    h.run_steps(4);
+    h.get_by_label(tr("Run 1 · 4/5 hits", "Sessão 1 · 4/5 acertos")).click_accesskit();
+    h.run_steps(4);
+    h.get_by_label_contains(tr("(pitch): miss", "(altura): erro"));
+    h.get_by_label_contains(tr("(rhythm only): +", "(só ritmo): +"));
+    h.get_by_label_contains(tr("Last 5 of 5 attempts", "Últimas 5 de 5 tentativas")).scroll_to_me();
+    h.run_steps(4);
+    super::save(&mut h, dir, &format!("{name}_history"));
 }
 
 pub(super) fn shots(dir: &Path, scratch: &Path, filter: &str) {

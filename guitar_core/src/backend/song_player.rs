@@ -75,6 +75,9 @@ pub struct PlayerStatus {
     output_rate: AtomicU32,
     counting_in: AtomicBool,
     loop_passes: AtomicU32,
+    /// Score seconds (f32) and wrap count from the *same* publication. A
+    /// UI frame reading these separately across a wrap can discard a pass.
+    practice_clock: AtomicU64,
     previewing: AtomicBool,
     preview_secs: AtomicU64,
 }
@@ -101,6 +104,12 @@ impl PlayerStatus {
     /// How many times playback jumped from the loop end back to its start.
     pub fn loop_passes(&self) -> u32 {
         self.loop_passes.load(Ordering::Relaxed)
+    }
+    /// Atomic pair for dating guitar batches. The original f64 score clock
+    /// remains available to the timeline; f32 resolves <0.25 ms at one hour.
+    pub(crate) fn practice_position(&self) -> (f64, u32) {
+        let stamp = self.practice_clock.load(Ordering::Relaxed);
+        (f64::from(f32::from_bits(stamp as u32)), (stamp >> 32) as u32)
     }
     /// The preview clip is playing.
     pub fn previewing(&self) -> bool {
@@ -249,6 +258,12 @@ impl PlayerEngine {
     fn publish(&self) {
         self.status.playing.store(self.playing, Ordering::Relaxed);
         self.status.score_secs.store(self.score_secs.to_bits(), Ordering::Relaxed);
+        // Round toward the past: a position just before the exclusive loop
+        // end must never become a beat *at* the end on the practice clock.
+        let mut secs = self.score_secs as f32;
+        if f64::from(secs) > self.score_secs { secs = secs.next_down(); }
+        let stamp = u64::from(self.status.loop_passes()) << 32 | u64::from(secs.to_bits());
+        self.status.practice_clock.store(stamp, Ordering::Relaxed);
         self.status.audio_secs.store(self.audio_secs.to_bits(), Ordering::Relaxed);
         self.status.counting_in.store(self.count_in.is_some(), Ordering::Relaxed);
     }
@@ -371,8 +386,8 @@ impl PlayerEngine {
                 && before_loop_end
                 && self.score_secs >= loop_end
             {
-                self.seek_score(start);
                 self.status.loop_passes.fetch_add(1, Ordering::Relaxed);
+                self.seek_score(start); // Publishes the new position *and* pass together.
             }
 
             if self.mix_active()
@@ -885,6 +900,23 @@ mod tests {
         player.set_loop(None);
         player.stop();
         assert_eq!(player.status().score_secs(), 0.0);
+    }
+
+    #[test]
+    fn practice_timing_never_pairs_a_new_pass_with_the_old_position() {
+        let status = Arc::new(PlayerStatus::default());
+        let mut engine = PlayerEngine::new(status.clone());
+        // This f64 would round up to exactly the loop end as the nearest f32.
+        engine.seek_score(3600.0 - 1e-6);
+        let before = status.practice_position();
+        assert!(before.0 < 3600.0 && 3600.0 - before.0 < 0.00025);
+        assert_eq!(before.1, 0);
+        // Sample the UI between the wrap counter update and seek_score's
+        // publish: the old (consistent) observation must still be visible.
+        status.loop_passes.fetch_add(1, Ordering::Relaxed);
+        assert_eq!(status.practice_position(), before);
+        engine.seek_score(3599.0);
+        assert_eq!(status.practice_position(), (3599.0, 1));
     }
 
     #[test]

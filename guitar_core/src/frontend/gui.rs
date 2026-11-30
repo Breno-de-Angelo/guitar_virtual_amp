@@ -1258,6 +1258,7 @@ impl eframe::App for AudioApp {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         let _ = self.recorder.stop();
+        self.tab_panel.record_run(&mut self.settings); // The user may quit without pausing the tab.
         save_settings(&self.settings);
     }
 }

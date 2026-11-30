@@ -16,9 +16,6 @@ const ATTEMPTS_PER_PAGE: usize = 6;
 /// the first settings-bearing frame as well as on writes: imported settings
 /// may exceed our limit. The working set never exceeds limit + 1 records.
 pub(super) fn trim_history(settings: &mut AppSettings, just_saved: Option<&str>) -> bool {
-    if settings.practice_log.len() <= MAX_TIMED_TABS {
-        return false;
-    }
     let mut keep = Vec::with_capacity(MAX_TIMED_TABS + 1);
     let mut trimmed = false;
     for (key, record) in &mut settings.practice_log {
@@ -32,6 +29,10 @@ pub(super) fn trim_history(settings: &mut AppSettings, just_saved: Option<&str>)
             oldest.timing = TimingHistory::default();
             trimmed = true;
         }
+    }
+    let mut remaining = crate::shared::practice_timing::DETAIL_BUDGET;
+    for (_, record) in keep {
+        trimmed |= record.timing.trim_details(&mut remaining);
     }
     trimmed
 }
@@ -65,40 +66,55 @@ fn offset_text(ms: f64, lang: Language) -> String {
 }
 
 fn summary_row(ui: &mut Ui, title: &str, s: &TimingSummary) {
+    // Wrap whole metrics on phones instead of splitting e.g. "Last" from "hit".
+    fn metric(ui: &mut Ui, text: String) -> egui::Response {
+        super::keep_together(ui, super::text_width(ui, &text));
+        ui.label(text)
+    }
     ui.horizontal_wrapped(|ui| {
         ui.label(RichText::new(title).strong());
         if let Some((mean, spread)) = s.mean_spread_ms() {
             let mean = offset_text(mean, language());
-            ui.label(trf!("Mean: {mean}", "Média: {mean}"));
+            metric(ui, trf!("Mean: {mean}", "Média: {mean}"));
             let spread = format!("{spread:.1}");
             let spread = if language() == Language::Portuguese { spread.replace('.', ",") } else { spread };
-            ui.label(trf!("Spread: {spread} ms", "Dispersão: {spread} ms")).on_hover_text(tr(
+            metric(ui, trf!("Spread: {spread} ms", "Dispersão: {spread} ms")).on_hover_text(tr(
                 "Standard deviation of matched attacks. Smaller means more consistent timing.",
                 "Desvio padrão dos ataques detectados. Quanto menor, mais regular foi o tempo.",
             ));
             if let Some(ms) = s.last_hit_ms {
                 let last = offset_text(f64::from(ms), language());
-                ui.label(trf!("Last hit: {last}", "Último acerto: {last}"));
+                metric(ui, trf!("Last hit: {last}", "Último acerto: {last}"));
             }
         } else {
             ui.label(tr("No matched attacks", "Nenhum ataque detectado"));
         }
         if s.rhythm_total > 0 {
-            ui.label(trf!("Rhythm only: {}/{}", "Só ritmo: {}/{}", s.rhythm_hits, s.rhythm_total));
+            metric(ui, trf!("Rhythm only: {}/{}", "Só ritmo: {}/{}", s.rhythm_hits, s.rhythm_total)).on_hover_text(tr(
+                "Muted, dead and ghost strikes are checked for a new attack, not a pitch.",
+                "Nas notas abafadas, mortas e fantasmas, vale um novo ataque, sem conferir a altura.",
+            ));
         }
     });
 }
 
 pub(super) fn live(ui: &mut Ui, current: &TimingSummary, last_pass: Option<&TimingSummary>, settling: bool) {
-    let title = if settling { tr("Finishing pass…", "Concluindo a passada…") } else { tr("Live timing", "Tempo dos ataques") };
-    summary_row(ui, title, current);
+    if current.judged > 0 || settling {
+        let title = if settling { tr("Finishing pass…", "Concluindo a passada…") } else { tr("Live timing", "Tempo dos ataques") };
+        summary_row(ui, title, current);
+    } else if last_pass.is_none() {
+        ui.label(tr("Play along to measure how early or late you pick.", "Toque junto para medir quanto cada ataque adianta ou atrasa."));
+    }
     if let Some(pass) = last_pass {
         summary_row(ui, tr("Last loop pass", "Última passada do loop"), pass);
     }
     let center = crate::frontend::ui::tab_view::CENTERED_MS;
+    let inspect = if ui.ctx().screen_rect().width() < crate::frontend::style::NARROW_WIDTH {
+        tr("Exact times in run history.", "Desvios exatos no histórico.")
+    } else { tr("Hover for the exact time.", "Passe o cursor para ver o desvio.") };
     ui.label(trf!(
-        "Fret marks: < early · | within {center} ms · > late. Hover for the exact time.",
-        "Nas casas: < adiantado · | até {center} ms · > atrasado. Passe o cursor para ver o desvio."
+        "Fret marks: < early · | within {center} ms · > late. {inspect}",
+        "Nas casas: < adiantado · | até {center} ms · > atrasado. {inspect}"
     ));
 }
 
@@ -133,6 +149,11 @@ pub(super) fn history(ui: &mut Ui, path: &Path, track: usize, name: &str, histor
 
 fn attempt_pages(ui: &mut Ui, take: &TimingTake) {
     let kept = take.attempts.len();
+    if kept == 0 {
+        ui.weak(tr("Newer takes replaced this run's note details. Its totals are still complete.",
+                   "As sessões mais recentes substituíram os detalhes destas notas. O resumo continua completo."));
+        return;
+    }
     let total = take.summary.judged;
     ui.label(trf!("Last {kept} of {total} attempts, newest first:", "Últimas {kept} de {total} tentativas, da mais recente para a mais antiga:"));
     let pages = kept.div_ceil(ATTEMPTS_PER_PAGE);
@@ -169,6 +190,27 @@ mod tests {
         assert_eq!(attempt_text(&a), "Bar 3 · voice 2 · beat 5 · note 3 (rhythm only): miss");
         a.offset_ms = Some(0);
         assert!(attempt_text(&a).ends_with("0 ms (on time)"));
+    }
+
+    #[test]
+    fn practice_timing_keeps_full_songs_within_one_shared_detail_budget() {
+        use crate::shared::practice_timing::DETAIL_BUDGET;
+        let mut settings = AppSettings::default();
+        let mut song = TimingTake::default();
+        for beat in 0..5000 {
+            song.record(NoteAttempt { beat, offset_ms: Some(12), ..Default::default() });
+        }
+        for tab in ["older", "this", "this"] {
+            store_run(&mut settings, Path::new(tab), 0, "Lead", song.clone()).unwrap();
+        }
+        // Two recent full 5,000-note runs, including their opening bars.
+        let newest: Vec<_> = settings.practice_log["this"].timing.for_track(0, "Lead").collect();
+        assert_eq!(newest.len(), 2);
+        assert!(newest.iter().all(|run| run.take == song));
+        let old = &settings.practice_log["older"].timing.for_track(0, "Lead").next().unwrap().take;
+        assert_eq!(old.attempts.len(), DETAIL_BUDGET - 10_000);
+        assert_eq!(old.attempts.back().unwrap().beat, 4999);
+        assert_eq!(old.summary, song.summary);
     }
 
     #[test]
