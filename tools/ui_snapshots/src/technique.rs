@@ -1,5 +1,7 @@
 //! The `technique` filter: an original bend study, played through the app's
 //! offline output. Both frets are struck; only the first reaches its target.
+//! `technique_dry` plays the same study with a wet Blues Crunch monitor and
+//! a wet analyzer; only the articulation coach should receive the dry guitar.
 
 use std::f64::consts::TAU;
 use std::path::{Path, PathBuf};
@@ -15,7 +17,7 @@ use guitar_core::backend::capture::{AudioSetup, OfflineOutput};
 use guitar_core::frontend::gui::{AudioApp, Page, VISUALIZER_CHANNEL_SAMPLES};
 use guitar_core::shared::config::GLOBAL_CONFIG;
 use guitar_core::shared::i18n::{LanguagePref, tr};
-use guitar_core::shared::settings::{AppSettings, ThemePref};
+use guitar_core::shared::settings::{AppSettings, PresetRef, ThemePref};
 use guitar_core::shared::tab::export::score_to_gp5;
 use guitar_core::shared::tab::model::{Bend, MasterBar, Score, ScoreTrack, TICKS_PER_QUARTER, TabBeat, TabNote, TrackBar};
 
@@ -167,12 +169,13 @@ fn visible_text(app: &App) -> impl Iterator<Item = (&str, egui::Color32)> {
     })
 }
 
-fn shot(dir: &Path, name: &str, size: egui::Vec2, settings: AppSettings, di: &[i16]) {
+fn shot(dir: &Path, name: &str, size: egui::Vec2, settings: AppSettings, di: &[i16], wet_monitor: bool) {
     let (tx, rx) = bounded(VISUALIZER_CHANNEL_SAMPLES);
     let mut setup = AudioSetup::without_audio(tx);
     setup.configured_latency_secs = 0.0; // no device buffers between the sample and its score time
     let input = setup.input_tx.clone();
     let player = setup.song_player.clone();
+    let controls = setup.controls.clone();
     let mut output = OfflineOutput::new(&setup, Vec::new());
     let rate = GLOBAL_CONFIG.sample_rate;
     let mut app = Harness::builder().with_size(size).with_step_dt(BLOCK as f32 / rate).wgpu().build_eframe(move |_| {
@@ -195,12 +198,20 @@ fn shot(dir: &Path, name: &str, size: egui::Vec2, settings: AppSettings, di: &[i
     click(&mut app, tr("▶ Play", "▶ Tocar"));
     assert!(player.status().playing(), "{name}: transport didn't start");
     app.input_mut().events.push(egui::Event::PointerGone);
+    let mut biggest_monitor_change = 0.0_f32;
     for block in di.chunks(BLOCK) {
         for &sample in block {
             input.try_send(sample).expect("offline guitar input must be gap-free");
         }
-        output.render(block.len()); // advances the song clock and forwards the dry tap
-        app.step(); // drains those exact samples and judges them at that score time
+        let monitored = output.render(block.len()); // same callback as the real app
+        for (&wet, &dry) in monitored.iter().zip(block) {
+            biggest_monitor_change = biggest_monitor_change.max((wet - f32::from(dry) / 32767.0).abs());
+        }
+        app.step(); // judges the independent dry input, not the monitor
+    }
+    if wet_monitor {
+        assert!(!controls.analysis_dry(), "{name}: practice must not override the wet analyzer preference");
+        assert!(biggest_monitor_change > 0.01, "{name}: the Blues Crunch monitor must actually sound different from DI");
     }
     let elapsed = di.len() as f64 / f64::from(rate);
     assert!((player.status().score_secs() - elapsed).abs() < 1.0 / f64::from(rate), "{name}: score clock did not follow the output");
@@ -221,6 +232,7 @@ fn shot(dir: &Path, name: &str, size: egui::Vec2, settings: AppSettings, di: &[i
         "{name}: expected visible {prefix}1/2, got {summary:?}; painted text: {labels:?}"
     );
     assert!(labels.contains(&check), "{name}: technique checkbox is clipped");
+    assert!(labels.contains(&tr("Dry input", "Entrada seca")), "{name}: grading source is not visible");
     // The tab paints the two `full` arrow labels in score order, using the
     // note verdict colors. A correct total alone could hide reversed marks.
     let bends: Vec<_> = visible_text(&app).filter_map(|(s, color)| (s == "full").then_some(color)).collect();
@@ -231,7 +243,7 @@ fn shot(dir: &Path, name: &str, size: egui::Vec2, settings: AppSettings, di: &[i
     save(&mut app, dir, name);
 }
 
-pub(super) fn shots(dir: &Path, scratch: &Path) {
+pub(super) fn shots(dir: &Path, scratch: &Path, wet_monitor: bool) {
     std::fs::create_dir_all(scratch).expect("create scratch folder for the exercise");
     let tab = write_tab(scratch);
     let bank = write_soundfont(scratch);
@@ -243,10 +255,14 @@ pub(super) fn shots(dir: &Path, scratch: &Path) {
             let mut settings = AppSettings::default();
             settings.ui.theme = theme;
             settings.ui.language = lang;
+            if wet_monitor {
+                settings.ui.analysis_dry = false;
+                settings.last_preset = Some(PresetRef::Factory("Blues Crunch".into()));
+            }
             settings.practice.tolerance_ms = 40.0; // the performance and the score share one clock
             settings.last_tab = Some(tab.clone());
             settings.soundfont_path = Some(bank.clone());
-            shot(dir, &format!("technique_{layout}_{mode}_{suffix}"), size, settings, &di);
+            shot(dir, &format!("technique_{layout}_{mode}_{suffix}"), size, settings, &di, wet_monitor);
         }
     }
 }

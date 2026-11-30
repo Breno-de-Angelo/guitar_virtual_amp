@@ -2,7 +2,7 @@
 
 ## What the player can do
 
-Open a guitar tab, enable **Tabs → Practice → Check techniques** (**Prática → Avaliar técnicas**), and play the selected track. The opt-in is saved; the default and older settings files keep pitch-only practice. Switching grading modes starts a fresh score. Use the default dry analysis tap for best results.
+Open a guitar tab, enable **Tabs → Practice → Check techniques** (**Prática → Avaliar técnicas**), and play the selected track. The opt-in is saved; the default and older settings files keep pitch-only practice. Switching grading modes starts a fresh score. Expressive practice now grades a **dedicated dry input** even if the analyzer is set to “after the pedals.” The pedalboard still plays and records normally. The practice card identifies the grading source as **Dry input / Entrada seca**.
 
 - A bend must start at its written fret (or its pre-bent pitch), land within **±25 cents** and follow any return. The practice card shows milliseconds to first reach the target on a hit, or the measured peak and target in cents on a miss. A held vibrato may begin after the bend lands.
 - Slide-ins and slide-offs follow the written direction. A slide to the next fret must traverse the interval; a shift has a destination pick attack, a legato slide does not. Hammer-ons and pull-offs need a rapid same-string change to the next fret without a gap or a second pick.

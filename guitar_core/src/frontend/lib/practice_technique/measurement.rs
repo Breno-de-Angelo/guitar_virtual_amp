@@ -6,6 +6,8 @@
 //! grader features, recordings or fitted thresholds are used to make the takes.
 //! Keep this panel fixed across revisions; don't use it to tune the detector.
 
+mod routing;
+
 use std::f64::consts::TAU;
 use std::time::{Duration, Instant};
 

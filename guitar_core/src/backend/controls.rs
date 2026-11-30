@@ -43,6 +43,8 @@ pub struct AudioControls {
     /// Send the guitar *before* the pedal chain to the UI (tuner, practice,
     /// analyzer), so effects don't fool the pitch detection.
     analysis_dry: AtomicBool,
+    /// Separate pre-pedal packets for the opt-in articulation coach only.
+    pub(crate) practice_input: super::practice_input::PracticeInput,
     /// Samples the output callback has sent to the UI channel so far.
     analysis_sent: AtomicU64,
     /// A latency-test pulse was requested / the `analysis_sent` count at
@@ -65,6 +67,7 @@ impl Default for AudioControls {
             output_peak: AtomicU32::new(0),
             record_mode: AtomicU8::new(0),
             analysis_dry: AtomicBool::new(true),
+            practice_input: Default::default(),
             analysis_sent: AtomicU64::new(0),
             pulse_requested: AtomicBool::new(false),
             pulse_sent_at: AtomicU64::new(u64::MAX),

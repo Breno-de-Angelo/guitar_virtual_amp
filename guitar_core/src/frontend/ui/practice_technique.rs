@@ -12,14 +12,18 @@ pub(super) fn controls(ui: &mut Ui, enabled: &mut bool, session: &TechniquePract
     ui.horizontal_wrapped(|ui| {
         let changed = ui.checkbox(enabled, tr("Check techniques", "Avaliar técnicas"))
             .on_hover_text(tr(
-                "Check how isolated notes are played. A check mark means hit; a cross means miss. Changing this starts a fresh score. Dry input works best.",
-                "Avalia como as notas isoladas são tocadas. O visto indica acerto; a cruz, erro. Mudar esta opção zera a pontuação. Prefira o sinal sem efeitos.",
+                "Check how isolated notes are played before the pedals, without changing what you hear. A check mark means hit; a cross means miss. Changing this starts a fresh score.",
+                "Avalia as notas isoladas antes dos pedais, sem mudar o que você ouve. O visto indica acerto; a cruz, erro. Mudar esta opção zera a pontuação.",
             )).changed();
         if session.enabled() {
             let (right, judged) = session.counts();
             ui.strong(trf!("Techniques: {right}/{judged}", "Técnicas: {right}/{judged}")).on_hover_text(tr(
                 "Correct / checked single-note techniques. Chords still use ordinary note checking. Very short gestures or incomplete audio are not graded.",
                 "Técnicas certas / avaliadas em notas isoladas. Acordes continuam com a avaliação normal. Gestos muito curtos ou áudio incompleto não recebem nota.",
+            ));
+            ui.label(tr("Dry input", "Entrada seca")).on_hover_text(tr(
+                "Only technique practice listens before the pedals. Your tone, recording and analyzer keep their own signal.",
+                "Só a avaliação de técnicas usa sempre a entrada antes dos pedais. Seu timbre, gravação e analisador mantêm o próprio sinal.",
             ));
             if let Some(last) = session.last() {
                 ui.label(feedback(&last)).on_hover_text(last.hint);

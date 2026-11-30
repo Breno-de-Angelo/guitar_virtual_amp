@@ -228,6 +228,8 @@ struct Toast {
 
 pub struct AudioApp {
     pub audio_rx: Receiver<i16>,
+    /// Reused UI-side staging for the isolated pre-pedal practice tap.
+    dry_practice: Vec<f32>,
     pub pedal_tx: Sender<Vec<PedalInstance>>,
     buffer: VecDeque<f64>,
     pedal_chain: Vec<PedalInstance>,
@@ -310,6 +312,7 @@ impl AudioApp {
 
         Self {
             audio_rx,
+            dry_practice: Vec::new(),
             pedal_tx: setup.pedal_tx.clone(),
             buffer: VecDeque::with_capacity(SAMPLE_WINDOW),
             pedal_chain: initial_pedal_chain,
@@ -1096,8 +1099,17 @@ impl eframe::App for AudioApp {
             self.buffer.push_back(normalized);
             fresh.push(normalized as f32);
         }
-        // Tab practice mode needs every sample, not just the display window.
-        self.tab_panel.feed_input(&fresh, self.devices.configured_latency_secs);
+        // Keep the user's analysis tap for the analyzer/calibration. Expressive
+        // practice alone gets the pre-pedal stream, regardless of this setting.
+        let expressive = self.tab_panel.checking_techniques();
+        let tap = &self.controls.practice_input;
+        tap.request(expressive);
+        let gap = tap.drain(&mut self.dry_practice);
+        if expressive {
+            self.tab_panel.feed_practice_input(&fresh, &self.dry_practice, gap, self.devices.configured_latency_secs);
+        } else {
+            self.tab_panel.feed_input(&fresh, self.devices.configured_latency_secs);
+        }
         self.tab_panel.poll_batch_transcription(&mut self.settings);
         self.received_total += fresh.len() as u64;
         self.latency_probe.feed(&fresh, &self.controls);

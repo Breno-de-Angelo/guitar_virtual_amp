@@ -213,6 +213,7 @@ impl OutputRenderer {
                 peak = peak.max(sample.saturating_abs()).max(raw_clip);
             }
             self.controls.record_input_peak(peak as f32 / i16::MAX as f32);
+            self.controls.practice_input.publish(block);
             let dry_tap = self.controls.analysis_dry();
             if dry_tap {
                 self.dry[..len].copy_from_slice(block);

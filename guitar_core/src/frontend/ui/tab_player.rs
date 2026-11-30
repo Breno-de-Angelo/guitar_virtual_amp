@@ -1022,14 +1022,23 @@ impl TabPlayerPanel {
         self.practice = Some((tab.path.clone(), self.selected_track, session));
     }
 
-    /// Hands the guitar samples that arrived this frame to practice mode.
-    /// Call every frame, also while another page is shown.
+    pub(crate) fn checking_techniques(&self) -> bool {
+        self.practice_on && self.practice_prefs.check_techniques
+    }
+
+    /// Single analysis stream (e.g. for callers supplying their own DI).
     pub fn feed_input(&mut self, samples: &[f32], audio_latency_secs: f32) {
+        self.feed_practice_input(samples, samples, false, audio_latency_secs);
+    }
+
+    /// `analysis` follows the analyzer preference; `guitar` is always dry for
+    /// technique grading. A real capture gap re-anchors without grading it.
+    pub(crate) fn feed_practice_input(&mut self, analysis: &[f32], guitar: &[f32], gap: bool, audio_latency_secs: f32) {
         let rate = match self.player.status().output_rate() {
             0 => GLOBAL_CONFIG.sample_rate as u32,
             rate => rate,
         };
-        self.transcriber.feed_input(samples, rate);
+        self.transcriber.feed_input(analysis, rate);
         if !self.practice_on {
             // Loop passes count on every page, not just while Tabs is shown.
             self.on_loop_passes();
@@ -1041,7 +1050,7 @@ impl TabPlayerPanel {
         let (score_secs, playing) = (status.score_secs(), status.playing() && !status.counting_in());
         if let Some((_, _, session)) = &mut self.practice {
             session.settings = settings;
-            session.feed(samples, score_secs, playing);
+            session.feed(guitar, score_secs, playing && !gap);
         }
         // After feeding, so a pass is scored once its last notes are judged.
         self.on_loop_passes();
