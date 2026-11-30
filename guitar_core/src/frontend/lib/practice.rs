@@ -21,8 +21,8 @@
 //!
 //! A beat counts as correct when all of its notes are found (chords of 3+
 //! notes allow one in four to be missing, since strummed chords often lose a
-//! string). Octave errors are accepted (the harmonics overlap), and the same
-//! pitch on another string is indistinguishable by ear, so it's accepted too.
+//! string). Guitar judging accepts octave errors; [bass] judging checks the
+//! register too. The same pitch on another string is indistinguishable by ear.
 //!
 //! This runs on the UI thread, never on the audio callback.
 
@@ -30,6 +30,11 @@ use std::collections::{HashMap, VecDeque};
 
 use crate::shared::tab::model::ScoreTrack;
 use crate::shared::tab::timeline::Timeline;
+
+#[path = "practice_bass.rs"]
+pub mod bass;
+#[path = "practice_drums.rs"]
+pub mod drums;
 
 /// Analysis window: 64 ms at 48 kHz. Long enough to separate semitones on
 /// the low strings through their upper harmonics, short enough for 16ths.
@@ -307,11 +312,14 @@ pub struct PracticeSession {
     marks: HashMap<NoteKey, bool>,
     stats: PracticeStats,
     pub settings: PracticeSettings,
+    /// Use pitch-dependent bass windows and reject played octave substitutes.
+    pub bass: bool,
     /// No beat is judged from samples before this index (the jump back of
     /// a loop wrap: earlier audio belongs to the end of the pass).
     context_start: u64,
     /// The end of the pass before a loop wrap, still being judged.
     tail: Option<Tail>,
+    drums: Option<Box<drums::DrumState>>,
 }
 
 /// Beats played just before a jump back (a loop wrap). Their audio arrives
@@ -339,8 +347,10 @@ impl PracticeSession {
             marks: HashMap::new(),
             stats: PracticeStats::default(),
             settings,
+            bass: false,
             context_start: 0,
             tail: None,
+            drums: None,
         }
     }
 
@@ -376,6 +386,7 @@ impl PracticeSession {
 
     /// Clears results and statistics (keeps settings).
     pub fn reset(&mut self) {
+        if let Some(d) = &mut self.drums { d.reset(); }
         self.marks.clear();
         self.stats = PracticeStats::default();
         let resume_at = self.anchors.back().map(|a| a.1);
@@ -395,7 +406,7 @@ impl PracticeSession {
 
     /// The end of a loop pass is still being judged after the wrap.
     pub fn settling(&self) -> bool {
-        self.tail.is_some()
+        self.tail.is_some() || self.drums.as_ref().is_some_and(|d| d.settling())
     }
 
     /// Skips beats that can no longer be judged from `score_secs` on.
@@ -404,14 +415,20 @@ impl PracticeSession {
         self.next = self.beats.partition_point(|b| b.secs < perf);
     }
 
-    fn window_secs(&self) -> f64 {
-        WINDOW as f64 / self.sample_rate
+    fn waiting(&self, index: usize, anchors: &VecDeque<(u64, f64)>, performed_until: f64) -> bool {
+        if self.bass { return !bass::ready(self, index, anchors); }
+        self.beats[index].secs + self.settings.tolerance_secs + WINDOW as f64 / self.sample_rate > performed_until
     }
 
     /// Feeds the guitar samples that arrived since the last call. `score_secs`
     /// is the song position now; `playing` whether the song is running.
     /// Judges every beat that has enough audio after it.
     pub fn feed(&mut self, samples: &[f32], score_secs: f64, playing: bool) {
+        if let Some(mut drums) = self.drums.take() {
+            drums.feed(self, samples, score_secs, playing);
+            self.drums = Some(drums);
+            return;
+        }
         if !playing {
             self.clear_history();
             return;
@@ -468,14 +485,14 @@ impl PracticeSession {
         let settings = self.settings;
         let performed_until = now - settings.latency_secs;
         while tail.next < tail.end {
-            let beat = self.beats[tail.next].clone();
-            if beat.secs + settings.tolerance_secs + self.window_secs() > performed_until {
+            if self.waiting(tail.next, &tail.anchors, performed_until) {
                 break;
             }
-            tail.next += 1;
-            if let Some(results) = self.judge(&beat, &tail.anchors, self.first_index, end) {
+            let beat = self.beats[tail.next].clone();
+            if let Some(results) = self.judge(tail.next, &tail.anchors, self.first_index, end) {
                 self.record(&beat, &results);
             }
+            tail.next += 1;
         }
         if tail.next < tail.end {
             self.tail = Some(tail);
@@ -514,15 +531,15 @@ impl PracticeSession {
         // Score time of the newest guitar sample, as the player heard it.
         let performed_until = now - settings.latency_secs;
         while let Some(beat) = self.beats.get(self.next) {
-            if beat.secs + settings.tolerance_secs + self.window_secs() > performed_until {
+            if self.waiting(self.next, &self.anchors, performed_until) {
                 break;
             }
             let beat = beat.clone();
-            self.next += 1;
             let min_index = self.first_index.max(self.context_start);
-            if let Some(results) = self.judge(&beat, &self.anchors, min_index, end_index) {
+            if let Some(results) = self.judge(self.next, &self.anchors, min_index, end_index) {
                 self.record(&beat, &results);
             }
+            self.next += 1;
         }
     }
 
@@ -537,11 +554,13 @@ impl PracticeSession {
     /// the history doesn't cover it (e.g. right after pressing play).
     fn judge(
         &self,
-        beat: &ExpectedBeat,
+        index: usize,
         anchors: &VecDeque<(u64, f64)>,
         min_index: u64,
         end_index: u64,
     ) -> Option<Vec<bool>> {
+        if self.bass { return bass::judge(self, index, anchors, min_index, end_index); }
+        let beat = &self.beats[index];
         let pitches: Vec<u8> = beat.notes.iter().map(|(_, p)| *p).collect();
         let tolerance = self.settings.tolerance_secs.max(0.0);
         let steps = (tolerance / OFFSET_STEP_SECS).round() as i64;
