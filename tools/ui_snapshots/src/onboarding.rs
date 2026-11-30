@@ -59,6 +59,10 @@ pub(super) fn render(dir: &Path, needle: &str) -> Result<(), String> {
     if needle == "walkthrough" {
         return walkthrough();
     }
+    // Run these as opt-in simulations, not photos.
+    if needle == "save_error" {
+        return failed_save();
+    }
     let lang = if language() == LanguagePref::Portuguese {
         "pt"
     } else {
@@ -82,6 +86,24 @@ pub(super) fn render(dir: &Path, needle: &str) -> Result<(), String> {
             app.show_onboarding_snapshot(capture.step, capture.no_audio);
         });
         harness.run_steps(4);
+        // Body content may scroll at phone size; the way forward and the exit must not.
+        use egui_kittest::kittest::Queryable;
+        use guitar_core::shared::i18n::tr;
+        let next = match capture.step {
+            4 => tr("Use tone & continue", "Usar timbre e continuar"),
+            5 => tr("Finish setup", "Concluir"),
+            _ => tr("Continue", "Continuar"),
+        };
+        for action in [next, tr("Later", "Depois")] {
+            let rect = harness
+                .query_by_label(action)
+                .ok_or_else(|| format!("{}: missing {action}", capture.name))?
+                .rect();
+            if rect.left() < 0.0 || rect.top() < 0.0 || rect.right() > capture.size.x || rect.bottom() > capture.size.y
+            {
+                return Err(format!("{}: {action} outside viewport: {rect:?}", capture.name));
+            }
+        }
         save(&mut harness, dir, &capture.name);
     }
     Ok(())
@@ -105,6 +127,21 @@ fn walkthrough() -> Result<(), String> {
         h.run_steps(4);
         Ok(())
     };
+    // The UI writes asynchronously. Wait for the bookmark rather than treating
+    // four fast offscreen paints as four wall-clock video frames.
+    let saved_when = |ready: &dyn Fn(&AppSettings) -> bool| -> Result<AppSettings, String> {
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        loop {
+            let saved = load_settings();
+            if ready(&saved) {
+                return Ok(saved);
+            }
+            if std::time::Instant::now() >= until {
+                return Err("timed out waiting for setup settings".into());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    };
     let next = tr("Continue", "Continuar");
     let setup = tr("Sound check…", "Passagem de som…");
     if app.query_by_label(tr("Retry audio", "Tentar áudio de novo")).is_none() {
@@ -112,7 +149,7 @@ fn walkthrough() -> Result<(), String> {
     }
     click(&mut app, next)?;
     click(&mut app, tr("Later", "Depois"))?;
-    let paused = load_settings();
+    let paused = saved_when(&|s| s.onboarding_done && s.onboarding_step == 2)?;
     if !paused.onboarding_done || paused.onboarding_step != 2 {
         return Err("Later did not remember the buffer step".into());
     }
@@ -135,10 +172,9 @@ fn walkthrough() -> Result<(), String> {
     click(&mut app, next)?; // buffer: skip without a device
     click(&mut app, next)?; // latency: skip without a return path
     click(&mut app, "Crunch")?;
-    click(&mut app, tr("Use Blues Crunch", "Usar Blues Crunch"))?;
-    click(&mut app, next)?;
+    click(&mut app, tr("Use tone & continue", "Usar timbre e continuar"))?;
     click(&mut app, tr("Tuner", "Afinador"))?;
-    let done = load_settings();
+    let done = saved_when(&|s| s.onboarding_done && s.onboarding_step == 0)?;
     if !done.onboarding_done
         || done.onboarding_step != 0
         || done.ui.last_page.as_deref() != Some("Tuner")
@@ -155,10 +191,37 @@ fn walkthrough() -> Result<(), String> {
     {
         return Err("Settings did not reopen a finished setup".into());
     }
+    saved_when(&|s| !s.onboarding_done && s.onboarding_step == 1)?;
     println!(
         "No-device walkthrough passed: Later, restart, F1 resume, offline tone load, Finish to Tuner, Settings reopen."
     );
     Ok(())
+}
+
+/// A regular file where the scratch config directory should be causes ENOTDIR,
+/// without changing permissions or touching the user's config. Exercise recovery.
+fn failed_save() -> Result<(), String> {
+    use egui_kittest::kittest::Queryable;
+    use guitar_core::shared::i18n::tr;
+    let config = std::env::var_os("XDG_CONFIG_HOME").ok_or("missing scratch config")?;
+    std::fs::File::create_new(config).map_err(|e| e.to_string())?;
+    let (mut app, _input) = offline_harness(AppSettings::default(), PHONE, 1.0, |_| {});
+    app.run_steps(4);
+    app.get_by_label(tr("Continue", "Continuar")).click();
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while std::time::Instant::now() < until {
+        app.step();
+        if app
+            .query_by_label_contains(tr("Could not save setup:", "Não foi possível salvar a configuração:"))
+            .is_some()
+            && app.query_by_label(tr("Later", "Depois")).is_some()
+        {
+            println!("Save error shown on the buffer screen; exit remains available.");
+            return Ok(());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    Err("a failed bookmark save was not visible".into())
 }
 
 #[cfg(test)]

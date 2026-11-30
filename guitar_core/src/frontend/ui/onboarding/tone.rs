@@ -100,6 +100,11 @@ pub(super) struct StarterTone {
 }
 
 impl StarterTone {
+    /// A brand-new, empty board can explicitly accept the highlighted tone in one click.
+    pub(super) fn selected_preset(&self) -> Option<&'static str> {
+        self.selected.preset().map(|_| self.selected.name())
+    }
+
     /// Browsing on A sends nothing. Browsing on B follows the new selection,
     /// but a repaint must never rebuild the same chain (or cut its delay tail).
     fn listen(&mut self, side_b: bool) -> Option<ToneAction> {

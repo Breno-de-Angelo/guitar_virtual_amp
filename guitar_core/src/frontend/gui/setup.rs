@@ -5,6 +5,29 @@ use super::*;
 use crate::frontend::ui::onboarding::{ChainAction, ProbeAction, SetupFrame, SetupOutput};
 
 impl AudioApp {
+    pub(super) fn update_with_setup_saves(&mut self, ctx: &egui::Context) {
+        if let Some(result) = self.onboarding.writer.poll() {
+            self.onboarding.save_error = result.err().map(|e| {
+                trf!(
+                    "Could not save setup: {e}. Changes still work in this session.",
+                    "Não foi possível salvar a configuração: {e}. As mudanças ainda valem nesta sessão."
+                )
+            });
+            if !self.onboarding.open
+                && let Some(error) = self.onboarding.save_error.clone()
+            {
+                self.toast(error, true);
+            }
+        }
+        if self.onboarding.defer_saves() {
+            if crate::shared::settings::setup_save::capture(|| self.draw_frame(ctx)) {
+                self.onboarding.writer.queue(&self.settings);
+            }
+        } else {
+            self.draw_frame(ctx);
+        }
+    }
+
     /// Offscreen renderer only. An example is never used to make a live audio decision.
     #[doc(hidden)]
     pub fn show_onboarding_snapshot(&mut self, step: u8, no_audio: bool) {
@@ -134,6 +157,11 @@ impl AudioApp {
         if out.levels_changed {
             self.apply_levels();
             self.save_soon();
+        }
+        // Starting a dry DI take changes this preference inside the reused panel.
+        // Apply it now, rather than feeding another frame of wet samples first.
+        if self.controls.analysis_dry() != self.settings.ui.analysis_dry {
+            self.controls.set_analysis_dry(self.settings.ui.analysis_dry);
         }
         if let Some(page) = out.page {
             self.page = page;

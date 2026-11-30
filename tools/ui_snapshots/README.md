@@ -41,7 +41,7 @@ GVA_SNAPSHOT_LANG=en cargo run --release --locked -- "$out" onboarding_no_audio
 GVA_SNAPSHOT_LANG=pt cargo run --release --locked -- "$out" onboarding_03_latency_pt_light_390x844
 ```
 
-Only `GVA_SNAPSHOT_LANG=pt` selects Portuguese; English is the default. To test a real, disconnected first launch rather than a staged snapshot, run `cargo run --release --locked -- "$out" onboarding_walkthrough`. It clicks through Later, restart, F1 resume, offline tone selection, finish to Tuner and reopening in Settings; it also checks the saved settings in the scratch config directory. Run it in both languages. No tab, SoundFont,
+Only `GVA_SNAPSHOT_LANG=pt` selects Portuguese; English is the default. To test a real, disconnected first launch rather than a staged snapshot, run `cargo run --release --locked -- "$out" onboarding_walkthrough`. It clicks through Later, restart, F1 resume, offline tone selection, finish to Tuner and reopening in Settings; it also checks the saved settings in the scratch config directory. Run it in both languages. `onboarding_save_error` uses a regular file in place of the scratch config directory and verifies that a failed save is visible without trapping the player. Matrix captures also check that the primary action and Later are fully inside the viewport. No tab, SoundFont,
 YouTube search, or audio hardware is needed. An unmatched wizard filter exits nonzero.
 The default run, `site`, and ordinary page filters do not include wizard shots.
 

@@ -1094,8 +1094,8 @@ impl AudioApp {
     }
 }
 
-impl eframe::App for AudioApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+impl AudioApp {
+    fn draw_frame(&mut self, ctx: &egui::Context) {
         // Whatever changes the chain this frame (pages, presets, MIDI,
         // shortcuts) is found by comparing with this at the end.
         let frame_start_chain = self.pedal_chain.clone();
@@ -1275,6 +1275,13 @@ impl eframe::App for AudioApp {
         self.flush_pending_settings();
 
         ctx.request_repaint();
+    }
+
+}
+
+impl eframe::App for AudioApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.update_with_setup_saves(ctx);
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {

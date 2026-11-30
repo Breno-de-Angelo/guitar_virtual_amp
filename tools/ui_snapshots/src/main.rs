@@ -497,6 +497,8 @@ fn main() -> Result<(), String> {
     let filter = args.next().unwrap_or_default();
     std::fs::create_dir_all(&dir).expect("create output dir");
     let scratch = std::env::temp_dir().join(format!("gva_ui_snapshots_{}", std::process::id()));
+    // Never reuse (and later remove) a pre-existing directory.
+    std::fs::create_dir(&scratch).map_err(|e| format!("create snapshot scratch: {e}"))?;
     // SAFETY: single-threaded here, before the app (and any thread) starts.
     unsafe {
         std::env::set_var("XDG_CONFIG_HOME", scratch.join("config"));

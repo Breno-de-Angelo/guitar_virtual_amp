@@ -115,6 +115,8 @@ pub(crate) struct SetupFrame<'a> {
 
 pub(crate) struct Onboarding {
     pub open: bool,
+    pub writer: crate::shared::settings::setup_save::SetupWriter,
+    pub save_error: Option<String>,
     step: Step,
     view: View,
     buffer: buffer::BufferTrial,
@@ -126,6 +128,8 @@ impl Onboarding {
     pub fn new(settings: &AppSettings) -> Self {
         Self {
             open: !settings.onboarding_done,
+            writer: Default::default(),
+            save_error: None,
             step: Step::saved(settings.onboarding_step),
             view: View::Live,
             buffer: Default::default(),
@@ -141,7 +145,11 @@ impl Onboarding {
         self.tone_sent = None;
         settings.onboarding_done = false;
         settings.onboarding_step = self.step as u8;
-        save_settings(settings);
+        self.writer.queue(settings);
+    }
+
+    pub fn defer_saves(&self) -> bool {
+        self.open || self.buffer.in_flight()
     }
 
     pub fn snapshot(&mut self, step: u8, no_audio: bool) {
@@ -231,6 +239,12 @@ impl Onboarding {
         let palette = Palette::of(ctx);
         let wide = ctx.screen_rect().width() >= style::NARROW_WIDTH;
         let n = self.step as u8;
+        // Make the normal first-install path end with a playable tone. Never give
+        // Continue this meaning on an existing or edited board; offer a real Skip.
+        let first_tone = (self.step == Step::Tone && io.chain.is_empty() && io.preset_name.is_none() && !io.recording)
+            .then(|| self.tone.selected_preset())
+            .flatten();
+        let mut accept = None;
         let mut nav = None;
         let mut out = SetupOutput::default();
         egui::TopBottomPanel::bottom("setup_footer")
@@ -240,11 +254,16 @@ impl Onboarding {
                     .inner_margin(egui::Margin::symmetric(12, 8)),
             )
             .show(ctx, |ui| {
+                if let Some(error) = &self.save_error {
+                    ui.colored_label(palette.danger, error);
+                }
                 ui.horizontal_wrapped(|ui| {
                     if n > 1 && ui.button(tr("Back", "Voltar")).clicked() {
                         nav = Some(Nav::Go(Step::saved(n - 1)));
                     }
-                    let next = if n == 5 {
+                    let next = if first_tone.is_some() {
+                        tr("Use tone & continue", "Usar timbre e continuar")
+                    } else if n == 5 {
                         tr("Finish setup", "Concluir")
                     } else {
                         tr("Continue", "Continuar")
@@ -256,11 +275,15 @@ impl Onboarding {
                         )
                         .clicked()
                     {
+                        accept = first_tone;
                         nav = Some(if n == 5 {
                             Nav::Finish(Page::Pedalboard)
                         } else {
                             Nav::Go(Step::saved(n + 1))
                         });
+                    }
+                    if first_tone.is_some() && ui.button(tr("Skip", "Pular")).clicked() {
+                        nav = Some(Nav::Go(Step::Finish));
                     }
                     if ui
                         .button(tr("Later", "Depois"))
@@ -334,7 +357,10 @@ impl Onboarding {
                     ui.add_space(space::M);
                     style::card_frame(&palette).show(ui, |ui| {
                         ui.set_width(ui.available_width());
-                        let has_loop = io.chain.iter().any(|p| matches!(p.description, PedalDescription::Looper(_)));
+                        // A Looper description restored while stopped has no live sample
+                        // buffer to lose. It must not disable Retry on a disconnected rig.
+                        let has_loop = matches!(io.devices.status(), AudioStatus::Running | AudioStatus::NoInput)
+                            && io.chain.iter().any(|p| matches!(p.description, PedalDescription::Looper(_)));
                         let protected = has_loop || io.recording;
                         if protected && matches!(self.step, Step::Devices | Step::Buffer | Step::Tone) {
                             ui.colored_label(palette.warn, tr("Your recording or Looper is protected. Finish recording and remove the Looper before changing streams or replacing the chain.", "Sua gravação ou Looper está protegido. Conclua a gravação e remova o Looper antes de trocar dispositivos ou substituir a cadeia."));
@@ -376,6 +402,9 @@ impl Onboarding {
             });
         if let Some(nav) = nav {
             self.navigate(nav, &mut io, &mut out);
+        }
+        if let Some(name) = accept {
+            out.chain = Some(ChainAction::Load(name));
         }
         out
     }

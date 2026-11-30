@@ -5,6 +5,8 @@
 //! specific to this app: last-used input/output device and the last-loaded
 //! preset, so a restart drops the user back roughly where they left off.
 
+pub(crate) mod setup_save;
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
@@ -251,20 +253,18 @@ pub fn load_settings() -> AppSettings {
 /// silently ignored since losing "remember last device" state isn't worth
 /// surfacing an error to the user over.
 pub fn save_settings(settings: &AppSettings) {
-    let Some(path) = settings_path() else {
-        return;
-    };
-    if let Some(parent) = path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    if let Ok(json) = serde_json::to_string_pretty(settings) {
-        // Write then rename, so a crash mid-write can't leave a truncated
-        // file (which would reset every setting on the next launch).
-        let tmp = path.with_extension("json.tmp");
-        if fs::write(&tmp, json).is_ok() {
-            let _ = fs::rename(&tmp, &path);
-        }
-    }
+    if !setup_save::captured() { let _ = setup_save::save_now(settings); }
+}
+
+/// Same atomic replacement for ordinary saves and the setup worker. The latter
+/// reports a failed write so the player knows a bookmark may not survive restart.
+fn write_settings(settings: &AppSettings) -> std::io::Result<()> {
+    let path = settings_path().ok_or_else(|| std::io::Error::other(crate::shared::i18n::tr("No settings folder available", "Não há pasta de ajustes disponível")))?;
+    if let Some(parent) = path.parent() { fs::create_dir_all(parent)?; }
+    let json = serde_json::to_string_pretty(settings)?;
+    let tmp = path.with_extension("json.tmp");
+    fs::write(&tmp, json)?;
+    fs::rename(&tmp, &path)
 }
 
 #[cfg(test)]

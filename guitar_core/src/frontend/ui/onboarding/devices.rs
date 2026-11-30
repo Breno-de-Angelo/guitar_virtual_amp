@@ -101,7 +101,7 @@ impl Onboarding {
             } else {
                 &io.devices.available_outputs
             };
-            ui.label(RichText::new(label).strong());
+            let heading = ui.label(RichText::new(label).strong());
             let mut picked = None;
             ui.add_enabled_ui(!protected && !busy, |ui| {
                 egui::ComboBox::from_id_salt(("setup_device", input))
@@ -123,6 +123,7 @@ impl Onboarding {
                         }
                     })
                     .response
+                    .labelled_by(heading.id)
                     .on_hover_text(label);
             });
             if let Some(name) = picked {
@@ -158,8 +159,16 @@ impl Onboarding {
             meter.update(0.25, 0.0);
         }
         let signal = Signal::read(status, &meter);
-        let width = ui.available_width().min(320.0);
-        level_meter(ui, &meter, egui::vec2(width, 16.0), "IN");
+        ui.horizontal_wrapped(|ui| {
+            let width = (ui.available_width() - 120.0).clamp(65.0, 320.0);
+            level_meter(ui, &meter, egui::vec2(width, 16.0), "IN");
+            if status.is_running() && meter.hold >= 0.001 {
+                let db = crate::backend::controls::gain_to_db(meter.hold);
+                ui.small(trf!("Peak {db:.1} dBFS", "Pico {db:.1} dBFS"));
+            } else {
+                ui.small(tr("No input level", "Sem nível de entrada"));
+            }
+        });
         let color = match signal {
             Signal::Clipping => palette.danger,
             Signal::Weak => palette.warn,
