@@ -28,7 +28,7 @@ use crate::frontend::ui::tab_view::TabOverlay;
 
 use crate::backend::audio_file::{self, DecodedAudio, AUDIO_EXTENSIONS};
 use crate::backend::song_player::SongPlayer;
-use crate::frontend::lib::practice::{expected_beats, PracticeSession, PracticeSettings};
+use crate::frontend::lib::practice::{PracticeSession, PracticeSettings};
 use crate::frontend::ui::tab_view::{tab_view, CursorPos, TabLayout};
 use crate::frontend::ui::transcribe::TranscribePanel;
 use crate::shared::config::GLOBAL_CONFIG;
@@ -1008,7 +1008,8 @@ impl TabPlayerPanel {
             return;
         }
         let Some(tab) = &self.tab else { return };
-        let up_to_date = matches!(&self.practice, Some((path, track, _)) if *path == tab.path && *track == self.selected_track);
+        let up_to_date = matches!(&self.practice, Some((path, track, s)) if *path == tab.path
+            && *track == self.selected_track && s.techniques.enabled() == self.practice_prefs.check_techniques);
         if up_to_date {
             return;
         }
@@ -1017,9 +1018,8 @@ impl TabPlayerPanel {
             0 => GLOBAL_CONFIG.sample_rate as f64,
             rate => rate as f64,
         };
-        let beats = expected_beats(track, &tab.timeline);
-        let settings = self.practice_settings(0.0);
-        self.practice = Some((tab.path.clone(), self.selected_track, PracticeSession::new(beats, rate, settings)));
+        let session = PracticeSession::for_track(track, &tab.timeline, rate, self.practice_settings(0.0), self.practice_prefs.check_techniques);
+        self.practice = Some((tab.path.clone(), self.selected_track, session));
     }
 
     /// Hands the guitar samples that arrived this frame to practice mode.
@@ -1623,6 +1623,23 @@ impl TabPlayerPanel {
         let palette = Palette::of(ui.ctx());
         let Some((_, _, session)) = &mut self.practice else { return };
         let mut prefs_changed = false;
+        // Keep the opt-in available even on tracks made entirely of harmonics
+        // or dead notes, for which ordinary practice has no beats to check.
+        ui.horizontal_wrapped(|ui| {
+            prefs_changed |= ui.checkbox(&mut self.practice_prefs.check_techniques, tr("Check techniques", "Avaliar técnicas"))
+                .on_hover_text(tr(
+                    "Listen for bends, slides, vibrato, harmonics, muted and ghost notes, and legato on single notes. Changing this starts a fresh score. Dry input works best.",
+                    "Avalia bends, slides, vibrato, harmônicos, notas abafadas e fantasmas e ligados em notas isoladas. Mudar esta opção zera a pontuação. Prefira o sinal sem efeitos.",
+                )).changed();
+            if session.techniques.enabled() {
+                let (right, judged) = session.techniques.counts();
+                ui.strong(trf!("Techniques: {right}/{judged}", "Técnicas: {right}/{judged}"));
+                if let Some((name, hit)) = session.techniques.last() {
+                    let verdict = if hit { tr("hit", "acerto") } else { tr("miss", "erro") };
+                    ui.label(trf!("Last: {name} ({verdict})", "Última: {name} ({verdict})"));
+                }
+            }
+        });
         ui.horizontal_wrapped(|ui| {
             if session.beat_count() == 0 {
                 ui.colored_label(

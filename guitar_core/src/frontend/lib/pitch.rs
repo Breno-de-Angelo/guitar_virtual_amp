@@ -22,20 +22,45 @@ const YIN_THRESHOLD: f64 = 0.15;
 /// Returns `None` if the buffer is too quiet (no string being played) or too
 /// short to analyze.
 pub fn detect_pitch(buffer: &VecDeque<f64>, sample_rate: f32) -> Option<f64> {
-    let samples: Vec<f64> = buffer.iter().cloned().collect();
+    let samples: Vec<f64> = buffer.iter().copied().collect();
+    yin(
+        &samples,
+        f64::from(sample_rate),
+        MIN_FREQ_HZ,
+        MAX_FREQ_HZ,
+        SILENCE_RMS_THRESHOLD,
+        true,
+    )
+}
+
+/// The tuner's estimator, but without its last-resort guess on noise. That
+/// distinction matters for muted strings; harmonics can also be above the
+/// tuner's highest open-string target. Input is already band-limited/reduced.
+pub(super) fn voiced_pitch(samples: &[f64], sample_rate: f64) -> Option<f64> {
+    yin(samples, sample_rate, 45.0, 2200.0, 0.0015, false)
+}
+
+fn yin(
+    samples: &[f64],
+    sample_rate: f64,
+    min_hz: f64,
+    max_hz: f64,
+    silence: f64,
+    guess: bool,
+) -> Option<f64> {
     let n = samples.len();
     if n < 4 {
         return None;
     }
 
     let rms = (samples.iter().map(|s| s * s).sum::<f64>() / n as f64).sqrt();
-    if rms < SILENCE_RMS_THRESHOLD {
+    if !rms.is_finite() || rms < silence {
         return None;
     }
 
-    let sample_rate_f = sample_rate as f64;
-    let min_tau = ((sample_rate_f / MAX_FREQ_HZ).floor() as usize).max(1);
-    let max_tau = ((sample_rate_f / MIN_FREQ_HZ).ceil() as usize).min(n / 2);
+    let sample_rate_f = sample_rate;
+    let min_tau = ((sample_rate_f / max_hz).floor() as usize).max(1);
+    let max_tau = ((sample_rate_f / min_hz).ceil() as usize).min(n / 2);
     if min_tau >= max_tau {
         return None;
     }
@@ -50,47 +75,28 @@ pub fn detect_pitch(buffer: &VecDeque<f64>, sample_rate: f32) -> Option<f64> {
         sum
     };
 
-    let mut d = vec![0.0; max_tau + 1];
-    for (tau, item) in d.iter_mut().enumerate().take(max_tau + 1).skip(1) {
-        *item = diff_at(tau);
-    }
-
-    // Cumulative mean normalized difference function: flattens the natural
-    // downward trend of d(tau) so a threshold crossing means "this lag is a
-    // period", independent of tau's magnitude.
+    // Evaluate in increasing lag order. Once a periodic minimum is known,
+    // skip the longer bass lags on this trajectory frame.
     let mut cmnd = vec![1.0; max_tau + 1];
     let mut running_sum = 0.0;
-    for tau in 1..=max_tau {
-        running_sum += d[tau];
-        cmnd[tau] = if running_sum > 0.0 {
-            d[tau] * tau as f64 / running_sum
-        } else {
-            1.0
-        };
-    }
-
-    // Walk lags in increasing order and take the first local minimum that
-    // dips below the threshold -- this is the fundamental, not a harmonic.
     let mut chosen_tau = None;
-    let mut tau = min_tau;
-    while tau <= max_tau {
-        if cmnd[tau] < YIN_THRESHOLD {
-            while tau < max_tau && cmnd[tau + 1] < cmnd[tau] {
-                tau += 1;
-            }
-            chosen_tau = Some(tau);
+    for tau in 1..=max_tau {
+        let d = diff_at(tau);
+        running_sum += d;
+        if running_sum > 0.0 {
+            cmnd[tau] = d * tau as f64 / running_sum;
+        }
+        if tau > min_tau && cmnd[tau - 1] < YIN_THRESHOLD && cmnd[tau] >= cmnd[tau - 1] {
+            chosen_tau = Some(tau - 1);
             break;
         }
-        tau += 1;
     }
-
-    // No lag dipped below threshold (e.g. noisy/inharmonic signal): fall back
-    // to the global minimum in range, a looser guess rather than giving up.
-    let best_tau = chosen_tau.unwrap_or_else(|| {
-        (min_tau..=max_tau)
-            .min_by(|&a, &b| cmnd[a].partial_cmp(&cmnd[b]).unwrap())
-            .unwrap_or(min_tau)
-    });
+    let best_tau = match chosen_tau {
+        Some(tau) => tau,
+        None if cmnd[max_tau] < YIN_THRESHOLD => max_tau,
+        None if guess => (min_tau..=max_tau).min_by(|&a, &b| cmnd[a].total_cmp(&cmnd[b]))?,
+        None => return None,
+    };
 
     // Parabolic interpolation around the chosen lag for sub-sample accuracy.
     let refined_tau = if best_tau > min_tau && best_tau < max_tau {
@@ -177,7 +183,10 @@ mod tests {
     /// `(note name, cents off)` of the nearest note.
     fn freq_to_note(freq: f64) -> (String, f64) {
         let midi = freq_to_midi(freq, 440.0);
-        (note_name(midi.round() as i32), (midi - midi.round()) * 100.0)
+        (
+            note_name(midi.round() as i32),
+            (midi - midi.round()) * 100.0,
+        )
     }
 
     #[test]

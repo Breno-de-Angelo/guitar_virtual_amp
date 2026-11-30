@@ -28,6 +28,7 @@
 
 use std::collections::{HashMap, VecDeque};
 
+use super::practice_technique::{History, TechniquePractice};
 use crate::shared::tab::model::ScoreTrack;
 use crate::shared::tab::timeline::Timeline;
 
@@ -307,6 +308,7 @@ pub struct PracticeSession {
     marks: HashMap<NoteKey, bool>,
     stats: PracticeStats,
     pub settings: PracticeSettings,
+    pub(crate) techniques: TechniquePractice,
     /// No beat is judged from samples before this index (the jump back of
     /// a loop wrap: earlier audio belongs to the end of the pass).
     context_start: u64,
@@ -338,6 +340,7 @@ impl PracticeSession {
             anchors: VecDeque::new(),
             marks: HashMap::new(),
             stats: PracticeStats::default(),
+            techniques: TechniquePractice::default(),
             settings,
             context_start: 0,
             tail: None,
@@ -377,6 +380,7 @@ impl PracticeSession {
     /// Clears results and statistics (keeps settings).
     pub fn reset(&mut self) {
         self.marks.clear();
+        self.techniques.reset();
         self.stats = PracticeStats::default();
         let resume_at = self.anchors.back().map(|a| a.1);
         self.clear_history();
@@ -469,7 +473,7 @@ impl PracticeSession {
         let performed_until = now - settings.latency_secs;
         while tail.next < tail.end {
             let beat = self.beats[tail.next].clone();
-            if beat.secs + settings.tolerance_secs + self.window_secs() > performed_until {
+            if self.techniques.due(&beat, settings.tolerance_secs, self.window_secs()) > performed_until {
                 break;
             }
             tail.next += 1;
@@ -514,7 +518,7 @@ impl PracticeSession {
         // Score time of the newest guitar sample, as the player heard it.
         let performed_until = now - settings.latency_secs;
         while let Some(beat) = self.beats.get(self.next) {
-            if beat.secs + settings.tolerance_secs + self.window_secs() > performed_until {
+            if self.techniques.due(beat, settings.tolerance_secs, self.window_secs()) > performed_until {
                 break;
             }
             let beat = beat.clone();
@@ -542,6 +546,10 @@ impl PracticeSession {
         min_index: u64,
         end_index: u64,
     ) -> Option<Vec<bool>> {
+        if let Some(goal) = self.techniques.at(beat) {
+            let history = History { samples: &self.samples, first: self.first_index, min: min_index, end: end_index, rate: self.sample_rate };
+            return goal.judge(history, self.settings.tolerance_secs, |t| Self::index_at(anchors, self.sample_rate, t + self.settings.latency_secs)).map(|hit| vec![hit]);
+        }
         let pitches: Vec<u8> = beat.notes.iter().map(|(_, p)| *p).collect();
         let tolerance = self.settings.tolerance_secs.max(0.0);
         let steps = (tolerance / OFFSET_STEP_SECS).round() as i64;
@@ -587,6 +595,7 @@ impl PracticeSession {
 
     fn record(&mut self, beat: &ExpectedBeat, results: &[bool]) {
         let hits = results.iter().filter(|h| **h).count();
+        self.techniques.record(beat, hits == results.len());
         for ((key, _), &hit) in beat.notes.iter().zip(results) {
             self.marks.insert(*key, hit);
         }
