@@ -1,6 +1,6 @@
 //! Frozen synthetic holdout for the live practice path, not a detector unit test.
-//! After registering this test module, run:
-//! `cargo test --release -p guitar_core --lib measure_practice_techniques -- --ignored --nocapture`
+//! Run from the workspace (the desktop crate selects a window backend):
+//! `cargo test --release --workspace --exclude guitar_android measure_practice_techniques -- --ignored --nocapture --test-threads=1`
 //!
 //! The tab supplies the task and clock, not the audio: no timeline MIDI events,
 //! grader features, recordings or fitted thresholds are used to make the takes.

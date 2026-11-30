@@ -58,7 +58,7 @@ fn feedback(last: &LastTechnique) -> String {
 /// Draw rather than depending on a checkmark glyph in the installed fonts.
 pub(super) fn badge(p: &Painter, center: Pos2, hit: bool, ink: Color32, bg: Color32) {
     p.circle_filled(center, 4.2, bg);
-    let stroke = Stroke::new(1.5, ink);
+    let stroke = Stroke::new(1.5_f32, ink);
     if hit {
         let turn = center + vec2(-0.8, 2.1);
         p.line_segment([center + vec2(-3.0, -0.2), turn], stroke);
