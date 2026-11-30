@@ -146,7 +146,8 @@ fn spotify_extras_shots(dir: &Path, scratch: &Path) {
                     "{name}: expected {title:?} in the viewport",
                 );
                 if matches!(scene, "liked" | "ready" | "queued") {
-                    let button = harness.get_all_by_role_and_label(egui::accesskit::Role::Button, tr("+ Queue", "+ Fila")).next().expect("a queue action");
+                    let label = if scene == "queued" { tr("Added", "Adicionada") } else { tr("+ Queue", "+ Fila") };
+                    let button = harness.get_all_by_role_and_label(egui::accesskit::Role::Button, label).next().expect("a queue action or its receipt");
                     assert!(viewport.contains_rect(button.rect()), "{name}: queue button outside viewport");
                     if scene == "queued" {
                         assert!(harness.query_all_by_label("Copper Skies").count() > 0, "the receipt must not replace Now Playing");

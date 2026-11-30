@@ -25,6 +25,8 @@ pub(super) struct Browse {
     pub(super) transferring: bool,
     /// One append in flight across all rows and sources: preserve click order.
     pub(super) queue_pending: Option<String>,
+    /// A short-lived receipt at the clicked row, not a cached remote queue.
+    queue_receipt: Option<(String, Instant)>,
 }
 
 impl Default for Browse {
@@ -45,6 +47,7 @@ impl Default for Browse {
             loading_devices: false,
             transferring: false,
             queue_pending: None,
+            queue_receipt: None,
         }
     }
 }
@@ -436,8 +439,21 @@ impl SpotifyPanel {
         };
         let pending = self.browse.queue_pending.as_deref();
         let adding = pending == Some(id);
+        let recent = self
+            .browse
+            .queue_receipt
+            .as_ref()
+            .filter(|(added, _)| added == id)
+            .map(|(_, at)| Duration::from_secs(2).saturating_sub(at.elapsed()))
+            .unwrap_or_default();
+        let confirmed = !recent.is_zero();
+        if confirmed {
+            ui.ctx().request_repaint_after(recent);
+        }
         let label = if adding {
             tr("Sending…", "Enviando…")
+        } else if confirmed {
+            tr("Added", "Adicionada")
         } else {
             tr("+ Queue", "+ Fila")
         };
@@ -450,11 +466,20 @@ impl SpotifyPanel {
             .as_ref()
             .and_then(|p| p.device.as_ref())
             .is_some_and(|d| d.is_restricted);
-        let enabled = ready && !device_restricted && !self.browse.transferring && pending.is_none();
+        let enabled = ready
+            && !confirmed
+            && !device_restricted
+            && !self.browse.transferring
+            && pending.is_none();
         if ui
             .add_enabled(enabled, egui::Button::new(label))
             .on_hover_text(tip)
-            .on_disabled_hover_text(if device_restricted {
+            .on_disabled_hover_text(if confirmed {
+                tr(
+                    "This add was accepted. You can add another copy in a moment.",
+                    "Esta adição foi aceita. Em instantes você pode adicionar outra cópia.",
+                )
+            } else if device_restricted {
                 tr(
                     "This device is restricted. Choose another under Devices.",
                     "Este aparelho é restrito. Escolha outro em Aparelhos.",
@@ -474,14 +499,23 @@ impl SpotifyPanel {
             } else {
                 track.name.clone()
             };
-            self.spawn(move |c| Job::Enqueued(name, c.enqueue_track(&id)));
+            self.spawn(move |c| {
+                let result = c.enqueue_track(&id);
+                Job::Enqueued(id, name, result)
+            });
         }
     }
 
-    pub(super) fn finish_enqueue(&mut self, name: String, result: Result<(), SpotifyError>) {
+    pub(super) fn finish_enqueue(
+        &mut self,
+        id: String,
+        name: String,
+        result: Result<(), SpotifyError>,
+    ) {
         self.browse.queue_pending = None;
         match result {
             Ok(()) => {
+                self.browse.queue_receipt = Some((id, Instant::now()));
                 self.set_message(
                     trf!(
                         "Added to the Spotify queue: {name}.",

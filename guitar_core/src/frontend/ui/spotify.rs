@@ -184,7 +184,7 @@ enum Job {
     Search(u64, Result<SearchResults, SpotifyError>),
     Devices(Result<Vec<Device>, SpotifyError>),
     Transferred(String, Result<(), SpotifyError>),
-    Enqueued(String, Result<(), SpotifyError>),
+    Enqueued(String, String, Result<(), SpotifyError>),
     User(Result<User, SpotifyError>),
     Playlists(Result<Vec<Playlist>, SpotifyError>),
     Tracks(View, Result<Vec<Entry>, SpotifyError>),
@@ -634,7 +634,7 @@ impl SpotifyPanel {
                 }
                 Job::Liked(request, offset, result) => self.finish_liked(request, offset, result),
                 Job::Search(request, result) => self.finish_search(request, result),
-                Job::Enqueued(name, result) => self.finish_enqueue(name, result),
+                Job::Enqueued(id, name, result) => self.finish_enqueue(id, name, result),
                 Job::Devices(result) => {
                     self.browse.loading_devices = false;
                     match result {

@@ -87,7 +87,7 @@ impl SpotifyPanel {
                 tracks: vec![picked.clone()],
                 ..Default::default()
             });
-            self.finish_enqueue(picked.name, Ok(()));
+            self.finish_enqueue("demo2".into(), picked.name, Ok(()));
         }
         self.browse.liked = Some(songs);
         self.browse.next_offset = Some(50);

@@ -26,17 +26,18 @@ fn enqueue_three_distinct_songs_with_three_clicks_without_interrupting_playback(
     panel.client = Some(mock.client.clone());
     let mut settings = AppSettings::default();
     let playback = panel.playback.clone();
-    for (index, id, name) in [
-        (1, "demo2", "Second Window"),
-        (2, "demo3", "West of the Bridge"),
-        (3, "demo4", "Paper Satellites"),
+    for (id, name) in [
+        ("demo2", "Second Window"),
+        ("demo3", "West of the Bridge"),
+        ("demo4", "Paper Satellites"),
     ] {
         let frame = h.draw(&mut panel, &mut settings, vec![]);
+        let title = frame.label(name).unwrap();
         let pos = frame
             .labels
             .iter()
             .filter(|(s, _)| s == "+ Queue")
-            .nth(index)
+            .min_by(|(_, a), (_, b)| (a.y - title.y).abs().total_cmp(&(b.y - title.y).abs()))
             .unwrap()
             .1;
         assert!(h.click(&mut panel, &mut settings, pos).action.is_none());
@@ -54,6 +55,8 @@ fn enqueue_three_distinct_songs_with_three_clicks_without_interrupting_playback(
             done.label(&format!("Added to the Spotify queue: {name}."))
                 .is_some()
         );
+        h.click(&mut panel, &mut settings, done.label("Added").unwrap());
+        assert!(panel.browse.queue_pending.is_none());
         assert_eq!(panel.playback, playback);
         assert!(
             panel.next_poll.is_none(),
@@ -61,8 +64,17 @@ fn enqueue_three_distinct_songs_with_three_clicks_without_interrupting_playback(
         );
         mock.idle();
     }
+    let (last, at) = panel.browse.queue_receipt.as_mut().unwrap();
+    assert_eq!(last, "demo4");
+    *at = Instant::now() - Duration::from_secs(3);
+    let again = h.draw(&mut panel, &mut settings, vec![]);
+    assert!(again.label("Added").is_none());
+    assert_eq!(
+        again.labels.iter().filter(|(s, _)| s == "+ Queue").count(),
+        4
+    );
     println!(
-        "Three explicitly chosen future tracks: 3 initiating clicks, 3 queue POSTs, 0 extra requests (including play/pause/skip/transfer); 3 extra clicks during pending replies caused 0 duplicates."
+        "Three explicitly chosen future tracks: 3 initiating clicks, 3 queue POSTs, 0 extra requests (including play/pause/skip/transfer); 6 extra clicks during pending replies or fresh confirmations caused 0 duplicates."
     );
 }
 
