@@ -8,7 +8,8 @@ use cpal::traits::HostTrait;
 use crossbeam::channel::{Receiver, Sender, TryRecvError, bounded};
 use eframe::egui::{self, RichText, Ui};
 
-use crate::backend::capture::{AudioSetup, INPUT_BACKLOG_SAMPLES, OutputShared, switch_input_device, switch_output_device};
+use crate::backend::capture::{AudioSetup, INPUT_BACKLOG_SAMPLES, OutputShared, switch_input_monitored, switch_output_monitored};
+use crate::backend::stream_fault::MonitoredStream;
 use crate::frontend::style::{self, Palette};
 use crate::shared::i18n::tr;
 use crate::trf;
@@ -16,7 +17,7 @@ use crate::shared::config::{BUFFER_SIZE_OPTIONS_FRAMES, GLOBAL_CONFIG};
 use crate::shared::pedals::PedalInstance;
 use crate::shared::settings::{AppSettings, save_settings};
 
-type StreamResult = Result<cpal::Stream, String>;
+type StreamResult = Result<MonitoredStream, String>;
 
 /// Only one worker may replace streams, even when it replaces just one side.
 enum PendingSwitch {
@@ -186,6 +187,8 @@ pub struct DeviceManager {
     pub selected_output: String,
     input_stream: Option<cpal::Stream>,
     output_stream: Option<cpal::Stream>,
+    input_faults: Option<Receiver<cpal::Error>>,
+    output_faults: Option<Receiver<cpal::Error>>,
     input_tx: Sender<i16>,
     shared: OutputShared,
     pub buffer_frames: u32,
@@ -229,6 +232,8 @@ impl DeviceManager {
             selected_output,
             input_stream: setup.input_stream.take(),
             output_stream: setup.output_stream.take(),
+            input_faults: setup.input_faults.take(),
+            output_faults: setup.output_faults.take(),
             input_tx: setup.input_tx.clone(),
             shared: setup.output_shared(),
             buffer_frames: settings.audio_buffer_frames(),
@@ -314,16 +319,25 @@ impl DeviceManager {
                 ).to_string());
             }
             Ok((input, output)) => {
+                let keep_other_failure = (input.is_some() && output.is_none() && self.output_stream.is_none())
+                    || (output.is_some() && input.is_none() && self.input_stream.is_none());
                 let mut errors = Vec::new();
+                if keep_other_failure && let Some(previous) = self.error.take() { errors.push(previous); }
                 if let Some(input) = input {
                     match input {
-                        Ok(stream) => self.input_stream = Some(stream),
+                        Ok(live) => {
+                            self.input_stream = Some(live.stream);
+                            self.input_faults = Some(live.faults);
+                        }
                         Err(e) => errors.push(trf!("Input device: {e}", "Dispositivo de entrada: {e}")),
                     }
                 }
                 if let Some(output) = output {
                     match output {
-                        Ok(stream) => self.output_stream = Some(stream),
+                        Ok(live) => {
+                            self.output_stream = Some(live.stream);
+                            self.output_faults = Some(live.faults);
+                        }
                         Err(e) => errors.push(trf!("Output device: {e}", "Dispositivo de saída: {e}")),
                     }
                 }
@@ -338,8 +352,9 @@ impl DeviceManager {
         self.switching = None;
     }
 
-    /// Applies finished background work. Call every frame.
-    pub fn poll(&mut self) {
+    /// Applies finished background work. True once for a current stream's terminal
+    /// callback (unlike a failed attempt to open a stream that was never live).
+    pub fn poll(&mut self) -> bool {
         self.poll_switch();
         for (pending, available, selected) in [
             (&mut self.refreshing_inputs, &mut self.available_inputs, &self.selected_input),
@@ -358,6 +373,25 @@ impl DeviceManager {
             }
             *pending = None;
         }
+        let mut reasons = Vec::new();
+        for (stream, faults, input) in [
+            (&mut self.input_stream, &mut self.input_faults, true),
+            (&mut self.output_stream, &mut self.output_faults, false),
+        ] {
+            if let Some(error) = faults.as_ref().and_then(|rx| rx.try_recv().ok()) {
+                *faults = None;
+                *stream = None; // Only the failed side. Never tear a stream down in its callback.
+                reasons.push(if input {
+                    trf!("Input device stopped: {error}", "O dispositivo de entrada parou: {error}")
+                } else {
+                    trf!("Output device stopped: {error}", "O dispositivo de saída parou: {error}")
+                });
+            }
+        }
+        if reasons.is_empty() { return false; }
+        reasons.push(tr("Check the device and press Retry.", "Confira o dispositivo e clique em Tentar de novo.").into());
+        self.error = Some(reasons.join(" "));
+        true
     }
 
     pub fn switch_input(&mut self, name: String, settings: &mut AppSettings) {
@@ -368,10 +402,11 @@ impl DeviceManager {
         settings.input_device = Some(self.selected_input.clone());
         save_settings(settings);
         self.input_stream = None;
+        self.input_faults = None;
         let (tx, rx) = bounded(1);
         let (name, frames, input_tx) = (self.selected_input.clone(), self.buffer_frames, self.input_tx.clone());
         std::thread::spawn(move || {
-            let _ = tx.send(switch_input_device(&name, frames, input_tx));
+            let _ = tx.send(switch_input_monitored(&name, frames, input_tx));
         });
         self.switching = Some(PendingSwitch::Input(rx));
     }
@@ -384,11 +419,12 @@ impl DeviceManager {
         settings.output_device = Some(self.selected_output.clone());
         save_settings(settings);
         self.output_stream = None;
+        self.output_faults = None;
         let (tx, rx) = bounded(1);
         let (name, frames, shared, chain) =
             (self.selected_output.clone(), self.buffer_frames, self.shared.clone(), chain.to_vec());
         std::thread::spawn(move || {
-            let _ = tx.send(switch_output_device(&name, frames, shared, chain));
+            let _ = tx.send(switch_output_monitored(&name, frames, shared, chain));
         });
         self.switching = Some(PendingSwitch::Output(rx));
     }
@@ -424,13 +460,15 @@ impl DeviceManager {
 
     fn rebuild_both(&mut self, chain: &[PedalInstance]) {
         self.input_stream = None;
+        self.input_faults = None;
         self.output_stream = None;
+        self.output_faults = None;
         let (tx, rx) = bounded(1);
         let (input, output, frames) = (self.selected_input.clone(), self.selected_output.clone(), self.buffer_frames);
         let (input_tx, shared, chain) = (self.input_tx.clone(), self.shared.clone(), chain.to_vec());
         std::thread::spawn(move || {
-            let input_res = switch_input_device(&input, frames, input_tx);
-            let output_res = switch_output_device(&output, frames, shared, chain);
+            let input_res = switch_input_monitored(&input, frames, input_tx);
+            let output_res = switch_output_monitored(&output, frames, shared, chain);
             let _ = tx.send((input_res, output_res));
         });
         self.switching = Some(PendingSwitch::Both(rx));
@@ -627,6 +665,8 @@ mod tests {
             selected_output: "output".into(),
             input_stream: None,
             output_stream: None,
+            input_faults: None,
+            output_faults: None,
             input_tx: setup.input_tx.clone(),
             shared: setup.output_shared(),
             buffer_frames: GLOBAL_CONFIG.buffer_size as u32,
@@ -694,6 +734,57 @@ mod tests {
         assert!(!devices.busy());
         devices.shared.controls.set_record_source(None);
         assert!(devices.begin_switch());
+    }
+
+    #[test]
+    fn a_failure_on_the_other_side_survives_a_pending_switch() {
+        let mut devices = offline_manager();
+        let (input, irx) = bounded(1);
+        devices.switching = Some(PendingSwitch::Input(irx));
+        let (output, orx) = crate::backend::stream_fault::FaultSink::channel();
+        devices.output_faults = Some(orx);
+        output.report(cpal::Error::with_message(cpal::ErrorKind::DeviceNotAvailable, "fixture output lost"));
+        assert!(devices.poll());
+        assert!(input.send(Err("fixture input refused".into())).is_ok());
+        assert!(!devices.poll());
+        let banner = devices.error.as_deref().unwrap();
+        assert!(banner.contains("fixture output lost") && banner.contains("fixture input refused"));
+    }
+
+    /// Opt-in integration test; requires only the process-local null PCM fixture from the handoff.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn virtual_stream_faults_drop_only_the_failed_side_and_retry() {
+        if std::env::var_os("GVA_TEST_NULL_STREAMS").is_none() { return; }
+        let (tx, _rx) = bounded(256);
+        let mut setup = crate::backend::capture::start_audio_processing(tx).unwrap();
+        let (input, irx) = crate::backend::stream_fault::FaultSink::channel();
+        let (output, orx) = crate::backend::stream_fault::FaultSink::channel();
+        // Leave the real streams playing. Inject the same errors the driver
+        // callback would post, with no physical unplug or system audio change.
+        setup.input_faults = Some(irx);
+        setup.output_faults = Some(orx);
+        let mut manager = DeviceManager::new(&mut setup, &AppSettings::default());
+        assert!(manager.audio_running());
+        output.report(cpal::ErrorKind::Xrun.into());
+        assert!(!manager.poll());
+        assert_eq!(manager.status(), AudioStatus::Running);
+        input.report(cpal::ErrorKind::DeviceNotAvailable.into());
+        assert!(manager.poll());
+        assert_eq!(manager.status(), AudioStatus::NoInput);
+        output.report(cpal::ErrorKind::StreamInvalidated.into());
+        assert!(manager.poll());
+        assert_eq!(manager.status(), AudioStatus::Stopped);
+        manager.retry(&[]);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while manager.busy() && std::time::Instant::now() < deadline {
+            manager.poll();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        input.report(cpal::ErrorKind::DeviceNotAvailable.into()); // retired stream
+        assert!(!manager.poll());
+        assert!(manager.audio_running() && manager.error.is_none());
+        assert_eq!(manager.status(), AudioStatus::Running);
     }
 
     #[test]

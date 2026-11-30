@@ -527,6 +527,16 @@ impl AudioApp {
         self.controls.set_output_volume(db_to_gain(self.settings.ui.output_volume_db));
     }
 
+    /// True if an interrupted take has a recovery notice to show on this frame.
+    fn poll_devices(&mut self) -> bool {
+        if self.devices.poll() && let Some(Err(error)) = self.recorder.interrupt_device() {
+            self.toast(error, true);
+            self.settings_page.invalidate_recordings();
+            return true;
+        }
+        false
+    }
+
     fn toggle_recording(&mut self) {
         if self.recorder.is_recording() {
             match self.recorder.stop() {
@@ -1177,7 +1187,7 @@ impl eframe::App for AudioApp {
         self.tab_panel.poll_batch_transcription(&mut self.settings);
         self.received_total += fresh.len() as u64;
         self.latency_probe.feed(&fresh, &self.controls);
-        self.devices.poll();
+        self.poll_devices();
 
         // Pages may turn the dry tap on through the settings (the guitar
         // calibration records the guitar before the pedals).
@@ -1342,6 +1352,10 @@ impl eframe::App for AudioApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        if self.poll_devices() && let Some(toast) = &self.toast {
+            // This window will close before a recording-recovery toast can be seen.
+            eprintln!("{}", toast.text);
+        }
         if let Some(Err(error)) = self.recorder.stop() {
             // The window is closing, so a toast would never be seen.
             eprintln!("{}", trf!("Recording failed: {error}", "Falha na gravação: {error}"));
@@ -1384,6 +1398,39 @@ mod tests {
         for _ in 0..100 {
             app.devices.send_chain(&app.pedal_tx, &[PedalInstance::new(PedalDescription::Reverb(Default::default()))]);
         }
+    }
+
+    #[test]
+    fn a_terminal_callback_finishes_the_active_take_before_the_next_render() {
+        use crate::backend::{capture::OfflineOutput, stream_fault::FaultSink};
+        let dir = tempfile::tempdir().unwrap();
+        let (tx, rx) = crossbeam::channel::bounded(256);
+        let mut setup = AudioSetup::without_audio(tx);
+        let input = setup.input_tx.clone();
+        let mut render = OfflineOutput::new(&setup, vec![]);
+        let (sink, faults) = FaultSink::channel();
+        setup.input_faults = Some(faults);
+        let mut app = AudioApp::new(rx, setup, AppSettings::default());
+        app.clear_device_error();
+        for kind in [cpal::ErrorKind::Xrun, cpal::ErrorKind::RealtimeDenied, cpal::ErrorKind::DeviceChanged] {
+            sink.report(kind.into());
+            app.poll_devices();
+            assert!(app.devices.error.is_none());
+        }
+        let intended = app.recorder.start(dir.path(), RecordSource::Guitar, 48_000).unwrap();
+        for _ in 0..64 { input.send(12_000).unwrap(); }
+        render.render(64);
+        sink.report(cpal::Error::with_message(cpal::ErrorKind::DeviceNotAvailable, "fixture disconnected"));
+        app.poll_devices(); // This is the same per-frame path as in the live app.
+        render.render(64); // Output still runs, supplying silence without its input.
+        assert!(!app.recorder.is_recording());
+        assert!(app.devices.error.as_ref().is_some_and(|e| e.contains("fixture disconnected")));
+        assert!(!intended.exists());
+        let partial = intended.with_extension("wav.partial");
+        let pcm = hound::WavReader::open(&partial).unwrap().into_samples::<i16>().collect::<Result<Vec<_>, _>>().unwrap();
+        assert_eq!(pcm, vec![12_000; 64]);
+        assert!(app.toast.as_ref().is_some_and(|t| t.error && t.text.contains(partial.to_str().unwrap())));
+        assert!(!app.devices.poll(), "do not interrupt the next take for the same callback");
     }
 
     #[test]

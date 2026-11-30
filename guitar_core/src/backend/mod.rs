@@ -1,4 +1,5 @@
 pub mod capture;
+pub(crate) mod stream_fault;
 pub mod controls;
 pub mod dsp;
 pub mod midi;
