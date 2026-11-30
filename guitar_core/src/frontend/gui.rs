@@ -290,6 +290,32 @@ pub struct AudioApp {
 }
 
 impl AudioApp {
+    /// Both app entry points restore the same devices and buffer. Keep the host's
+    /// diagnostic in the UI, not only in a terminal the player may never see.
+    pub fn start(settings: AppSettings) -> Self {
+        Self::start_with(settings, crate::backend::capture::start_audio_processing_with_devices)
+    }
+
+    fn start_with(
+        settings: AppSettings,
+        open: impl FnOnce(Sender<i16>, Option<&str>, Option<&str>, u32) -> Result<AudioSetup, Box<dyn std::error::Error>>,
+    ) -> Self {
+        i18n::set_language(settings.ui.language.resolve());
+        let (tx, rx) = crossbeam::channel::bounded(VISUALIZER_CHANNEL_SAMPLES);
+        let frames = settings.buffer_frames.unwrap_or(crate::shared::config::GLOBAL_CONFIG.buffer_size as u32);
+        match open(tx.clone(), settings.input_device.as_deref(), settings.output_device.as_deref(), frames) {
+            Ok(setup) => Self::new(rx, setup, settings),
+            Err(reason) => {
+                let mut app = Self::new(rx, AudioSetup::without_audio(tx), settings);
+                app.devices.error = Some(trf!(
+                    "Couldn't start audio: {reason}. Check the devices in Audio settings and press Retry.",
+                    "Não foi possível iniciar o áudio: {reason}. Confira os dispositivos nos ajustes de áudio e clique em Tentar de novo."
+                ));
+                app
+            }
+        }
+    }
+
     pub fn new(audio_rx: Receiver<i16>, mut setup: AudioSetup, settings: AppSettings) -> Self {
         i18n::set_language(settings.ui.language.resolve());
         let devices = DeviceManager::new(&mut setup, &settings);
@@ -1358,6 +1384,21 @@ mod tests {
         for _ in 0..100 {
             app.devices.send_chain(&app.pedal_tx, &[PedalInstance::new(PedalDescription::Reverb(Default::default()))]);
         }
+    }
+
+    #[test]
+    fn startup_passes_saved_devices_and_surfaces_the_driver_failure() {
+        let settings = AppSettings {
+            input_device: Some("Selected input".into()), output_device: Some("Selected output".into()),
+            buffer_frames: Some(256), ..Default::default()
+        };
+        let app = AudioApp::start_with(settings, |_tx, input, output, frames| {
+            assert_eq!((input, output, frames), (Some("Selected input"), Some("Selected output"), 256));
+            Err("fixture driver rejected the format".into())
+        });
+        let msg = app.devices.error.as_deref().unwrap();
+        assert!(msg.contains("fixture driver rejected the format") && msg.contains("Retry"));
+        assert_eq!(app.devices.status(), crate::frontend::devices::AudioStatus::Stopped);
     }
 
     #[test]
