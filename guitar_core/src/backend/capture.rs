@@ -492,6 +492,8 @@ fn extract_channels<T: Copy>(frame: &[T], channel_count: usize) -> Vec<T> {
 /// the stream also replaces the request latch and all telemetry.
 pub struct OutputStream {
     stream: cpal::Stream,
+    /// Negotiated (or requested, if unknown) output block at the actual rate.
+    pub(crate) nominal_period_secs: f32,
     probe: Arc<OutputProbe>,
     // Move (don't format/log) a pending non-xrun diagnostic to the UI.
     errors: Arc<crossbeam::queue::ArrayQueue<cpal::Error>>,
@@ -829,7 +831,8 @@ fn build_output_stream(
         _ => return Err(crate::shared::i18n::tr("Output sample format not supported by CPAL", "Formato de amostra de saída não suportado pelo CPAL").into()),
     };
 
-    Ok((OutputStream { stream, probe, errors }, effective_frames))
+    let nominal_period_secs = effective_frames.unwrap_or(buffer_frames) as f32 / rate.max(1) as f32;
+    Ok((OutputStream { stream, probe, errors, nominal_period_secs }, effective_frames))
 }
 
 /// The output stream's processing without a device, run on demand: for
@@ -908,12 +911,11 @@ pub fn switch_output_device(
     initial_pedals: Vec<PedalInstance>,
 ) -> Result<OutputStream, String> {
     let host = cpal::default_host();
-    let devices = host.output_devices().map_err(|e| e.to_string())?;
-    let device = devices
-        .into_iter()
-        .find(|d| d.to_string() == device_name)
-        .or_else(|| default_device_named(host.default_output_device(), device_name))
-        .ok_or_else(|| crate::shared::i18n::tr("Output device not found", "Dispositivo de saída não encontrado").to_string())?;
+    let device = match default_device_named(host.default_output_device(), device_name) {
+        Some(default) => default,
+        None => host.output_devices().map_err(|e| e.to_string())?.into_iter().find(|d| d.to_string() == device_name)
+            .ok_or_else(|| crate::shared::i18n::tr("Output device not found", "Dispositivo de saída não encontrado").to_string())?,
+    };
 
     let target_sample_rate = GLOBAL_CONFIG.sample_rate as u32;
     let config = find_best_config(&device, target_sample_rate, false).map_err(|e| e.to_string())?;
@@ -936,18 +938,28 @@ pub fn switch_input_device(
     buffer_frames: u32,
     input_tx: Sender<i16>,
 ) -> Result<cpal::Stream, String> {
+    open_input_with_period(device_name, buffer_frames, input_tx).map(|(stream, _)| stream)
+}
+
+/// Reconnect/startup needs the input side's buffer estimate too: the two
+/// devices need not accept the same frame count or negotiate the same rate.
+pub(crate) fn open_input_with_period(
+    device_name: &str,
+    buffer_frames: u32,
+    input_tx: Sender<i16>,
+) -> Result<(cpal::Stream, f32), String> {
     let host = cpal::default_host();
-    let devices = host.input_devices().map_err(|e| e.to_string())?;
-    let device = devices
-        .into_iter()
-        .find(|d| d.to_string() == device_name)
-        .or_else(|| default_device_named(host.default_input_device(), device_name))
-        .ok_or_else(|| crate::shared::i18n::tr("Input device not found", "Dispositivo de entrada não encontrado").to_string())?;
+    let device = match default_device_named(host.default_input_device(), device_name) {
+        Some(default) => default,
+        None => host.input_devices().map_err(|e| e.to_string())?.into_iter().find(|d| d.to_string() == device_name)
+            .ok_or_else(|| crate::shared::i18n::tr("Input device not found", "Dispositivo de entrada não encontrado").to_string())?,
+    };
 
     let target_sample_rate = GLOBAL_CONFIG.sample_rate as u32;
     let config = find_best_config(&device, target_sample_rate, true).map_err(|e| e.to_string())?;
     let sample_format = config.sample_format();
-    let (stream_config, _effective_frames) = resolve_stream_config(&config, buffer_frames);
+    let (stream_config, effective_frames) = resolve_stream_config(&config, buffer_frames);
+    let period = effective_frames.unwrap_or(buffer_frames) as f32 / stream_config.sample_rate.max(1) as f32;
     let channels = stream_config.channels;
 
     let stream = match sample_format {
@@ -985,7 +997,7 @@ pub fn switch_input_device(
     };
 
     stream.play().map_err(|e| e.to_string())?;
-    Ok(stream)
+    Ok((stream, period))
 }
 
 pub fn find_best_config(

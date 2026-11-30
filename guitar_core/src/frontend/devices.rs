@@ -10,7 +10,7 @@ use eframe::egui::{self, RichText, Ui};
 
 use crate::backend::capture::{
     AudioSetup, INPUT_BACKLOG_SAMPLES, OutputShared, OutputStream, OutputTelemetrySnapshot,
-    switch_input_device, switch_output_device,
+    open_input_with_period, switch_input_device, switch_output_device,
 };
 use crate::frontend::style::{self, Palette};
 use crate::shared::i18n::tr;
@@ -37,6 +37,8 @@ fn finished<T>(job: &mut Option<Receiver<T>>) -> Option<StreamResult<T>> {
 struct RebuiltStreams {
     input: StreamResult,
     output: StreamResult<OutputStream>,
+    /// (request, input period + output period) if both streams opened.
+    buffer_estimate: Option<(u32, f32)>,
     /// Retry also refreshes the menus and falls back to the system defaults.
     menus: Option<[(Vec<String>, String); 2]>,
 }
@@ -198,8 +200,11 @@ fn default_device(input: bool) -> Option<String> {
 /// CPAL enumeration can block (including when the host has no devices).
 /// Run this on a worker both at startup and on Retry.
 fn device_menu(input: bool, wanted: String) -> (Vec<String>, String) {
-    let mut names = list_devices(input);
-    let selected = if names.contains(&wanted) { wanted } else { default_device(input).unwrap_or_default() };
+    choose_menu(list_devices(input), wanted, || default_device(input))
+}
+
+fn choose_menu(mut names: Vec<String>, wanted: String, fallback: impl FnOnce() -> Option<String>) -> (Vec<String>, String) {
+    let selected = if names.contains(&wanted) { wanted } else { fallback().unwrap_or_default() };
     if !selected.is_empty() && !names.contains(&selected) {
         names.push(selected.clone()); // e.g. ALSA's non-enumerated default
     }
@@ -208,6 +213,8 @@ fn device_menu(input: bool, wanted: String) -> (Vec<String>, String) {
 
 pub struct DeviceManager {
     initial_menus: Option<Receiver<[(Vec<String>, String); 2]>>,
+    /// Only the real launchers opt into opening streams after initial discovery.
+    initial_connection: Option<Vec<PedalInstance>>,
     pub available_inputs: Vec<String>,
     pub selected_input: String,
     pub available_outputs: Vec<String>,
@@ -217,6 +224,9 @@ pub struct DeviceManager {
     input_tx: Sender<i16>,
     shared: OutputShared,
     pub buffer_frames: u32,
+    /// The configured periods from the most recently joined pair (also while
+    /// auditioning). Reuse this on Apply so calibration has the same baseline after restart.
+    joined_buffer_estimate: Option<(u32, f32)>,
     /// Nominal round-trip buffer latency in seconds.
     pub configured_latency_secs: f32,
     switching_input: Option<Receiver<StreamResult>>,
@@ -243,6 +253,7 @@ impl DeviceManager {
         let error = startup_error(setup.input_stream.is_some(), setup.output_stream.is_some()).map(str::to_string);
         Self {
             initial_menus: Some(rx),
+            initial_connection: None,
             available_inputs: Vec::new(),
             selected_input,
             available_outputs: Vec::new(),
@@ -252,6 +263,7 @@ impl DeviceManager {
             input_tx: setup.input_tx.clone(),
             shared: setup.output_shared(),
             buffer_frames: settings.buffer_frames.unwrap_or(GLOBAL_CONFIG.buffer_size as u32),
+            joined_buffer_estimate: None,
             configured_latency_secs: setup.configured_latency_secs,
             switching_input: None,
             switching_output: None,
@@ -322,7 +334,14 @@ impl DeviceManager {
     }
 
     pub fn busy(&self) -> bool {
-        self.switching_input.is_some() || self.switching_output.is_some() || self.switching_buffer.is_some()
+        self.initial_connection.is_some() || self.switching_input.is_some() || self.switching_output.is_some() || self.switching_buffer.is_some()
+    }
+
+    /// Called once, before the first frame. Never open hardware for a caller of
+    /// `AudioApp::new` with an intentionally disconnected or offline AudioSetup.
+    pub(super) fn connect_after_discovery(&mut self, chain: &[PedalInstance]) {
+        self.initial_connection = Some(chain.to_vec());
+        self.error = None;
     }
 
     /// Applies finished background work. Call every frame.
@@ -332,8 +351,11 @@ impl DeviceManager {
                 Ok([input, output]) => {
                     (self.available_inputs, self.selected_input) = input;
                     (self.available_outputs, self.selected_output) = output;
+                    if let Some(chain) = self.initial_connection.take() {
+                        self.rebuild_both(self.buffer_frames, &chain, false);
+                    }
                 }
-                Err(e) => self.error = Some(e),
+                Err(e) => { self.initial_connection = None; self.error = Some(e); }
             }
         }
         if let Some(result) = finished(&mut self.switching_input) {
@@ -356,8 +378,12 @@ impl DeviceManager {
         }
         if let Some(result) = finished(&mut self.switching_buffer) {
             match result {
-                Ok(RebuiltStreams { input, output, menus }) => {
+                Ok(RebuiltStreams { input, output, buffer_estimate, menus }) => {
                     self.error = None;
+                    self.joined_buffer_estimate = buffer_estimate;
+                    if let Some((request, latency)) = buffer_estimate && request == self.buffer_frames {
+                        self.configured_latency_secs = latency;
+                    }
                     if let Some([inputs, outputs]) = menus {
                         (self.available_inputs, self.selected_input) = inputs;
                         (self.available_outputs, self.selected_output) = outputs;
@@ -398,6 +424,7 @@ impl DeviceManager {
     }
 
     fn spawn_input(&mut self) {
+        self.joined_buffer_estimate = None;
         let old = self.input_stream.take();
         let (tx, rx) = bounded(1);
         let (name, frames, input_tx) = (self.selected_input.clone(), self.buffer_frames, self.input_tx.clone());
@@ -409,6 +436,7 @@ impl DeviceManager {
     }
 
     fn spawn_output(&mut self, chain: &[PedalInstance]) {
+        self.joined_buffer_estimate = None;
         let old = self.output_stream.take();
         let (tx, rx) = bounded(1);
         let (name, frames, shared, chain) =
@@ -446,11 +474,12 @@ impl DeviceManager {
         self.rebuild_both(frames, chain, false);
     }
 
-    /// Keep the usual nominal symmetric-buffer estimate for the rest of the app.
-    /// Onboarding supplies the measured output period, never the unclamped request.
+    /// Prefer the joined streams' configured estimate, as at next startup.
+    /// If unavailable, use the measured output period as a symmetric estimate.
     pub(super) fn remember_buffer(&mut self, frames: u32, output_period_secs: f64, settings: &mut AppSettings) {
         self.buffer_frames = frames;
-        self.configured_latency_secs = (2.0 * output_period_secs) as f32;
+        self.configured_latency_secs = self.joined_buffer_estimate.filter(|(request, _)| *request == frames)
+            .map_or((2.0 * output_period_secs) as f32, |(_, latency)| latency);
         settings.buffer_frames = Some(frames);
         save_settings(settings);
     }
@@ -484,9 +513,12 @@ impl DeviceManager {
                 input.clone_from(&i.1);
                 output.clone_from(&o.1);
             }
-            let input = switch_input_device(&input, frames, input_tx);
+            let input = open_input_with_period(&input, frames, input_tx);
             let output = switch_output_device(&output, frames, shared, chain);
-            let _ = tx.send(RebuiltStreams { input, output, menus });
+            let buffer_estimate = input.as_ref().ok().zip(output.as_ref().ok())
+                .map(|((_, input_period), output)| (frames, input_period + output.nominal_period_secs));
+            let input = input.map(|(stream, _)| stream);
+            let _ = tx.send(RebuiltStreams { input, output, buffer_estimate, menus });
         });
         self.switching_buffer = Some(rx);
     }
@@ -673,6 +705,43 @@ mod tests {
         assert!(finished(&mut job).is_none() && job.is_some());
         drop(tx);
         assert!(finished(&mut job).unwrap().is_err() && job.is_none());
+    }
+
+    #[test]
+    fn onboarding_preselects_the_preferred_device_or_system_default() {
+        let names = || vec!["USB".to_owned(), "HDMI".to_owned()];
+        assert_eq!(choose_menu(names(), "USB".into(), || panic!("use preference")).1, "USB");
+        let fallback = choose_menu(names(), "unplugged".into(), || Some("System mixer".into()));
+        assert_eq!(fallback.1, "System mixer");
+        assert!(fallback.0.contains(&fallback.1), "non-enumerated default must still be selectable");
+        assert_eq!(choose_menu(Vec::new(), String::new(), || None), (Vec::new(), String::new()));
+    }
+
+    #[test]
+    fn onboarding_waits_for_startup_without_opening_offline_audio_or_blocking() {
+        let mut settings = AppSettings::default();
+        let (audio, _rx) = bounded(128);
+        let mut setup = AudioSetup::without_audio(audio);
+        let mut devices = DeviceManager::new(&mut setup, &settings);
+        assert_eq!(devices.status(), AudioStatus::Stopped); // offline is opt-in, too
+        let (discovery, waiting) = bounded(1);
+        devices.initial_menus = Some(waiting);
+        devices.connect_after_discovery(&[]);
+        for _ in 0..12 {
+            devices.poll();
+            assert_eq!(devices.status(), AudioStatus::Starting);
+            assert!(!devices.request_test_tone());
+        }
+        drop(discovery); // failed worker: allow Retry instead of an endless spinner
+        devices.poll();
+        assert_eq!(devices.status(), AudioStatus::Stopped);
+        assert!(devices.error.as_deref().is_some_and(|e| e.contains("Retry")));
+        // Use the actual joined pair's estimate on Apply and subsequent startup,
+        // including when the input and output accept different buffer lengths.
+        devices.joined_buffer_estimate = Some((128, 0.008));
+        devices.remember_buffer(128, 0.002, &mut settings);
+        assert_eq!(devices.configured_latency_secs, 0.008);
+        assert_eq!(settings.buffer_frames, Some(128));
     }
 
     #[test]

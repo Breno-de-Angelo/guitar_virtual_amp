@@ -5,6 +5,16 @@ use super::*;
 use crate::frontend::ui::onboarding::{ChainAction, ProbeAction, SetupFrame, SetupOutput};
 
 impl AudioApp {
+    /// Real launchers show the UI immediately. Enumerating, negotiating and
+    /// starting the saved/default devices happen on the device manager's workers.
+    /// `new` remains the explicitly supplied (including offline) audio path.
+    pub fn new_live(settings: AppSettings) -> Self {
+        let (audio_tx, audio_rx) = crossbeam::channel::bounded(VISUALIZER_CHANNEL_SAMPLES);
+        let mut app = Self::new(audio_rx, AudioSetup::without_audio(audio_tx), settings);
+        app.devices.connect_after_discovery(&app.pedal_chain);
+        app
+    }
+
     pub(super) fn update_with_setup_saves(&mut self, ctx: &egui::Context) {
         if let Some(result) = self.onboarding.writer.poll() {
             self.onboarding.save_error = result.err().map(|e| {
