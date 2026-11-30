@@ -24,19 +24,8 @@ pub trait Pedal: Send {
     /// Attempts to apply `description`'s params to this pedal in place,
     /// preserving internal DSP state (delay lines, loop buffers, LFO phase,
     /// etc.) instead of the caller reconstructing the pedal from scratch.
-    /// Returns `true` if applied, `false` to tell the caller to fall back to
-    /// full reconstruction (the default, and today's behavior for every
-    /// pedal except `Looper`).
-    ///
-    /// This exists because `PedalChain` used to be rebuilt wholesale from
-    /// `Vec<PedalInstance>` on *every* chain edit -- including edits to a
-    /// pedal's own transport/parameters, not just other pedals in the chain.
-    /// For most pedals a fresh instance is harmless (a knob tweak
-    /// legitimately restarting an LFO phase or clearing a delay tail isn't
-    /// noticeable), but for `Looper` it was a correctness bug: clicking
-    /// "Play" right after "Record" sent an updated chain description, which
-    /// rebuilt the `Looper` from scratch and silently threw away the just-
-    /// recorded buffer before a single loop iteration ever played back.
+    /// Called for changed parameters of the same kind of pedal. Return `false`
+    /// if they require a fresh instance (for example, a different cabinet IR).
     fn update_in_place(&mut self, _description: &PedalDescription) -> bool {
         false
     }
@@ -46,13 +35,11 @@ pub struct PedalChain {
     pedals: Vec<PedalEntry>,
 }
 
-/// One live pedal in the chain: whether it's bypassed, the discriminant of
-/// the `PedalDescription` variant it was built from (used by
-/// `apply_description` to detect a pedal-type change without needing
-/// downcasting/`Any`), and the pedal instance itself.
+/// Keep the last description so an edit to another slot doesn't touch this
+/// pedal's DSP state. Bypass is separate: it can change without a rebuild.
 struct PedalEntry {
     enabled: bool,
-    kind: std::mem::Discriminant<PedalDescription>,
+    description: PedalDescription,
     pedal: Box<dyn Pedal>,
 }
 
@@ -73,20 +60,15 @@ impl PedalChain {
                 .into_iter()
                 .map(|instance| PedalEntry {
                     enabled: instance.enabled,
-                    kind: std::mem::discriminant(&instance.description),
-                    pedal: Self::build_pedal(instance.description),
+                    pedal: Self::build_pedal(instance.description.clone()),
+                    description: instance.description,
                 })
                 .collect(),
         }
     }
 
-    /// Applies an updated chain description to an already-running chain,
-    /// preferring in-place updates (see `Pedal::update_in_place`) over
-    /// reconstruction so pedals with meaningful session state (the `Looper`)
-    /// survive edits to *other* pedals in the chain, or to their own
-    /// transport/parameters. Falls back to a full rebuild (`from_description`)
-    /// if the chain's length changed (a pedal was added/removed/reordered),
-    /// since positions no longer line up 1:1 with the previous chain.
+    /// Apply a full chain snapshot, touching only changed slots. A length
+    /// change still rebuilds the chain: slots are positional, not stable IDs.
     pub fn apply_description(&mut self, description: Vec<PedalInstance>) {
         if description.len() != self.pedals.len() {
             *self = Self::from_description(description);
@@ -95,13 +77,16 @@ impl PedalChain {
 
         for (entry, instance) in self.pedals.iter_mut().zip(description) {
             entry.enabled = instance.enabled;
-            let new_kind = std::mem::discriminant(&instance.description);
-            let updated_in_place =
-                new_kind == entry.kind && entry.pedal.update_in_place(&instance.description);
-            if !updated_in_place {
-                entry.kind = new_kind;
-                entry.pedal = Self::build_pedal(instance.description);
+            let next = instance.description;
+            if entry.description == next {
+                continue;
             }
+            if std::mem::discriminant(&entry.description) != std::mem::discriminant(&next)
+                || !entry.pedal.update_in_place(&next)
+            {
+                entry.pedal = Self::build_pedal(next.clone());
+            }
+            entry.description = next;
         }
     }
 
@@ -325,6 +310,61 @@ mod tests {
         // isn't silence (i.e. the buffer wasn't wiped).
         let played_back: Vec<i16> = recorded.iter().map(|_| chain.process_sample(0)).collect();
         assert!(played_back.iter().any(|&s| s != 0));
+    }
+
+    #[test]
+    fn expression_on_another_slot_preserves_the_entire_reverb_tail() {
+        let mut description = vec![
+            PedalInstance::new(PedalDescription::Reverb(crate::shared::pedals::ReverbParams {
+                mix: 1.0,
+                ..Default::default()
+            })),
+            PedalInstance::new(PedalDescription::Amp(AmpParams::default())),
+        ];
+        // Editing a bypassed amp cannot change the reference sound.
+        description[1].enabled = false;
+        let mut reference = PedalChain::from_description(description.clone());
+        let mut live = PedalChain::from_description(description.clone());
+        let mut audio = vec![0; 8192];
+        audio[0] = 16_000;
+        let mut expected = audio.clone();
+        reference.process_block(&mut expected);
+        for (n, block) in audio.chunks_mut(256).enumerate() {
+            let PedalDescription::Amp(amp) = &mut description[1].description else {
+                unreachable!()
+            };
+            amp.gain = 1.0 + n as f32 / 8.0;
+            live.apply_description(description.clone());
+            live.process_block(block);
+        }
+        // All comb delays exceed a block: rebuilding on every CC used to
+        // silence this entire tail. It must now match the untouched chain.
+        assert!(expected[256..].iter().any(|&sample| sample != 0));
+        assert_eq!(audio, expected);
+    }
+
+    #[test]
+    fn repeated_looper_snapshots_and_bypass_do_not_restart_playback() {
+        let mut slot = PedalInstance::new(PedalDescription::Looper(LooperParams {
+            max_loop_seconds: 1.0,
+            command: LooperCommand::Record,
+        }));
+        let mut chain = PedalChain::from_description(vec![slot.clone()]);
+        chain.process_block(&mut [100, 200, 300]);
+        let PedalDescription::Looper(looper) = &mut slot.description else {
+            unreachable!()
+        };
+        looper.command = LooperCommand::Play;
+        chain.apply_description(vec![slot.clone()]);
+        assert_eq!(chain.process_sample(0), 100);
+        slot.enabled = false;
+        chain.apply_description(vec![slot.clone()]);
+        assert_eq!(chain.process_sample(1234), 1234);
+        slot.enabled = true;
+        chain.apply_description(vec![slot.clone()]);
+        assert_eq!(chain.process_sample(0), 200);
+        chain.apply_description(vec![slot]);
+        assert_eq!(chain.process_sample(0), 300);
     }
 
     /// The output callback processes blocks; it must sound exactly like the

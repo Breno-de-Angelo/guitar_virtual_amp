@@ -1,6 +1,9 @@
 use crate::{
     backend::{pedals::pedal::Pedal, ring_buffer::RingBuffer},
-    shared::{config::GLOBAL_CONFIG, pedals::DelayParams},
+    shared::{
+        config::GLOBAL_CONFIG,
+        pedals::{DelayParams, PedalDescription},
+    },
 };
 
 pub struct Delay {
@@ -11,21 +14,33 @@ pub struct Delay {
 }
 
 impl Delay {
-    pub fn new(params: DelayParams) -> Self {
-        let delay_samples = ((params.delay_ms / 1000.0) * GLOBAL_CONFIG.sample_rate)
+    fn samples_for(delay_ms: f32) -> usize {
+        ((delay_ms / 1000.0) * GLOBAL_CONFIG.sample_rate)
             .round()
-            .max(1.0) as usize;
+            .max(1.0) as usize
+    }
 
+    pub fn new(params: DelayParams) -> Self {
         Self {
             buffer: RingBuffer::new(65536),
+            delay_samples: Self::samples_for(params.delay_ms),
             params,
-            delay_samples,
             last_feedback: 0.0,
         }
     }
 }
 
 impl Pedal for Delay {
+    fn update_in_place(&mut self, description: &PedalDescription) -> bool {
+        let PedalDescription::Delay(params) = description else {
+            return false;
+        };
+        // Move the read taps, not the recorded audio or the feedback filter.
+        self.delay_samples = Self::samples_for(params.delay_ms);
+        self.params = *params;
+        true
+    }
+
     fn apply_effect(&mut self, input: i16) -> i16 {
         let input_f = input as f32;
 
@@ -54,5 +69,47 @@ impl Pedal for Delay {
         let out_f = input_f * dry + delayed_sum * wet;
 
         out_f.clamp(-32768.0, 32767.0) as i16
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retiming_a_pending_echo_keeps_the_audio_and_feedback_history() {
+        let params = DelayParams {
+            delay_ms: 10.0,
+            taps: 1,
+            gain: 1.0,
+            mix: 1.0,
+            feedback: 0.5,
+            damping: 0.5,
+        };
+        let mut delay = Delay::new(params);
+        assert_eq!(delay.apply_effect(12_000), 0);
+        let retimed = DelayParams {
+            delay_ms: 5.0,
+            gain: 0.5,
+            ..params
+        };
+        let span = (0.005 * GLOBAL_CONFIG.sample_rate).round() as usize;
+        for _ in 1..span {
+            assert_eq!(delay.apply_effect(0), 0);
+        }
+        assert!(delay.update_in_place(&PedalDescription::Delay(retimed)));
+        assert_eq!(delay.apply_effect(0), 6000);
+        // Stop feeding new echoes back, but let the damping filter ring out.
+        let tail = DelayParams {
+            feedback: 0.0,
+            gain: 1.0,
+            ..retimed
+        };
+        assert!(delay.update_in_place(&PedalDescription::Delay(tail)));
+        for _ in 1..span {
+            assert_eq!(delay.apply_effect(0), 0);
+        }
+        assert_eq!(delay.apply_effect(0), 1500);
+        assert_eq!(delay.apply_effect(0), 750);
     }
 }

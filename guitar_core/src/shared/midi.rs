@@ -2,6 +2,8 @@
 //! The connection itself is `backend::midi` (desktop only); this module is
 //! the persisted data and the message parsing, shared by every platform.
 
+pub mod knob;
+
 use serde::{Deserialize, Serialize};
 
 use crate::shared::i18n::tr;

@@ -2,7 +2,7 @@ use std::collections::VecDeque;
 
 use crate::{
     backend::{dsp::convolution::PartitionedConvolver, pedals::pedal::Pedal},
-    shared::pedals::CabinetParams,
+    shared::pedals::{CabinetParams, PedalDescription},
 };
 
 /// FFT partition size used by the `PartitionedConvolver`. Bounds this pedal's
@@ -20,7 +20,10 @@ fn load_ir_mono(path: &str) -> Option<Vec<f32>> {
     let channels = spec.channels.max(1) as usize;
 
     let samples: Vec<f32> = match spec.sample_format {
-        hound::SampleFormat::Float => reader.into_samples::<f32>().filter_map(Result::ok).collect(),
+        hound::SampleFormat::Float => reader
+            .into_samples::<f32>()
+            .filter_map(Result::ok)
+            .collect(),
         hound::SampleFormat::Int => {
             let max = (1i64 << (spec.bits_per_sample - 1)) as f32;
             reader
@@ -55,6 +58,7 @@ fn load_ir_mono(path: &str) -> Option<Vec<f32>> {
 /// time-critical modulation effect), but worth flagging given this project's
 /// overall latency-consciousness (see `capture.rs`'s own doc comments).
 pub struct Cabinet {
+    ir_path: Option<String>,
     convolver: Option<PartitionedConvolver>,
     mix: f32,
     input_buffer: Vec<f32>,
@@ -70,6 +74,7 @@ impl Cabinet {
             .map(|ir| PartitionedConvolver::new(&ir, BLOCK_SIZE));
 
         Self {
+            ir_path: params.ir_path,
             convolver,
             mix: params.mix,
             input_buffer: Vec::with_capacity(BLOCK_SIZE),
@@ -79,6 +84,19 @@ impl Cabinet {
 }
 
 impl Pedal for Cabinet {
+    fn update_in_place(&mut self, description: &PedalDescription) -> bool {
+        let PedalDescription::Cabinet(params) = description else {
+            return false;
+        };
+        if params.ir_path != self.ir_path {
+            return false;
+        }
+        // The mix is applied at the next convolution block, with the same IR,
+        // partial input block, pending output and overlap tail.
+        self.mix = params.mix;
+        true
+    }
+
     fn apply_effect(&mut self, input: i16) -> i16 {
         // No IR loaded: pass the signal through unchanged rather than silencing it.
         let Some(convolver) = &mut self.convolver else {
@@ -105,6 +123,42 @@ impl Pedal for Cabinet {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mix_change_keeps_the_loaded_ir_and_pending_impulse() {
+        let path = std::env::temp_dir().join(format!("gva-cabinet-mix-{}.wav", std::process::id()));
+        let mut writer = hound::WavWriter::new(
+            std::fs::File::create_new(&path).unwrap(),
+            hound::WavSpec {
+                channels: 1,
+                sample_rate: 48_000,
+                bits_per_sample: 32,
+                sample_format: hound::SampleFormat::Float,
+            },
+        )
+        .unwrap();
+        writer.write_sample(0.5f32).unwrap();
+        writer.finalize().unwrap();
+
+        let params = CabinetParams {
+            ir_path: Some(path.display().to_string()),
+            ..Default::default()
+        };
+        let mut cabinet = Cabinet::new(params.clone());
+        // A rebuild / second disk read now cannot reproduce the echo.
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(cabinet.apply_effect(16_000), 0);
+        let blended = CabinetParams { mix: 0.5, ..params };
+        assert!(cabinet.update_in_place(&PedalDescription::Cabinet(blended)));
+        for _ in 1..BLOCK_SIZE - 1 {
+            assert_eq!(cabinet.apply_effect(0), 0);
+        }
+        // Dry 16000, wet 8000, even though the file is gone and the impulse
+        // arrived BEFORE the update.
+        assert!((cabinet.apply_effect(0) - 12_000).abs() <= 1);
+        // Clearing / switching IRs still requests a fresh instance.
+        assert!(!cabinet.update_in_place(&PedalDescription::Cabinet(CabinetParams::default())));
+    }
 
     #[test]
     fn bypasses_input_unchanged_when_no_ir_loaded() {
