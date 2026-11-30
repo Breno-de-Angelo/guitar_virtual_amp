@@ -3,6 +3,7 @@
 //! the persisted data and the message parsing, shared by every platform.
 
 pub mod knob;
+pub mod wire;
 
 use serde::{Deserialize, Serialize};
 

@@ -138,7 +138,7 @@ fn level_row(
 pub struct SettingsPage {
     /// The action waiting for a MIDI message to bind ("MIDI learn").
     pub learning: Option<MidiAction>,
-    ports: Option<Result<Vec<String>, String>>,
+    pub last_input: Option<(crate::shared::midi::MidiTrigger, u8)>,
     recordings: Option<Vec<Recording>>,
     /// The section the index was clicked for: scrolled to when it's drawn.
     jump_to: Option<Section>,
@@ -432,30 +432,28 @@ impl SettingsPage {
     ) -> bool {
         let palette = Palette::of(ui.ctx());
         let mut changed = false;
-        if self.ports.is_none() {
-            self.ports = Some(MidiInputManager::list_ports());
+        if let Some((trigger, value)) = self.last_input {
+            ui.label(trf!("Last control: {} = {value}", "Último controle: {} = {value}", trigger.label()));
         }
         ui.horizontal_wrapped(|ui| {
             ui.label(tr("Input port:", "Porta de entrada:"));
             // What's left of the row after the refresh button: a combo box
             // doesn't wrap.
             let combo_width = (ui.available_size_before_wrap().x - 60.0).clamp(120.0, 260.0);
-            let current = midi.port().unwrap_or(tr("(none)", "(nenhuma)")).to_string();
+            let current = settings.ui.midi.input_port.as_deref().unwrap_or(tr("(none)", "(nenhuma)")).to_string();
             let mut picked: Option<Option<String>> = None;
             egui::ComboBox::from_id_salt("midi_port").selected_text(current).width(combo_width).show_ui(ui, |ui| {
                 if ui.selectable_label(midi.port().is_none(), tr("(none)", "(nenhuma)")).clicked() {
                     picked = Some(None);
                 }
-                if let Some(Ok(ports)) = &self.ports {
-                    for port in ports {
-                        if ui.selectable_label(midi.port() == Some(port.as_str()), port).clicked() {
-                            picked = Some(Some(port.clone()));
-                        }
+                for port in midi.ports() {
+                    if ui.selectable_label(settings.ui.midi.input_port.as_ref() == Some(port), port).clicked() {
+                        picked = Some(Some(port.clone()));
                     }
                 }
             });
             if ui.button("🔄").on_hover_text(tr("Look for MIDI devices again", "Procurar dispositivos MIDI de novo")).clicked() {
-                self.ports = None;
+                midi.refresh(settings.ui.midi.input_port.as_deref(), true);
             }
             match picked {
                 Some(None) => {
@@ -470,17 +468,13 @@ impl SettingsPage {
                 _ => {}
             }
         });
-        match &self.ports {
-            Some(Err(e)) => {
-                ui.colored_label(palette.warn, trf!("MIDI unavailable: {e}", "MIDI indisponível: {e}"));
-            }
-            Some(Ok(ports)) if ports.is_empty() => {
-                ui.label(RichText::new(tr(
-                    "No MIDI inputs found. Plug in a controller and press 🔄.",
-                    "Nenhuma entrada MIDI encontrada. Conecte um controlador e clique em 🔄.",
-                )).color(palette.text_dim));
-            }
-            _ => {}
+        if let Some(e) = midi.scan_error() {
+            ui.colored_label(palette.warn, trf!("MIDI unavailable: {e}", "MIDI indisponível: {e}"));
+        } else if midi.ports().is_empty() {
+            ui.label(RichText::new(tr(
+                "Plug in a MIDI controller. The input list refreshes automatically.",
+                "Conecte um controlador MIDI. A lista de entradas é atualizada automaticamente.",
+            )).color(palette.text_dim));
         }
         if let Some(error) = midi.error() {
             ui.colored_label(palette.danger, error);

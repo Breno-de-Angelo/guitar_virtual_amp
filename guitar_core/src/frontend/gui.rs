@@ -1137,8 +1137,14 @@ impl eframe::App for AudioApp {
         }
 
         let mut chain_changed = false;
-        for (trigger, value) in self.midi.poll() {
-            chain_changed |= self.handle_midi(trigger, value);
+        if self.page == Page::Settings || self.settings.ui.midi.input_port.is_some() {
+            self.midi.refresh(self.settings.ui.midi.input_port.as_deref(), false);
+        }
+        for (_, event) in self.midi.poll() {
+            if let crate::shared::midi::wire::MidiEvent::Input(trigger, value) = event {
+                self.settings_page.last_input = Some((trigger, value));
+                chain_changed |= self.handle_midi(trigger, value);
+            }
         }
         chain_changed |= self.handle_shortcuts(ctx);
         chain_changed |= self.handle_dropped_files(ctx);
