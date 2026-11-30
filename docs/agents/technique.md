@@ -149,8 +149,37 @@ for lang in en pt; do
 done
 ```
 
+## Follow-up: retry the actual mistake (20:06 BRT)
+
+**Retry [technique] · bar N** starts a new attempt at the latest unresolved expressive note. Unlike the pre-existing hardest-bar loop (whole bars with at least two judged notes), this works for a single miss and does not install or change a loop. It preserves earlier statistics, starts playback if paused, uses the existing speed and count-in, and gives up to 0.5 **score** seconds of lead-in. The source is the exact played occurrence, not the nearest copy of the written bar. A ghost includes its reference attack and a hammer/pull or linked slide needs its target. If an existing loop cuts off that evidence, the control is disabled with an explanation; it never escapes a player's loop.
+
+`6a76c61`: session-only unresolved misses, one entry per occurrence, ordered by attempt. A successful retry removes that specific entry and reveals the next most recent unresolved miss. An unrelated success leaves the suggestion available. Reset discards suggestions. The action clears only the old sample/score anchors to prevent a manual rewind being treated as a musical loop wrap. No change to the grading thresholds, audio thread, persisted settings, or timing agent's `practice.rs`. The control offers one pending miss at a time; it is not a saved exercise playlist.
+
+**Measurement:** run the original bend and vibrato studies through `OfflineOutput`/`AudioApp`, with Blues Crunch audible and the analyzer post-pedals. Both start at **1/2**: the second note, at 1.5 s, was wrong. The real localized button is clicked once; the synth/recording clock seeks, and the real practice session receives the corrected second note. Eight cases started paused and eight during playback. Theme/locale/layout repetitions test the UI action and clock, not 16 independent guitar performances.
+
+| Observed outcome | Bend | Vibrato |
+|---|---:|---:|
+| One click started the retry at the expected **1.000 s** | 8/8 | 8/8 |
+| Maximum seek error (offline clock, 48 kHz samples) | 0 | 0 |
+| After correct replay: **2/3**, both frets green, resolved button gone | 8/8 | 8/8 |
+
+Before: no technique-specific retry action. Tests additionally cover the same written note on two repeat passes, eight successive misses without list growth, an unrelated hit, reset, a ghost's preceding reference, a note linked across a barline, and clamping/refusing a retry at a loop boundary. `retry-full.log`: **447 passed, 0 failed, 18 ignored** in the release workspace core suite (9.39 s); desktop release and snapshot builds passed. Physical devices and user learning outcomes were not measured.
+
+```sh
+export CARGO_BUILD_JOBS=6 CARGO_TARGET_DIR="$PWD/target"
+RUST_TEST_THREADS=4 cargo test --release --locked --offline --workspace --exclude guitar_android
+cargo build --release --locked --offline --manifest-path tools/ui_snapshots/Cargo.toml
+for study in technique_dry technique_vibrato; do
+  for lang in en pt; do
+    GVA_SNAPSHOT_LANG="$lang" "$CARGO_TARGET_DIR/release/ui_snapshots" "$HOME/gva_agents/technique-out/shots-retry/$study" "$study"
+  done
+done
+```
+
+`~/gva_agents/technique-out/retry-visual.log` has each observed clock value and count. The 32 before/after PNGs and two visually inspected contact sheets are in `~/gva_agents/technique-out/shots-retry/{technique_dry,technique_vibrato}/` (EN/PT × wide/phone × dark/light). Extend the promo clip: click **Retry** on the red fret; show the player correcting it and the total changing to 2/3, not a rewritten 2/2.
+
 ## Release / next steps
 
-- Suggested CHANGELOG: *Tabs practice can optionally check bends and releases, slides, vibrato, harmonics, dead and ghost notes, and legato. Hear and record the pedalboard while the coach grades the clean guitar. See fret badges, a technique score, bend timing/height and vibrato rate/depth with a playing cue.*
+- Suggested CHANGELOG: *Tabs practice can optionally check bends and releases, slides, vibrato, harmonics, dead and ghost notes, and legato. Hear and record the pedalboard while the coach grades the clean guitar. See fret badges, a technique score, bend timing/height and vibrato rate/depth with a playing cue. Retry a missed gesture in one click without resetting your score.*
 - ROADMAP: single-note articulation practice implemented; human DI/player validation, more effects/noise conditions and polyphonic technique attribution remain open. Keep this panel frozen across revisions and use a different development set for future tuning.
 - Promo scene: use the generated **Two Bends** study; show the first full bend reaching the target, play the second fret without bending, then pause on the green check/red cross, 1/2 score and measured shortfall. Repeat in PT with `Avaliar técnicas`.
