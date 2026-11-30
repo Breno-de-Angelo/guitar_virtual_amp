@@ -322,7 +322,7 @@ impl AudioApp {
             tuner: TunerPanel::new(),
             analyzer: AnalyzerPage::new(),
             pedalboard: PedalboardPage::default(),
-            settings_page: SettingsPage::default(),
+            settings_page: SettingsPage::new(setup.song_player.clone()),
             tab_panel: TabPlayerPanel::new(setup.song_player.clone(), &settings),
             spotify_panel: SpotifyPanel::new(),
             page: settings
@@ -481,8 +481,8 @@ impl AudioApp {
         if self.recorder.is_recording() {
             match self.recorder.stop() {
                 Some(Ok(path)) => {
-                    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                    self.toast(trf!("Recording saved: {name}", "Gravação salva: {name}"), false);
+                    let name = path.strip_prefix(recordings_dir().unwrap_or_default()).unwrap_or(&path).display();
+                    self.toast(trf!("Saved {name} · Settings > Recordings", "Gravação salva: {name} · Ajustes > Gravações"), false);
                 }
                 Some(Err(e)) => self.toast(trf!("Recording failed: {e}", "Falha na gravação: {e}"), true),
                 None => {}
@@ -490,7 +490,11 @@ impl AudioApp {
             self.settings_page.invalidate_recordings();
             return;
         }
-        if !self.devices.audio_running() {
+        if self.settings_page.recordings.busy() {
+            self.toast(tr("Wait for the take library to finish before recording.", "Aguarde a tarefa da biblioteca terminar antes de gravar."), true);
+            return;
+        }
+        if !self.devices.status().is_running() {
             self.toast(tr("Audio isn't running: nothing to record", "O áudio está parado: não há o que gravar"), true);
             return;
         }
@@ -499,6 +503,7 @@ impl AudioApp {
             return;
         };
         let source = if self.settings.ui.record_mix { RecordSource::Mix } else { RecordSource::Guitar };
+        self.settings_page.recordings.stop_preview(); // don't print a pending library audition into the mix
         match self.recorder.start(&dir, source, self.devices.output_rate()) {
             Ok(_) => self.toast(tr("Recording… (Ctrl+R or ⏹ to stop)", "Gravando… (Ctrl+R ou ⏹ para parar)"), false),
             Err(e) => self.toast(e, true),
@@ -806,13 +811,19 @@ impl AudioApp {
             Some(secs) => RichText::new(format!("⏹ {}:{:02}", secs as u64 / 60, secs as u64 % 60)).color(palette.danger),
             None => RichText::new("⏺"),
         };
-        let source = if self.settings.ui.record_mix { tr("everything you hear", "tudo o que você ouve") } else { tr("the guitar only", "só a guitarra") };
+        let source = if self.settings.ui.record_mix {
+            tr("Mix: one WAV with guitar, click and song.", "Mix: um WAV com guitarra, clique e música.")
+        } else {
+            tr("Guitar: DI + processed tracks, without click or song.", "Guitarra: faixas DI + processada, sem clique nem música.")
+        };
+        let action = if self.recorder.is_recording() { tr("Stop recording", "Parar gravação") } else { tr("Record", "Gravar") };
         let rec = ui
             .add(egui::Button::new(rec_text).selected(self.recorder.is_recording()))
             .on_hover_text(trf!(
-                "Record {source} to a WAV file (Ctrl+R). Right-click for options.",
-                "Gravar {source} num arquivo WAV (Ctrl+R). Clique com o botão direito para opções."
+                "{action} (Ctrl+R). {source}\nRight-click for the take library and source.",
+                "{action} (Ctrl+R). {source}\nClique com o botão direito para ver a biblioteca e a fonte."
             ));
+        rec.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, true, self.recorder.is_recording(), action));
         if rec.clicked() {
             self.toggle_recording();
         }
@@ -821,16 +832,21 @@ impl AudioApp {
 
     /// What to record, and the recordings folder.
     fn record_options(&mut self, ui: &mut egui::Ui) {
-        if ui.radio_value(&mut self.settings.ui.record_mix, false, tr("Record the guitar only", "Gravar só a guitarra")).changed()
-            || ui.radio_value(&mut self.settings.ui.record_mix, true, tr("Record everything (guitar, click, song)", "Gravar tudo (guitarra, clique, música)")).changed()
-        {
-            save_settings(&self.settings);
+        ui.add_enabled_ui(!self.recorder.is_recording(), |ui| {
+            let guitar = ui.radio_value(&mut self.settings.ui.record_mix, false, tr("Guitar: DI + processed", "Guitarra: DI + processada"));
+            let mix = ui.radio_value(&mut self.settings.ui.record_mix, true, tr("Mix: guitar, click and song", "Mix: guitarra, clique e música"));
+            if guitar.changed() || mix.changed() {
+                save_settings(&self.settings);
+            }
+        });
+        if ui.button(tr("Take library", "Biblioteca de gravações")).clicked() {
+            self.page = Page::Settings;
+            self.settings_page.show_recordings();
+            ui.close();
         }
         #[cfg(not(target_os = "android"))]
-        if let Some(dir) = recordings_dir()
-            && ui.button(tr("📂 Open recordings folder", "📂 Abrir a pasta de gravações")).clicked()
-        {
-            crate::frontend::ui::settings_page::open_folder(&dir);
+        if recordings_dir().is_some() && ui.button(tr("📂 Open recordings folder", "📂 Abrir a pasta de gravações")).clicked() {
+            self.settings_page.recordings.open_folder();
             ui.close();
         }
     }
@@ -934,6 +950,9 @@ impl AudioApp {
     /// Draws the current page. Returns whether the chain changed.
     fn central(&mut self, ui: &mut egui::Ui) -> bool {
         let mut chain_changed = false;
+        if self.page != Page::Settings {
+            self.settings_page.recordings.leave(); // revoke auditions before another page can use the player
+        }
         if self.page != Page::Tabs && self.page != Page::Spotify {
             self.page_title(ui);
         }
@@ -1048,6 +1067,7 @@ impl AudioApp {
                     &mut self.midi,
                     &self.latency_probe,
                     muted,
+                    self.recorder.is_recording(),
                 );
                 if out.levels_changed {
                     self.apply_levels();
@@ -1102,6 +1122,12 @@ impl eframe::App for AudioApp {
         self.received_total += fresh.len() as u64;
         self.latency_probe.feed(&fresh, &self.controls);
         self.devices.poll();
+        if let Some(result) = self.settings_page.recordings.poll_work() {
+            match result {
+                Ok(message) => self.toast(message, false),
+                Err(error) => self.toast(error, true),
+            }
+        }
 
         // Pages may turn the dry tap on through the settings (the guitar
         // calibration records the guitar before the pedals).
@@ -1165,7 +1191,7 @@ impl eframe::App for AudioApp {
                         } else {
                             ui.colored_label(palette.danger, format!("⚠ {error}"));
                         }
-                        if ui.button(tr("Retry", "Tentar de novo")).clicked() {
+                        if ui.add_enabled(!self.recorder.is_recording(), egui::Button::new(tr("Retry", "Tentar de novo"))).clicked() {
                             self.devices.retry(&self.pedal_chain);
                         }
                         let settings = if narrow { tr("Settings", "Ajustes") } else { tr("Audio settings", "Ajustes de áudio") };

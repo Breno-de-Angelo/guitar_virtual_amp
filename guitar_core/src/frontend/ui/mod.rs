@@ -6,6 +6,7 @@ pub mod notation;
 pub mod pedalboard;
 pub mod pedals;
 pub mod presets;
+mod recording_library;
 pub mod settings_page;
 pub mod soundfont;
 pub mod spotify;
