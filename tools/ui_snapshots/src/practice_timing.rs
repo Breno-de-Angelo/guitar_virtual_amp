@@ -130,13 +130,16 @@ fn shot(dir: &Path, tab: &Path, name: &str, size: Vec2, theme: ThemePref) {
     }
     assert!(player.status().playing(), "tab transport did not start");
     assert!(controls.analysis_dry(), "practice should be hearing the actual dry tap");
-    for block in di.chunks(BLOCK) {
-        for &sample in block {
-            input.try_send((sample.clamp(-1.0, 1.0) * i16::MAX as f32) as i16).expect("offline input dropped a sample");
+    let mut play_input = |h: &mut Harness<'_, AudioApp>, di: &[f32]| {
+        for block in di.chunks(BLOCK) {
+            for &sample in block {
+                input.try_send((sample.clamp(-1.0, 1.0) * i16::MAX as f32) as i16).expect("offline input dropped a sample");
+            }
+            output.render(block.len());
+            h.step();
         }
-        output.render(block.len());
-        h.step();
-    }
+    };
+    play_input(&mut h, &di);
     assert_eq!(player.status().loop_passes(), 1, "expected one complete loop");
     h.get_by_label("⏹").click_accesskit();
     h.run_steps(2);
@@ -173,6 +176,17 @@ fn shot(dir: &Path, tab: &Path, name: &str, size: Vec2, theme: ThemePref) {
     h.get_by_label_contains(tr("Last 5 of 5 attempts", "Últimas 5 de 5 tentativas")).scroll_to_me();
     h.run_steps(4);
     super::save(&mut h, dir, &format!("{name}_history"));
+
+    if name == "practice_timing_dark" {
+        // Quitting during playback (without pausing) must keep the judged
+        // part of the second take, not duplicate or lose the first one.
+        player.play();
+        play_input(&mut h, &di[..rate as usize]);
+        assert!(player.status().playing());
+        eframe::App::on_exit(h.state_mut(), None);
+        let saved = guitar_core::shared::settings::load_settings();
+        assert_eq!(saved.practice_log[&tab.display().to_string()].runs, 2);
+    }
 }
 
 pub(super) fn shots(dir: &Path, scratch: &Path, filter: &str) {
