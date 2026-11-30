@@ -188,6 +188,20 @@ fn shot(dir: &Path, tab: &Path, name: &str, size: Vec2, theme: ThemePref) {
     h.run_steps(4);
     super::save(&mut h, dir, &format!("{name}_history"));
 
+    if strict {
+        h.get_by_label(tr("Timing misses only", "Só erros de tempo")).click_accesskit();
+        h.run_steps(3);
+        h.get_by_label_contains(tr("Showing 3 of 3 timing misses", "Mostrando 3 de 3 erros de tempo")).scroll_to_me();
+        h.run_steps(3);
+        assert!(h.query_by_label_contains(tr("(pitch): miss", "(altura): erro")).is_none(), "an unheard pick is not a measured timing miss");
+        assert_eq!(h.query_all_by_label_contains(tr(" · outside ±40 ms", " · fora de ±40 ms")).count(), 3);
+        assert_eq!(h.query_all_by_label_contains(tr(" · voice 1 · ", " · voz 1 · ")).count(), 3);
+        h.get_by_label(run_header); // Filtering details never changes the 1/5 score.
+        super::save(&mut h, dir, &format!("{name}_misses"));
+        h.get_by_label(tr("Timing misses only", "Só erros de tempo")).click_accesskit();
+        h.run_steps(3);
+        h.get_by_label_contains(tr("Last 5 of 5 attempts", "Últimas 5 de 5 tentativas"));
+    }
     if name == "practice_timing_dark" {
         // Quitting during playback (without pausing) must keep the judged
         // part of the second take, not duplicate or lose the first one.

@@ -210,6 +210,10 @@ pub(super) fn history(ui: &mut Ui, path: &Path, track: usize, name: &str, histor
     retry
 }
 
+fn review_rows(take: &TimingTake, timing_misses_only: bool) -> impl Iterator<Item = &NoteAttempt> {
+    take.attempts.iter().rev().filter(move |a| !timing_misses_only || a.outside_tolerance_ms.is_some())
+}
+
 fn attempt_pages(ui: &mut Ui, take: &TimingTake) {
     let kept = take.attempts.len();
     if kept == 0 {
@@ -218,10 +222,29 @@ fn attempt_pages(ui: &mut Ui, take: &TimingTake) {
         return;
     }
     let total = take.summary.judged;
-    ui.label(trf!("Last {kept} of {total} attempts, newest first:", "Últimas {kept} de {total} tentativas, da mais recente para a mais antiga:"));
-    let pages = kept.div_ceil(ATTEMPTS_PER_PAGE);
+    let filter_id = ui.make_persistent_id("timing_misses_only");
     let id = ui.make_persistent_id("attempt_page");
-    let mut page = ui.data(|d| d.get_temp::<usize>(id)).unwrap_or(0).min(pages.saturating_sub(1));
+    let mut only_misses = take.summary.timing_misses > 0 && ui.data(|d| d.get_temp::<bool>(filter_id)).unwrap_or(false);
+    let mut page = ui.data(|d| d.get_temp::<usize>(id)).unwrap_or(0);
+    if take.summary.timing_misses > 0 && ui.checkbox(&mut only_misses, tr("Timing misses only", "Só erros de tempo")).changed() {
+        page = 0;
+        ui.data_mut(|d| { d.insert_temp(filter_id, only_misses); d.insert_temp(id, page); });
+    }
+    // Keep the default view allocation-free. Only filter retained rows in
+    // an explicitly opened review; a run's all-time count can be larger.
+    let rows = || review_rows(take, only_misses);
+    let visible = if only_misses {
+        let timed = take.summary.timing_misses;
+        let count = if kept as u64 == total { timed as usize } else { rows().count() };
+        ui.label(trf!("Showing {count} of {timed} timing misses, newest first:", "Mostrando {count} de {timed} erros de tempo, dos mais recentes aos mais antigos:"));
+        if count == 0 { ui.weak(tr("Those details have aged out of history.", "Esses detalhes já saíram do histórico.")); }
+        count
+    } else {
+        ui.label(trf!("Last {kept} of {total} attempts, newest first:", "Últimas {kept} de {total} tentativas, da mais recente para a mais antiga:"));
+        kept
+    };
+    let pages = visible.div_ceil(ATTEMPTS_PER_PAGE);
+    page = page.min(pages.saturating_sub(1));
     if pages > 1 {
         ui.horizontal_wrapped(|ui| {
             if ui.add_enabled(page > 0, egui::Button::new(tr("Newer", "Mais recentes"))).clicked() {
@@ -234,7 +257,7 @@ fn attempt_pages(ui: &mut Ui, take: &TimingTake) {
         });
         ui.data_mut(|d| d.insert_temp(id, page));
     }
-    for attempt in take.attempts.iter().rev().skip(page * ATTEMPTS_PER_PAGE).take(ATTEMPTS_PER_PAGE) {
+    for attempt in rows().skip(page * ATTEMPTS_PER_PAGE).take(ATTEMPTS_PER_PAGE) {
         ui.label(attempt_text(attempt));
     }
 }
