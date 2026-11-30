@@ -7,6 +7,8 @@ What changed in each release of Guitar Virtual Amp, newest first. The format fol
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-11-29
+
 First packaged release.
 
 ### Added
@@ -23,3 +25,6 @@ First packaged release.
 
 ### Changed
 - The Windows release build no longer opens a console window behind the app.
+
+[Unreleased]: https://github.com/Breno-de-Angelo/guitar_virtual_amp/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/Breno-de-Angelo/guitar_virtual_amp/releases/tag/v0.1.0
