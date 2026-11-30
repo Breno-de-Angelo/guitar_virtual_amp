@@ -12,9 +12,11 @@
 
 use rustfft::{FftPlanner, num_complex::Complex32};
 
-/// Analysis resolutions: (FFT size, hop, lowest band edge in Hz, bands).
+/// (FFT size, hop, lowest band edge in Hz, bands), finest frequency resolution first.
 const RESOLUTIONS: [(usize, usize, f32, usize); 2] = [(2048, 512, 60.0, 40), (512, 128, 250.0, 20)];
 const HIGHEST_HZ: f32 = 16_000.0;
+/// Power offset that keeps zero-energy bands finite in dB.
+const BAND_POWER_EPS: f32 = 1e-12;
 /// Band energies below the loudest band's level minus this are floored, in
 /// the benchmark score. The search can use a higher floor
 /// ([`Target::with_floor`]) so it ignores quiet bands, where a stand-in dry
@@ -112,7 +114,7 @@ fn spectrogram(x: &[f32], fft: usize, hop: usize, bands: &Bands, floor_db: f32) 
         }
         for w in &bands.weights {
             let e: f32 = w.iter().map(|&(k, v)| power[k] * v).sum();
-            db.push(10.0 * (e + 1e-12).log10());
+            db.push(10.0 * (e + BAND_POWER_EPS).log10());
         }
     }
     let bands_n = bands.weights.len();
@@ -144,6 +146,25 @@ fn long_term(s: &Spectrogram, frames: &[usize]) -> Vec<f32> {
     let n = frames.len().max(1) as f32;
     m.iter_mut().for_each(|v| *v /= n);
     m
+}
+
+/// Level of each band's mean amplitude (not mean dB or mean power).
+fn mean_amplitude_db(s: &Spectrogram, frames: &[usize]) -> Option<Vec<f32>> {
+    let mut sums = vec![0.0; s.bands];
+    let mut peak_db = f32::NEG_INFINITY;
+    for &t in frames {
+        for (sum, &db) in sums.iter_mut().zip(s.frame(t)) {
+            *sum += 10f32.powf(db / 20.0);
+            peak_db = peak_db.max(db);
+        }
+    }
+    // No complete frames, or just the numerical offset of digital silence.
+    if peak_db <= 10.0 * BAND_POWER_EPS.log10() {
+        return None;
+    }
+    let n = frames.len() as f32;
+    sums.iter_mut().for_each(|v| *v = 20.0 * (*v / n).log10());
+    Some(sums)
 }
 
 /// `diff` centred (mean 0 dB) and capped. The overlapping triangular bands
@@ -232,6 +253,26 @@ impl Target {
 
     pub fn is_empty(&self) -> bool {
         self.len == 0
+    }
+
+    /// Final cabinet match `(eq_db, eq_hz)` for one aligned render, not a search score.
+    /// Take the target/render ratio of mean band amplitudes on the same target-active
+    /// frames of the finest FFT. Pooling before the log gives loud notes more weight
+    /// than quiet tails. Centre the difference in dB, then cap it at ±18 dB.
+    /// Without a complete shared frame or with a silent signal, return a flat EQ.
+    pub(super) fn final_match_eq(&self, render: &[f32]) -> (Vec<f32>, Vec<f32>) {
+        let r = &self.resolutions[0];
+        let spec = spectrogram(&normalized(render), r.fft, r.hop, &r.bands, self.floor_db);
+        let frames = &r.active[..r.active.partition_point(|&t| t < spec.frames)];
+        let hz = r.bands.centers.clone();
+        let (Some(target), Some(render)) = (
+            mean_amplitude_db(&r.spec, frames),
+            mean_amplitude_db(&spec, frames),
+        ) else {
+            return (vec![0.0; r.spec.bands], hz);
+        };
+        let diff: Vec<_> = target.iter().zip(render).map(|(t, r)| t - r).collect();
+        (centred_eq(&diff), hz)
     }
 
     /// Compares a render (same length and alignment as the target).
@@ -342,6 +383,101 @@ mod tests {
         let with_eq = t.compare(&y).distance;
         let plain = plain_distance(&x, &y, 48_000);
         assert!(with_eq < plain * 0.5, "{with_eq} vs {plain}");
+    }
+
+    // Two FFT-bin-centred tones at 48 kHz: 375 Hz and 6 kHz.
+    fn dyad(low: f32, high: f32) -> Vec<f32> {
+        let tau = std::f32::consts::TAU;
+        (0..2048)
+            .map(|i| {
+                low * (tau * (i % 128) as f32 / 128.0).sin()
+                    + high * (tau * (i % 8) as f32 / 8.0).sin()
+            })
+            .collect()
+    }
+
+    fn dyad_bands(hz: &[f32]) -> [usize; 2] {
+        [375.0, 6000.0].map(|f| {
+            (0..hz.len())
+                .min_by(|&i, &j| (hz[i] - f).abs().total_cmp(&(hz[j] - f).abs()))
+                .unwrap()
+        })
+    }
+
+    #[test]
+    fn final_match_averages_amplitudes_before_taking_db() {
+        // Two equally long notes, with a smooth envelope and silence between them.
+        // Only the target's second high tone changes, from amplitude 1 to 0.1.
+        let notes = |second_high| {
+            let n = 2048;
+            let mut x = vec![0.0; 6 * n];
+            for (start, high) in [(n, 1.0), (4 * n, second_high)] {
+                for (i, sample) in dyad(1.0, high).into_iter().enumerate() {
+                    let envelope = 0.5 - 0.5 * (std::f32::consts::TAU * i as f32 / n as f32).cos();
+                    x[start + i] = sample * envelope;
+                }
+            }
+            x
+        };
+        let target = Target::new(&notes(0.1), 48_000);
+        let render = notes(1.0);
+        let (eq, hz) = target.final_match_eq(&render);
+        let [lo, hi] = dyad_bands(&hz);
+        // Relative to the unchanged low tone: 20 log10((1 + 0.1) / 2) = -5.19 dB.
+        // Averaging log power instead gives (0 - 20) / 2 = -10 dB.
+        let pooled = eq[hi] - eq[lo];
+        assert!((pooled + 5.193).abs() < 0.05, "amplitude: {pooled} dB");
+        let old = target.compare(&render).eq_db;
+        let mean_log = old[hi] - old[lo];
+        assert!((mean_log + 10.0).abs() < 0.05, "mean log power: {mean_log} dB");
+    }
+
+    #[test]
+    fn final_match_finds_colour_not_level_and_caps_both_directions() {
+        let (eq, hz) = Target::new(&dyad(0.5, 1.0), 48_000).final_match_eq(&dyad(1.0, 0.5));
+        let [lo, hi] = dyad_bands(&hz);
+        // Halve the low and double the high: a +12.04 dB contrast, regardless of level.
+        assert!(eq[lo] < 0.0 && eq[hi] > 0.0);
+        assert!((eq[hi] - eq[lo] - 12.041).abs() < 0.02);
+        assert!(eq.iter().sum::<f32>().abs() < 0.001);
+        let (scaled, _) = Target::new(&dyad(0.0625, 0.125), 48_000).final_match_eq(&dyad(8.0, 4.0));
+        assert!(scaled.iter().zip(&eq).all(|(a, b)| (a - b).abs() < 0.01));
+
+        // Requested gains approach -40/+40 dB; a saved match must stop at -18/+18.
+        let (limited, _) = Target::new(&dyad(0.01, 1.0), 48_000).final_match_eq(&dyad(1.0, 0.01));
+        assert_eq!((limited[lo], limited[hi]), (-18.0, 18.0));
+        assert!(limited.iter().all(|v| v.abs() <= 18.0));
+    }
+
+    #[test]
+    fn final_match_uses_only_shared_target_active_frames() {
+        let n = 2048;
+        let mut target = vec![0.0; 8 * n];
+        let mut render = vec![0.0; 4 * n];
+        target[n] = 1.0;
+        render[n] = 1.0;
+        // A bright click during target silence, a dark one beyond the shorter render.
+        // The only shared target-active frames contain the identical first click.
+        render[3 * n..3 * n + 2].copy_from_slice(&[1.0, -1.0]);
+        target[6 * n..6 * n + 2].copy_from_slice(&[1.0, 1.0]);
+        let (eq, _) = Target::new(&target, 48_000).final_match_eq(&render);
+        assert!(eq.iter().all(|v| v.abs() < 0.001), "{eq:?}");
+    }
+
+    #[test]
+    fn final_match_is_flat_for_silence_or_less_than_one_fine_frame() {
+        let sound = dyad(1.0, 0.5);
+        let full = sound.as_slice();
+        let short = &full[..2047]; // Enough for the 512-point FFT, not the final match.
+        let silent = &[0.0; 2048][..];
+        for (target, render) in [
+            (full, silent), (silent, full), (short, full), (full, short), (&[][..], &[][..]),
+        ] {
+            let (eq, hz) = Target::new(target, 48_000).final_match_eq(render);
+            assert_eq!(eq, vec![0.0; 40]);
+            assert_eq!(hz.len(), eq.len());
+            assert!(hz.windows(2).all(|w| w[0] < w[1]));
+        }
     }
 
     #[test]

@@ -352,14 +352,21 @@ pub fn estimate(target: &[f32], dry: &[f32], opts: &Options) -> Estimate {
         }
     }
     let (settings, _) = best.expect("three voicings searched");
-    let c = compare(&goal, settings.pedals(), dry, settings.level());
+    let pedals = settings.pedals();
+    let render = render_at(pedals.clone(), dry, settings.level());
+    let distance = goal.compare(&render).distance;
+    // A mean in dB is useful for comparing aligned frames during search, but
+    // overweights quiet harmonics and string tails when exported to another DI.
+    // Fit the actual cabinet to the mean band amplitudes of the winning rig.
+    // Keep the factory preset + match as the independent, legacy alternative.
+    let (eq_db, eq_hz) = goal.final_match_eq(&render);
     let best = Candidate {
         label: "search".to_string(),
-        pedals: settings.pedals(),
+        pedals,
         level: settings.level(),
-        distance: c.distance,
-        eq_db: c.eq_db,
-        eq_hz: c.eq_hz,
+        distance,
+        eq_db,
+        eq_hz,
     };
     Estimate {
         best,
