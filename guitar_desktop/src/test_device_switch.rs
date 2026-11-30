@@ -39,9 +39,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    let target_device_name = match usb_device_name {
+    let requested = std::env::args().nth(1); // Optional exact input name for repeatable diagnostics.
+    let target_device_name = match requested.or(usb_device_name) {
         Some(name) => {
-            println!("Interface USB encontrada: '{}'", name);
+            println!("Interface selecionada: '{}'", name);
             name
         }
         None => {
@@ -53,8 +54,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             match alt {
                 Some(name) => name,
                 None => {
-                    println!("Nenhum dispositivo alternativo encontrado. Encerrando teste.");
-                    return Ok(());
+                    println!("Nenhum dispositivo alternativo; testando a reabertura da entrada padrão.");
+                    default_input
                 }
             }
         }
