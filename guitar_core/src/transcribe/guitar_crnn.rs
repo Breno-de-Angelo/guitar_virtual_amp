@@ -281,15 +281,15 @@ pub(super) struct Decoder {
 }
 
 impl Decoder {
-    pub(super) fn for_guitar(resolved_engine: &str, separated: bool) -> Self {
+    pub(super) fn for_guitar(resolved_engine: &str, split_stem: bool) -> Self {
         let mut params = CrnnParams::guitar();
-        if separated && resolved_engine == ELECTRIC_ENGINE_NAME {
+        if split_stem && resolved_engine == ELECTRIC_ENGINE_NAME {
             params.onset_threshold = 0.15;
             params.frame_threshold = 0.075;
         }
         Self {
             params,
-            recover_chord_tones: separated && resolved_engine == ENGINE_NAME,
+            recover_chord_tones: split_stem && resolved_engine == ENGINE_NAME,
             merge_repeats: true,
         }
     }
@@ -733,7 +733,7 @@ mod tests {
     }
 
     #[test]
-    fn only_separated_builtin_electric_lowers_the_plain_thresholds() {
+    fn only_lead_rhythm_split_electric_lowers_the_plain_thresholds() {
         let mut post = empty(100);
         hit(&mut post, 20, 40, 52, 0.16, 0.08);
         hit(&mut post, 20, 40, 59, 0.15, 0.08); // threshold is strict

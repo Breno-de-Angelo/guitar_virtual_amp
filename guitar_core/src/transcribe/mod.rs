@@ -340,11 +340,12 @@ impl Engine {
 
 /// The guitar CRNN `choice` when installed (GAPS when the electric one
 /// isn't; unless `GVA_GUITAR_ENGINE=basic-pitch`), else Basic Pitch.
-fn guitar_engine(choice: guitar_crnn::GuitarModel, separated_guitar: bool) -> Engine {
+/// Relaxed extraction is calibrated for outputs of the lead/rhythm model.
+fn guitar_engine(choice: guitar_crnn::GuitarModel, split_stem: bool) -> Engine {
     let forced_basic = std::env::var("GVA_GUITAR_ENGINE").is_ok_and(|v| v == "basic-pitch");
     match guitar_crnn::find_model_for(choice) {
         Some((path, name)) if !forced_basic => {
-            Engine::GuitarCrnn(path, guitar_crnn::Decoder::for_guitar(name, separated_guitar), name)
+            Engine::GuitarCrnn(path, guitar_crnn::Decoder::for_guitar(name, split_stem), name)
         }
         _ => Engine::BasicPitch(NoteParams::guitar()),
     }
@@ -1255,7 +1256,9 @@ pub fn run(
     let rhythm = get_rhythm()?;
     check(cancel)?;
 
-    let guitar_engine = guitar_engine(request.guitar_model, guitar_stem.is_some());
+    // Both benchmarked parts passed through the second separator. Do not
+    // change an unsplit stem or pan fallback just because a separator exists.
+    let guitar_engine = guitar_engine(request.guitar_model, lead_split.is_some());
     let bass_engine = Engine::BasicPitch(NoteParams::bass());
     let guitar_parts = match guitar_audio {
         Some(audio) => transcribe_guitars(

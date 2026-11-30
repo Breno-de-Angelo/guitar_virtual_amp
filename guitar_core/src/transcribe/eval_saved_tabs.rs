@@ -50,15 +50,17 @@ impl Setting {
     }
 }
 
-fn decoder(s: &Setting) -> Result<guitar_crnn::Decoder> {
+fn decoder(s: &Setting, split_stem: bool) -> Result<guitar_crnn::Decoder> {
     // This is the identity of the saved posterior file, not the installed model.
     let engine = match s.model.as_str() {
         "gaps" => guitar_crnn::ENGINE_NAME,
         "electric" => guitar_crnn::ELECTRIC_ENGINE_NAME,
         _ => return Err("expected gaps/electric".into()),
     };
-    let mut decoder =
-        guitar_crnn::Decoder::for_guitar(engine, matches!(s.policy, Policy::Production));
+    let mut decoder = guitar_crnn::Decoder::for_guitar(
+        engine,
+        split_stem && matches!(s.policy, Policy::Production),
+    );
     let p = &mut decoder.params;
     p.onset_threshold = s.onset.unwrap_or(p.onset_threshold);
     p.frame_threshold = s.frame.unwrap_or(p.frame_threshold);
@@ -375,7 +377,8 @@ fn song(run: &Run, s: &Setting, id: &str, name: &str) -> Result<()> {
         let diag = notes_dir.join(&key);
         let pruned = {
             let samples = audio.at(guitar_crnn::SAMPLE_RATE);
-            let mut decoder = decoder(s)?;
+            let split_stem = info.stem == "guitar (solo)" || info.stem.starts_with("guitar (base");
+            let mut decoder = decoder(s, split_stem)?;
             if s.keeps_rhythm_attacks() && info.stem == "guitar (base)" {
                 let engine = if s.model == "electric" {
                     guitar_crnn::ELECTRIC_ENGINE_NAME
@@ -500,7 +503,7 @@ fn replay_saved_tabs() -> Result<()> {
     }
     let s: Setting =
         serde_json::from_slice(&fs::read(file(&root.join(format!("{setting}.json")))?)?)?;
-    decoder(&s)?;
+    decoder(&s, true)?;
     let dev = fs::read_to_string(file(&out.join("dev.tsv"))?)?;
     let allowed: Vec<_> = dev
         .lines()
@@ -555,7 +558,7 @@ fn isolated_rhythm_ablation_keeps_the_chosen_extractor() {
     .unwrap();
     assert!(s.keeps_rhythm_attacks());
     assert_eq!(
-        decoder(&s).unwrap(),
+        decoder(&s, true).unwrap(),
         guitar_crnn::Decoder::for_guitar(guitar_crnn::ENGINE_NAME, false)
     );
 }
@@ -568,12 +571,18 @@ fn saved_production_uses_the_decoder_for_the_archived_model() {
     ] {
         let mut s: Setting = serde_json::from_value(serde_json::json!({"model": model})).unwrap();
         assert_eq!(
-            decoder(&s).unwrap(),
+            decoder(&s, true).unwrap(),
             guitar_crnn::Decoder::for_guitar(engine, true)
+        );
+        // The separator can succeed but the second model can be missing or fail.
+        // A saved first-stage guitar or pan stem must keep the stock settings.
+        assert_eq!(
+            decoder(&s, false).unwrap(),
+            guitar_crnn::Decoder::for_guitar(engine, false)
         );
         s.policy = Policy::Baseline;
         assert_eq!(
-            decoder(&s).unwrap(),
+            decoder(&s, true).unwrap(),
             guitar_crnn::Decoder::for_guitar(engine, false)
         );
     }
