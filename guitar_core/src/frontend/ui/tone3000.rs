@@ -691,9 +691,9 @@ impl Tone3000Panel {
             return;
         }
         if let Some(message) = self.message.clone() {
-            ui.horizontal(|ui| {
-                ui.colored_label(Color32::YELLOW, message);
-                if ui.small_button("✖").clicked() {
+            ui.horizontal_wrapped(|ui| {
+                ui.colored_label(ui.visuals().warn_fg_color, message);
+                if crate::frontend::style::icon_button(ui, egui::Button::new("✖"), tr("Dismiss notice", "Fechar aviso")).clicked() {
                     self.message = None;
                 }
             });
@@ -892,7 +892,7 @@ impl Tone3000Panel {
                 ui.spinner();
             }
             Some(ListState::Failed(error)) => {
-                ui.colored_label(Color32::RED, error);
+                ui.colored_label(ui.visuals().error_fg_color, error);
             }
             Some(ListState::Loaded(tones)) => {
                 let wanted = target.map(ToneTarget::format);
@@ -981,7 +981,7 @@ impl Tone3000Panel {
                         ui.spinner();
                     }
                     Some(Err(error)) => {
-                        ui.colored_label(Color32::RED, error);
+                        ui.colored_label(ui.visuals().error_fg_color, error);
                     }
                     Some(Ok(models)) if models.is_empty() => {
                         ui.label(tr(
@@ -1011,7 +1011,7 @@ impl Tone3000Panel {
                                 _ => None,
                             };
                             ui.colored_label(
-                                Color32::YELLOW,
+                                ui.visuals().warn_fg_color,
                                 match pedal {
                                     Some(pedal) => trf!(
                                         "This is a {} tone. Open TONE3000 from a {} pedal to load it.",
@@ -1043,10 +1043,10 @@ impl Tone3000Panel {
                         });
                         match &details.outcome {
                             Some(Ok(message)) => {
-                                ui.colored_label(Color32::LIGHT_GREEN, message);
+                                ui.colored_label(crate::frontend::style::Palette::of(ui.ctx()).ok, message);
                             }
                             Some(Err(error)) => {
-                                ui.colored_label(Color32::RED, error);
+                                ui.colored_label(ui.visuals().error_fg_color, error);
                             }
                             None => {}
                         }

@@ -489,6 +489,7 @@ impl DeviceManager {
                 egui::ComboBox::from_id_salt("input_device")
                     .selected_text(if self.selected_input.is_empty() { tr("(none)", "(nenhum)") } else { &self.selected_input })
                     .width(combo_width)
+                    .truncate()
                     .show_ui(ui, |ui| {
                         for name in &self.available_inputs {
                             if ui.selectable_label(*name == self.selected_input, name).clicked() {
@@ -502,7 +503,7 @@ impl DeviceManager {
             }
             if self.refreshing_inputs.is_some() {
                 ui.spinner();
-            } else if ui.button("🔄").on_hover_text(tr("Refresh the device list", "Atualizar a lista de dispositivos")).clicked() {
+            } else if style::icon_button(ui, egui::Button::new("🔄"), tr("Refresh input devices", "Atualizar dispositivos de entrada")).clicked() {
                 self.refresh(true);
             }
             ui.end_row();
@@ -518,6 +519,7 @@ impl DeviceManager {
                 egui::ComboBox::from_id_salt("output_device")
                     .selected_text(if self.selected_output.is_empty() { tr("(none)", "(nenhum)") } else { &self.selected_output })
                     .width(combo_width)
+                    .truncate()
                     .show_ui(ui, |ui| {
                         for name in &self.available_outputs {
                             if ui.selectable_label(*name == self.selected_output, name).clicked() {
@@ -531,7 +533,7 @@ impl DeviceManager {
             }
             if self.refreshing_outputs.is_some() {
                 ui.spinner();
-            } else if ui.button("🔄").on_hover_text(tr("Refresh the device list", "Atualizar a lista de dispositivos")).clicked() {
+            } else if style::icon_button(ui, egui::Button::new("🔄"), tr("Refresh output devices", "Atualizar dispositivos de saída")).clicked() {
                 self.refresh(false);
             }
             ui.end_row();
