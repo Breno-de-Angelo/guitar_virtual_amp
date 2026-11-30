@@ -178,6 +178,30 @@ done
 
 `~/gva_agents/technique-out/retry-visual.log` has each observed clock value and count. The 32 before/after PNGs and two visually inspected contact sheets are in `~/gva_agents/technique-out/shots-retry/{technique_dry,technique_vibrato}/` (EN/PT × wide/phone × dark/light). Extend the promo clip: click **Retry** on the red fret; show the player correcting it and the total changing to 2/3, not a rewritten 2/2.
 
+## Follow-up: diagnose the failed part of a bend (20:15 BRT)
+
+The former card could say “miss · peak +200 / target +200 cents” when the player reached a full bend but never released it. `49aec49` now reports **which part missed**, that part's measured and written pitch, and what to adjust: the fretted attack, the pre-bend at pick attack, a rise, a release or the final hold. A partial release is compared to its written height, **not** assumed to end at zero. Silence/insufficient voicing gets “no clear pitch” rather than a number. Hits retain the existing time-to-target feedback; no extra setting or audio capture.
+
+The grading conditions and tolerances are unchanged. The judge now returns the first failing stage in playing order before checking the final hold, rather than dropping that information in a boolean. UI corrections use the same evidence as the verdict (±25 cents on a target, existing attack allowance). This update does not touch shared settings, the audio backend or `frontend/lib/practice.rs`.
+
+**Evidence:** phase-integrated 48 kHz guitar synth; 68 bpm, 600-sample batches, 50 ms tolerance, notes scored by the actual session. Twelve cases × four MIDI registers (45, 53, 61, 68) × two timbres: wrong start; under/over-prebend; under/over-rise; absent, short, excessive and misjudged partial release; drooping final hold; correct release; and silence. Fixed expected stage, direction and pitch before the first run. Synthetic performance, not real-player accuracy.
+
+| Stage readout measurement | Result |
+|---|---:|
+| Wrong stage + target correctly identified | 80/80 voiced misses |
+| Correct direction to adjust | 80/80 |
+| Played pitch error vs. generator (mean absolute / maximum) | 0.263 / 2 cents |
+| Old peak-only display appeared within ±25 cents of target despite the miss | **48/80** |
+| No numerical cue on silence; correctly played controls still hits | 8/8; 8/8 |
+| Correct overall verdicts | 96/96 |
+
+`bend-panel.log`: 0.38 s. Rerunning the original frozen 240-performance panel (`bend-original-panel.log`) gave **identical** acceptance/rejection/false-positive/abstention counts for all 30 gesture/signal rows. Full workspace release tests: **448 passed, 0 failed, 19 ignored** (`bend-full.log`, core suite 10.31 s).
+
+```sh
+cargo test --release --locked --offline --workspace --exclude guitar_android measure_practice_bend_stages -- --ignored --nocapture --test-threads=1
+cargo test --release --locked --offline --workspace --exclude guitar_android measure_practice_techniques -- --ignored --nocapture --test-threads=1
+```
+
 ## Release / next steps
 
 - Suggested CHANGELOG: *Tabs practice can optionally check bends and releases, slides, vibrato, harmonics, dead and ghost notes, and legato. Hear and record the pedalboard while the coach grades the clean guitar. See fret badges, a technique score, bend timing/height and vibrato rate/depth with a playing cue. Retry a missed gesture in one click without resetting your score.*
