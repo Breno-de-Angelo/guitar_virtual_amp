@@ -213,11 +213,24 @@ pub(super) fn shots(dir: &Path, scratch: &Path) {
             // next L therefore starts an overdub rather than replacing it.
             // Start with the card button (the desktop recorder also has a
             // Record label). The second action below uses the footswitch key.
-            h.get_all_by_label(tr("Record", "Gravar"))
-                .last()
-                .expect("looper Record")
+            h.key_press(egui::Key::K);
+            h.run_steps(2);
+            output.render(12_345); // press well after the start of a 96,000-frame bar
+            h.get_by_label(tr("Start on next bar", "Iniciar no próximo compasso"))
                 .click();
             h.run_steps(2);
+            h.get_by_label(tr("Arm loop", "Armar loop")).click();
+            h.run_steps(2);
+            output.render(128);
+            h.run_steps(3);
+            h.get_by_label(tr("Armed · next bar", "Pronto · próximo compasso"));
+            h.get_by_label(tr("Cancel arm", "Cancelar espera"));
+            save(
+                &mut h,
+                dir,
+                &format!("looper_armed_{theme_slug}_{size_slug}"),
+            );
+            output.render(96_000 - 12_345 - 128);
             play(&mut output, &input, 96_000, 110.0);
             h.run_steps(2);
             h.get_by_label(tr("Playing", "Tocando"));

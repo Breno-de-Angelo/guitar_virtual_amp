@@ -111,6 +111,31 @@ pub(super) fn audit_recording_tap() {
         }
     });
     assert_eq!((counts.alloc, counts.free), (0, 0));
+    let rate = p.timing.0;
+    let old = p.current_session().unwrap().clone();
+    setup
+        .metronome_bpm
+        .store(137.0_f32.to_bits(), std::sync::atomic::Ordering::Relaxed);
+    setup
+        .metronome_running
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    round(); // downbeat 0 passed; arm inside the bar, using a larger bank
+    p.bars = 1;
+    p.next_bar = true;
+    p.timing = (rate, 137.0, 4);
+    p.press_transport(Cmd::Record).unwrap();
+    setup.controls.reclaim_board_updates();
+    setup.pedal_tx.try_send(board(&p)).unwrap();
+    let counts = measured(|| {
+        for _ in 0..658 {
+            round();
+        }
+    });
+    assert_eq!((counts.alloc, counts.free), (0, 0));
+    let current = p.current_session().unwrap();
+    assert_ne!(current, &old);
+    assert_eq!(current.status().command, Cmd::Record);
+    println!("Next-bar arm and sample-aligned bank swap inside a callback: 0 allocations, 0 frees");
     println!(
         "48,000 paired DI/processed frames through OfflineOutput: 0 allocations, 0 frees after warmup"
     );
