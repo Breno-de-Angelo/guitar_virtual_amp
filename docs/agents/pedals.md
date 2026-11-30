@@ -1,8 +1,8 @@
-# Four new pedals — `agent/pedals`
+# Five new pedals — `agent/pedals`
 
 ## What a player can do
 
-Open Pedals → Add pedal, or load one of the three new Factory presets. No downloads, captures, external IRs or new dependencies. The cards use the existing family colors, gear labels, bypass, undo and knob reset; the menu descriptions are in English and Brazilian Portuguese.
+Open Pedals → Add pedal, or load one of the four new Factory presets. No downloads, captures, external IRs or new dependencies. The cards use the existing family colors, gear labels, bypass, undo and knob reset; the menu descriptions are in English and Brazilian Portuguese.
 
 | Pedal (family) | How to play it |
 | --- | --- |
@@ -10,12 +10,13 @@ Open Pedals → Add pedal, or load one of the three new Factory presets. No down
 | Envelope Filter (Filter & EQ) | Pick harder to open the wah, ease off to close it. Sens, Base (100–1000 Hz), Q, Release (30–600 ms) and Mix. Unlike the existing WahWah it has no LFO. |
 | Harmonic Tremolo (Modulation) | Bass gets louder while treble gets quieter and vice versa. Rate (0.2–12 Hz), Depth and Split (150–2400 Hz). At zero Depth the bands recombine to the dry sample. |
 | Tape Echo (Delay & Reverb) | Set Time (35–650 ms), Feedback, Wow, Drive and Mix. A moving read head gives slow wow and fast flutter. Each repeat loses treble and the record stage rounds off loud hits. Turning Time glides the head instead of throwing away the recording. Mix at zero is dry but still feeds the tape. |
+| Spring Reverb (Delay & Reverb) | Pick a short muted note and turn up Drip to hear the bright attack before the lower spring return. Decay sets nominal bass ring time; Tone and Mix adjust the splash. |
 
-Factory boards: **Velvet Fuzz** (High gain: Fuzz → Tape Echo), **Touch Funk** (Funk & wah: Envelope Filter → clean Amp), **Tidal Tremolo** (Ambient & effects: Harmonic Tremolo → Tape Echo). The metronome's existing note-value sync sets Tape Echo time and Harmonic Tremolo rate, clamped to their supported ranges. No existing preset was renamed or overwritten: “Funk Envelope” keeps its legacy LFO sound; choose “Touch Funk” for pick sensitivity.
+Factory boards: **Surf Tank** (Clean: bright clean Amp → Spring Reverb), **Velvet Fuzz** (High gain: Fuzz → Tape Echo), **Touch Funk** (Funk & wah: Envelope Filter → clean Amp), **Tidal Tremolo** (Ambient & effects: Harmonic Tremolo → Tape Echo). The metronome's existing note-value sync sets Tape Echo time and Harmonic Tremolo rate, clamped to their supported ranges. No existing preset was renamed or overwritten: “Funk Envelope” keeps its legacy LFO sound; choose “Touch Funk” for pick sensitivity.
 
 ## Sound and real-time behavior
 
-All four are mono and use `GLOBAL_CONFIG.sample_rate` (48 kHz). The existing device chooser can use a different native stream rate; the stated times and frequencies are verified at 48 kHz, not an actual non-48 kHz device. Deserialization fills omitted new controls from their defaults. At construction controls start at their setting; subsequent edits ramp for 480 samples, keeping tails, filter history and LFO phase. Tape's head has an additional slew limit. Near-zero feedback/filter states are flushed. “Reset to defaults” restores knobs; remove and re-add for a fresh DSP state. Bypass retains but does not advance state, like other pedals.
+All five are mono and use `GLOBAL_CONFIG.sample_rate` (48 kHz). The existing device chooser can use a different native stream rate; the stated times and frequencies are verified at 48 kHz, not an actual non-48 kHz device. Deserialization fills omitted new controls from their defaults. At construction controls start at their setting; subsequent edits ramp for 480 samples, keeping tails, filter history and LFO phase. Tape's head has an additional slew limit. Near-zero feedback/filter states are flushed. “Reset to defaults” restores knobs; remove and re-add for a fresh DSP state. Bypass retains but does not advance state, like other pedals.
 
 A new tape line is 128 KiB. The normal mono device stream now has a bounded board-builder worker (`backend/pedals/pedal/live.rs`); the callback never constructs those boxes. A single supported knob edit and bypass are still immediate at the next block. A change requiring fresh boxes leaves the current board sounding while the worker prepares replacements; subsequent updates stay in order. Unchanged pedals keep their state (including legacy delay tails); at equal lengths the looper/NAM in-place rules are preserved. As before, a change of chain length starts a fresh board. `OfflineOutput` uses the same rules synchronously. This is not a claim that unrelated parts of a device callback or the separate opt-in multichannel API are allocation-free.
 
@@ -38,7 +39,7 @@ cargo test --release --locked --offline --workspace --exclude guitar_android bac
 
 Additional tests cover raw float output at extreme/nonfinite controls, silence, DC and alternating full scale; partial preset JSON/bypass round-trip; the actual card reset and factory recipes; a live layout swap preserving a recorded loop; and reinstallation reproducing a fresh board bit-for-bit. An input impulse of 12000 still echoed at exactly 12000 on frame 480 of a legacy 10 ms Delay after a Tape Echo knob edit on frame 240. A thread-local allocator counted **28 allocations for four fresh boards vs 0 in place** across the same four edits and 1,500 blocks of 128 samples (192,000 frames). The chain contained all four new pedals and an unchanged legacy Delay; the count excludes UI-side preparation of the incoming settings vectors. Reproduce with `cargo test --release --locked --offline -p guitar_desktop --test pedal_palette -- --nocapture` (`$OUT/allocation-reset.log`).
 
-### Real-time budget
+### Real-time budget (first four pedals; spring session below)
 
 Intel Core i7-14700HX, Linux x86_64. Median of five run means, pinned to logical CPU 0. For each case: fresh mono chain, repeating ±8000 square (16 samples per half-cycle), 48,000 samples warmup and 240,000 timed through `process_block` including the input copy. Same input for the empty baseline and every pedal. Mean cost, **not** worst-case latency, audio-device I/O or a mobile measurement.
 
@@ -61,7 +62,7 @@ The four-pedal chain used about **0.60%** of either period on this host. Raw mea
 
 ## Evidence / resume
 
-The **full Linux release workspace suite passed: 456 passed, 0 failed, 15 ignored** (`$OUT/full-tests.log`; 452 core, one factory-generator parity, two desktop integration, one dry-fixture test). Tests ran with `RUST_TEST_THREADS=4` and disposable directories for `XDG_CONFIG_HOME` and `XDG_DATA_HOME`. The focused run of audio/UI integration checks also passed (`$OUT/integration-hooks.log`). No physical audio interface or Android device was tested. The additional offline cross-check `cargo check --release --locked --offline --target aarch64-linux-android -p guitar_android` stopped in the existing `tract-linalg` build script: `aarch64-linux-android-clang` is not installed (`$OUT/android-check.log`). The Rust target is installed; the NDK toolchain is not on this host's path. Recheck with the Android NDK configured (or `cargo apk build -p guitar_android` in the project's Android build environment). No Android build success is claimed.
+The initial four-pedal session's Linux release workspace suite passed: 456 passed, 0 failed, 15 ignored (`$OUT/full-tests.log`; 452 core, one factory-generator parity, two desktop integration, one dry-fixture test). Tests ran with `RUST_TEST_THREADS=4` and disposable directories for `XDG_CONFIG_HOME` and `XDG_DATA_HOME`. The focused run of audio/UI integration checks also passed (`$OUT/integration-hooks.log`). No physical audio interface or Android device was tested. The additional offline cross-check `cargo check --release --locked --offline --target aarch64-linux-android -p guitar_android` stopped in the existing `tract-linalg` build script: `aarch64-linux-android-clang` is not installed (`$OUT/android-check.log`). The Rust target is installed; the NDK toolchain is not on this host's path. Recheck with the Android NDK configured (or `cargo apk build -p guitar_android` in the project's Android build environment). No Android build success is claimed.
 
 Listening files: `$OUT/plucks/` contains mono 48 kHz, 16-bit WAVs, 240,000 frames (5 s) each. The fixture is a fixed-seed plucked E3 at velocities 0.30 and 0.90 followed by E4 at 0.80. The first three seconds of DI were scaled to 0.5 FS peak, then two seconds of exact silence were appended. Each fresh board processed an identical copy in 128-frame blocks; no wet file was normalized. A second render into a temporary directory was byte-identical for all five files; a rerun into the existing directory exited nonzero without changing any hashes (`$OUT/wav-validation.log`).
 
@@ -75,13 +76,13 @@ Listening files: `$OUT/plucks/` contains mono 48 kHz, 16-bit WAVs, 240,000 frame
 
 The filter is intentionally a bandpass, so its wet signal can be substantially quieter than dry; reduce Mix to keep more guitar body. Tape Echo's tail peaked at 0.011841 FS during the silent-input section. Raw levels: `$OUT/plucks.log`.
 
-Visual proof: `$OUT/boards/{en,pt}/{Velvet Fuzz,Touch Funk,Tidal Tremolo}/{wide,phone}_{dark,light}.png`, 24 original PNGs. The three boards were restored through the app's normal factory-preset loading path, at 1280 × 820 and 390 × 844. In the four inspected overview sheets (`$OUT/board-overviews/`), the desktop cards show their knobs in rows, phone cards stack, all pedal and knob names fit, and both footswitches are visible on every board. The family stripe/knob colors follow the chosen theme; the surrounding UI switches language and gear labels remain English.
+Visual proof: `$OUT/boards/{en,pt}/{Velvet Fuzz,Touch Funk,Tidal Tremolo}/{wide,phone}_{dark,light}.png`, 24 original PNGs. The three boards from the first session were restored through the app's normal factory-preset loading path, at 1280 × 820 and 390 × 844. In the four inspected overview sheets (`$OUT/board-overviews/`), the desktop cards show their knobs in rows, phone cards stack, all pedal and knob names fit, and both footswitches are visible on every board. The family stripe/knob colors follow the chosen theme; the surrounding UI switches language and gear labels remain English.
 
 ```sh
 cargo run --release --locked --offline -p guitar_desktop --example render_pedal_palette -- --out "$OUT/plucks"
 CARGO_TARGET_DIR="$PWD/target" cargo build --release --locked --offline --manifest-path tools/ui_snapshots/Cargo.toml
 for lang in en pt; do
-  for preset in 'Velvet Fuzz' 'Touch Funk' 'Tidal Tremolo'; do
+  for preset in 'Velvet Fuzz' 'Touch Funk' 'Tidal Tremolo' 'Surf Tank'; do
     GVA_SNAPSHOT_LANG="$lang" VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json \
       LIBGL_ALWAYS_SOFTWARE=1 LP_NUM_THREADS=2 \
       target/release/ui_snapshots "$OUT/boards/$lang/$preset" preset_board "$preset"
@@ -92,7 +93,7 @@ cargo test --release --locked --offline --workspace --exclude guitar_android
 
 The WAV example uses seeded synthetic plucks, sets the dry peak **once**, then runs identical PCM through dry and each default pedal; it refuses to overwrite an existing output WAV. Use a fresh directory on repeat. Keep WAVs/PNGs/logs out of git.
 
-## Return session: spring tank
+## Fifth pedal: Spring Reverb
 
 The fifth pedal is Spring Reverb (Delay & Reverb). Load **Surf Tank** under Clean for a bright clean amp into a two-spring tank, or add it to another board. **Surf Rock** and every previous factory preset keep their original recipes. Decay (0.35–3.5 s) sets nominal low-frequency decay, Drip spreads high and low partials, Tone sets loss on each return, and Mix blends the pickup with the immediate dry signal. No downloaded IR. The two 23/32 ms paths have twelve short allpasses apiece with different tap spacing. Gains are computed when controls change, not per sample; the line rings through knob edits and resets on reinstall.
 
@@ -106,10 +107,18 @@ cargo test --release --locked --offline --workspace --exclude guitar_android -- 
 
 On the same host/protocol as the budget table, a separate five-run `--palette` measurement gave Spring Reverb **5.46 / 10.90 µs** per 64/128 frames, room **3.24 / 6.40 µs**, absolute buffer budgets **1333.33 / 2666.67 µs**. The five new pedals together took **13.81 / 27.37 µs** (about 1.03% of a period). Raw: `$OUT/spring-bench.log`, `$OUT/spring-tests.log`. The expanded allocator positive control counted **40 fresh-board vs 0 live allocations** across five edits and 240,000 samples (`$OUT/spring-allocation.log`).
 
+The final Linux workspace suite passed: **463 passed, 0 failed, 15 ignored** (`$OUT/spring-full.log`). The original dry and four effect WAVs remain byte-for-byte identical after adding the spring. In the matched, sustained-pluck render (Mix 0.32 for both reverbs, no wet normalization), room RMS/peak were 0.043431/0.340088 FS, spring 0.034021/0.340668 FS. All eight new Surf Tank desktop/phone EN/PT light/dark shots show the four knobs, the correct preset and the usual indigo time-family stripe; see `$OUT/boards/{en,pt}/Surf Tank/` and `$OUT/board-overviews/surf-tank.png` (32 original board shots in total).
+
+For a quick listening comparison, play `$OUT/tank-audition/muted_dry.wav`, `muted_room.wav`, then `muted_drip_off.wav` and `muted_drip_full.wav`. The render keeps the same three seeded pick attacks for 10 ms, fades them with a 50 ms cosine, then feeds silence. Room and spring both use Mix 0.32; only Drip changes between the two spring takes. RMS in the silent-input window 60–200 ms after the hard E3 was **0.000000 / 0.011790 / 0.025187 / 0.021474 FS**, respectively (`samples[38880..45600]`, normalized by 32768; `$OUT/tank-audition-validation.log`). The full-Drip example is **not** the louder spring example. All eleven 5 s, 48 kHz mono WAVs in that directory regenerated byte-for-byte identically with no clipped PCM. Reproduce into a **fresh** directory:
+
+```sh
+cargo run --release --locked --offline -p guitar_desktop --example render_pedal_palette -- --out "$OUT/tank-audition-new"
+```
+
 ## Merge and release notes
 
-Shared hooks are limited to the pedal registry/chain/cards, mono output board updates, metronome sync, three factory groups/recipes and the offscreen tool. No settings migration, crate dependency, platform-specific DSP or edit to TONE3000, looper transport or tone search. `tone::preset_candidates` and its fitted prior will now see three extra factory boards. The nearest-preset comparison renders them; the search template does not fit the new controls. Recheck the tone agent's held-out benchmark after merge if comparing search scores across catalog versions.
+Shared hooks are limited to the pedal registry/chain/cards, mono output board updates, metronome sync, four factory groups/recipes and the offscreen tool. No settings migration, crate dependency, platform-specific DSP or edit to TONE3000, looper transport or tone search. `tone::preset_candidates` and its fitted prior will now see four extra factory boards. The nearest-preset comparison renders them; the search template does not fit the new controls. Recheck the tone agent's held-out benchmark after merge if comparing search scores across catalog versions.
 
-- CHANGELOG proposal: “Add Fuzz, pick-sensitive Envelope Filter, Harmonic Tremolo and Tape Echo, with three ready-to-play factory sounds. Tape time and harmonic tremolo rate can sync to the metronome. Live knob edits retain pedal tails.”
-- ROADMAP status: four additional mono effects across Drive, Filter, Modulation and Delay; not a stereo chain or a measurement of round-trip latency. The merged owner-facing count on this branch is 22 pedals / 23 factory presets. Reconcile counts in `README.md`, `docs/user-guide.md`, `site/index.html` and `site/assets/js/i18n.js` after combining branches; those shared release surfaces were left untouched.
-- Promo scene to add: play the soft/hard E3 pair on Touch Funk, A/B dry vs Velvet Fuzz on the sustained note, then let a Tidal Tremolo chord ring into its warbling tape repeats. Show the card names and Sync in the metronome panel.
+- CHANGELOG proposal: “Add Fuzz, pick-sensitive Envelope Filter, Harmonic Tremolo, Tape Echo and a dispersive Spring Reverb, with four ready-to-play factory sounds. Tape time and harmonic tremolo rate can sync to the metronome. Live knob edits retain pedal tails.”
+- ROADMAP status: five additional mono effects across Drive, Filter, Modulation and Delay/Reverb; not a stereo chain or a measurement of round-trip latency. This branch contains 23 pedals / 24 factory presets. Reconcile counts in `README.md`, `docs/user-guide.md`, `site/index.html` and `site/assets/js/i18n.js` after combining branches; those shared release surfaces were left untouched.
+- Promo scene to add: play the soft/hard E3 pair on Touch Funk, A/B dry vs Velvet Fuzz on the sustained note, then let a Tidal Tremolo chord ring into its warbling tape repeats. Finish with the same muted pick dry and on Surf Tank, turn up Drip and let the tank ring between notes. Show the card names and Sync in the metronome panel.

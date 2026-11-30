@@ -4,9 +4,11 @@
 //! cargo run --release -p guitar_desktop --example render_pedal_palette -- --out DIR
 //! ```
 //!
-//! Creates DIR if needed; never replaces an existing WAV. All five files are mono
+//! Creates DIR if needed; never replaces an existing WAV. All files are mono
 //! 48 kHz, 16-bit PCM. Set the dry phrase's peak to 0.5 FS once, then process its
 //! copies in 128-frame blocks from fresh pedal state, without output gain changes.
+//! `muted_*` repeats those attacks with a 60 ms envelope so the room and
+//! low/high-dispersion spring responses can be auditioned in isolation.
 //! RMS and absolute peak are linear full scale (1 FS = 32768 PCM counts), over
 //! the whole file and separately over the two seconds of silent input at the end.
 
@@ -14,8 +16,7 @@ use std::{error::Error, fs::File, io::BufWriter, path::Path};
 
 use guitar_core::backend::{offline::RENDER_RATE, pedals::pedal::PedalChain};
 use guitar_core::shared::pedals::{
-    EnvelopeFilterParams, FuzzParams, HarmonicTremoloParams, PedalDescription, PedalInstance,
-    TapeEchoParams,
+    PedalDescription, PedalInstance, ReverbParams, SpringReverbParams,
 };
 use guitar_core::tone::pluck::{self, Note};
 
@@ -47,6 +48,27 @@ fn dry_samples() -> Vec<i16> {
         .collect();
     dry.resize(PLAY_FRAMES + TAIL_FRAMES, 0);
     dry
+}
+
+fn muted_picks(dry: &[i16]) -> Vec<i16> {
+    // Same three attacks as the palette phrase, now palm-muted to 60 ms.
+    // A cosine release makes it a mute, not a hard cut that itself excites
+    // the spring. Follow each stab with silence so its first return is clear.
+    let attack = RENDER_RATE as usize / 100; // keep the first 10 ms unmodified
+    let release = RENDER_RATE as usize / 20;
+    let mut muted = vec![0; dry.len()];
+    for start in [
+        0,
+        3 * RENDER_RATE as usize / 4,
+        3 * RENDER_RATE as usize / 2,
+    ] {
+        for i in 0..attack + release {
+            let t = i.saturating_sub(attack) as f32 / (release - 1) as f32;
+            let gain = 0.5 * (1.0 + (std::f32::consts::PI * t).cos());
+            muted[start + i] = (f32::from(dry[start + i]) * gain).round() as i16;
+        }
+    }
+    muted
 }
 
 fn levels(samples: &[i16]) -> (f64, f64) {
@@ -87,24 +109,52 @@ fn main() -> Result<(), Box<dyn Error>> {
     };
     std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
 
-    use PedalDescription::{EnvelopeFilter, Fuzz, HarmonicTremolo, TapeEcho};
+    use PedalDescription::{EnvelopeFilter, Fuzz, HarmonicTremolo, Reverb, SpringReverb, TapeEcho};
     let dry = dry_samples();
-    for (name, pedal) in [
-        ("dry", None),
-        ("fuzz", Some(Fuzz(FuzzParams::default()))),
+    let muted = muted_picks(&dry);
+    let mix = SpringReverbParams::default().mix;
+    let room = || {
+        Reverb(ReverbParams {
+            mix,
+            ..Default::default()
+        })
+    };
+    // Drip is the only changed knob between these two takes. No wet output
+    // normalization: compare their attacks at the same level as the dry DI.
+    let spring = |drip| {
+        SpringReverb(SpringReverbParams {
+            drip,
+            ..Default::default()
+        })
+    };
+    for (name, input, pedal) in [
+        ("dry", &dry, None),
+        ("fuzz", &dry, Some(Fuzz(Default::default()))),
         (
             "envelope_filter",
-            Some(EnvelopeFilter(EnvelopeFilterParams::default())),
+            &dry,
+            Some(EnvelopeFilter(Default::default())),
         ),
         (
             "harmonic_tremolo",
-            Some(HarmonicTremolo(HarmonicTremoloParams::default())),
+            &dry,
+            Some(HarmonicTremolo(Default::default())),
         ),
-        ("tape_echo", Some(TapeEcho(TapeEchoParams::default()))),
+        ("tape_echo", &dry, Some(TapeEcho(Default::default()))),
+        (
+            "spring_reverb",
+            &dry,
+            Some(SpringReverb(Default::default())),
+        ),
+        ("room_reference", &dry, Some(room())),
+        ("muted_dry", &muted, None),
+        ("muted_room", &muted, Some(room())),
+        ("muted_drip_off", &muted, Some(spring(0.0))),
+        ("muted_drip_full", &muted, Some(spring(1.0))),
     ] {
         let mut chain =
             PedalChain::from_description(pedal.into_iter().map(PedalInstance::new).collect());
-        let mut samples = dry.clone();
+        let mut samples = input.clone();
         for block in samples.chunks_mut(BLOCK_FRAMES) {
             chain.process_block(block);
         }
@@ -124,6 +174,26 @@ fn main() -> Result<(), Box<dyn Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn muted_fixture_keeps_attacks_and_silences_between_splashes() {
+        let dry = dry_samples();
+        let muted = muted_picks(&dry);
+        let rate = RENDER_RATE as usize;
+        for start in [0, 3 * rate / 4, 3 * rate / 2] {
+            assert_eq!(
+                &muted[start..start + rate / 100],
+                &dry[start..start + rate / 100]
+            );
+            assert!(muted[start..start + rate / 100].iter().any(|&s| s != 0));
+            assert!(
+                muted[start + 3 * rate / 50..start + 3 * rate / 4]
+                    .iter()
+                    .all(|&s| s == 0)
+            );
+        }
+        assert!(muted[PLAY_FRAMES..].iter().all(|&s| s == 0));
+    }
 
     #[test]
     fn dry_fixture_preserves_dynamics_and_has_an_exactly_silent_tail() {

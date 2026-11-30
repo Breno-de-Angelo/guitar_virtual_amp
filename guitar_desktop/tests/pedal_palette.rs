@@ -39,6 +39,7 @@ fn reinstalling_a_palette_pedal_clears_its_audio_state() {
         D::EnvelopeFilter(Default::default()),
         D::HarmonicTremolo(Default::default()),
         D::TapeEcho(Default::default()),
+        D::SpringReverb(Default::default()),
     ] {
         let board = vec![PedalInstance::new(pedal)];
         let mut live = PedalChain::from_description(board.clone());
@@ -66,6 +67,7 @@ fn pedal_palette_audio_blocks_and_live_knob_edits_do_not_allocate() {
         D::Fuzz(Default::default()),
         D::HarmonicTremolo(Default::default()),
         D::TapeEcho(Default::default()),
+        D::SpringReverb(Default::default()),
         // An untouched legacy delay must not be reconstructed either.
         D::Delay(Default::default()),
     ]
@@ -73,12 +75,13 @@ fn pedal_palette_audio_blocks_and_live_knob_edits_do_not_allocate() {
     .into();
     let mut chain = PedalChain::from_description(board.clone());
     let mut edits = Vec::new();
-    for i in 0..4 {
+    for i in 0..5 {
         match &mut board[i].description {
             D::EnvelopeFilter(p) => p.sensitivity = 0.85,
             D::Fuzz(p) => p.bias = -0.7,
             D::HarmonicTremolo(p) => p.crossover_hz = 350.0,
             D::TapeEcho(p) => p.time_ms = 600.0,
+            D::SpringReverb(p) => p.drip = 0.97,
             _ => unreachable!(),
         }
         edits.push(board.clone());
@@ -91,8 +94,9 @@ fn pedal_palette_audio_blocks_and_live_knob_edits_do_not_allocate() {
             std::hint::black_box(&block);
         }
     };
-    // Positive control: rebuild four fresh boards from the same incoming
-    // descriptions and play exactly the same four seconds of input.
+    // Positive control: rebuild fresh boards from the same incoming settings
+    // and play exactly the same blocks of input for each edit.
+    let edit_count = edits.len();
     let rebuilds = edits.clone();
     ALLOCS.set(Some(0));
     for next in rebuilds {
@@ -105,7 +109,10 @@ fn pedal_palette_audio_blocks_and_live_knob_edits_do_not_allocate() {
         render(&mut chain);
     }
     let live = ALLOCS.replace(None).unwrap();
-    println!("Heap allocations, 4 edits / 192000 samples: fresh boards {fresh}, in-place {live}");
-    assert!(fresh >= 4);
+    let frames = edit_count * 375 * signal.len();
+    println!(
+        "Heap allocations, {edit_count} edits / {frames} samples: fresh boards {fresh}, in-place {live}"
+    );
+    assert!(fresh >= edit_count);
     assert_eq!(live, 0);
 }
