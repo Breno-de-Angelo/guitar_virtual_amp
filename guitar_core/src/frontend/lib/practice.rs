@@ -28,7 +28,7 @@
 
 use std::collections::{HashMap, VecDeque};
 
-use super::practice_technique::{History, TechniquePractice};
+use super::practice_technique::{Grade, History, TechniquePractice};
 use crate::shared::tab::model::ScoreTrack;
 use crate::shared::tab::timeline::Timeline;
 
@@ -322,6 +322,8 @@ pub struct PracticeSession {
 struct Tail {
     anchors: VecDeque<(u64, f64)>,
     next: usize,
+    /// Last score time possibly played before the wrap (not delayed input).
+    cutoff: f64,
     /// One past the last beat played before the jump.
     end: usize,
 }
@@ -374,6 +376,7 @@ impl PracticeSession {
     /// Forgets the marks of the bars in `bars` (before another loop pass),
     /// keeping the statistics.
     pub fn clear_marks_in(&mut self, bars: std::ops::RangeInclusive<usize>) {
+        self.techniques.marked.retain(|key| !bars.contains(&key.bar));
         self.marks.retain(|key, _| !bars.contains(&key.bar));
     }
 
@@ -431,7 +434,7 @@ impl PracticeSession {
                     // just before the jump are still to be judged from them.
                     let played = self.beats.partition_point(|b| b.secs < last);
                     let anchors = std::mem::take(&mut self.anchors);
-                    self.tail = (self.next < played).then_some(Tail { anchors, next: self.next, end: played });
+                    self.tail = (self.next < played).then_some(Tail { anchors, next: self.next, end: played, cutoff: last + 2.0 * batch_secs });
                     self.context_start = end;
                     self.reposition(score_secs - batch_secs);
                 } else if forward {
@@ -473,6 +476,7 @@ impl PracticeSession {
         let performed_until = now - settings.latency_secs;
         while tail.next < tail.end {
             let beat = self.beats[tail.next].clone();
+            if self.techniques.at(&beat).is_some_and(|g| g.cut_by(tail.cutoff)) { tail.next += 1; continue; }
             if self.techniques.due(&beat, settings.tolerance_secs, self.window_secs()) > performed_until {
                 break;
             }
@@ -545,10 +549,10 @@ impl PracticeSession {
         anchors: &VecDeque<(u64, f64)>,
         min_index: u64,
         end_index: u64,
-    ) -> Option<Vec<bool>> {
+    ) -> Option<Grade> {
         if let Some(goal) = self.techniques.at(beat) {
             let history = History { samples: &self.samples, first: self.first_index, min: min_index, end: end_index, rate: self.sample_rate };
-            return goal.judge(history, self.settings.tolerance_secs, |t| Self::index_at(anchors, self.sample_rate, t + self.settings.latency_secs)).map(|hit| vec![hit]);
+            return goal.judge(history, self.settings.tolerance_secs, |t| Self::index_at(anchors, self.sample_rate, t + self.settings.latency_secs));
         }
         let pitches: Vec<u8> = beat.notes.iter().map(|(_, p)| *p).collect();
         let tolerance = self.settings.tolerance_secs.max(0.0);
@@ -590,12 +594,13 @@ impl PracticeSession {
             &self.settings,
             self.sample_rate,
         );
-        Some(matched.into_iter().map(|m| m.0).collect())
+        Some(Grade::pitches(matched.into_iter().map(|m| m.0).collect()))
     }
 
-    fn record(&mut self, beat: &ExpectedBeat, results: &[bool]) {
+    fn record(&mut self, beat: &ExpectedBeat, grade: &Grade) {
+        self.techniques.record(beat, grade);
+        let results = &grade.notes;
         let hits = results.iter().filter(|h| **h).count();
-        self.techniques.record(beat, hits == results.len());
         for ((key, _), &hit) in beat.notes.iter().zip(results) {
             self.marks.insert(*key, hit);
         }

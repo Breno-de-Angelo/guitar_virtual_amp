@@ -187,7 +187,6 @@ impl TechniquePractice {
                     off: s.off,
                     until,
                     reference,
-                    song_end: timeline.duration_secs,
                 },
             );
         }

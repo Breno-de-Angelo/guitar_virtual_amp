@@ -2,17 +2,21 @@
 //! path: a changing pitch is not a failed fretted note, nor is simply picking
 //! the right fret a successful bend. Everything here runs off the audio thread.
 
+mod feedback;
 #[cfg(test)]
 mod measurement;
 mod score;
 #[cfg(test)]
 mod tests;
+pub(super) use feedback::Grade;
+pub(crate) use feedback::LastTechnique;
+use feedback::Observation;
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::f64::consts::TAU;
 
 use super::pitch::{freq_to_midi, midi_to_freq, voiced_pitch};
-use super::practice::{ExpectedBeat, PracticeSession, PracticeSettings, expected_beats};
+use super::practice::{ExpectedBeat, NoteKey, PracticeSession, PracticeSettings, expected_beats};
 use crate::shared::i18n::tr;
 use crate::shared::tab::model::{Bend, Harmonic, ScoreTrack, SlideIn};
 use crate::shared::tab::timeline::Timeline;
@@ -75,7 +79,6 @@ pub(super) struct Goal {
     /// End of the evidence in score seconds (includes the arrival of a link).
     until: f64,
     reference: Option<(f64, f64)>,
-    song_end: f64,
 }
 
 #[derive(Default)]
@@ -86,7 +89,9 @@ pub(crate) struct TechniquePractice {
     goals: HashMap<u64, Goal>,
     right: u32,
     judged: u32,
-    last: Option<(u64, bool)>,
+    last: Option<(u64, Observation)>,
+    /// Only the latest checked occurrence of a written fret gets a badge.
+    pub(crate) marked: HashSet<NoteKey>,
 }
 
 impl PracticeSession {
@@ -116,9 +121,15 @@ impl TechniquePractice {
     pub(crate) fn counts(&self) -> (u32, u32) {
         (self.right, self.judged)
     }
-    pub(crate) fn last(&self) -> Option<(&'static str, bool)> {
-        let (on, hit) = self.last?;
-        Some((self.goals.get(&on)?.checks.first()?.label(), hit))
+    pub(crate) fn last(&self) -> Option<LastTechnique> {
+        let (on, reading) = self.last?;
+        let check = self.goals.get(&on)?.checks.get(reading.focus)?;
+        Some(LastTechnique {
+            name: check.label(),
+            hint: check.hint(),
+            hit: reading.hit,
+            bend: reading.bend,
+        })
     }
     pub(super) fn at(&self, beat: &ExpectedBeat) -> Option<&Goal> {
         (beat.notes.len() == 1)
@@ -126,21 +137,27 @@ impl TechniquePractice {
             .flatten()
     }
     pub(super) fn due(&self, beat: &ExpectedBeat, tolerance: f64, pitch_window: f64) -> f64 {
+        // SongPlayer leaves a one-second tail after the score ends. Wait for
+        // a real release/arrival there rather than sampling the final note early.
         self.at(beat)
             .map_or(beat.secs + tolerance + pitch_window, |g| {
-                // Never wait for an entire extra timing window *after* the song
-                // stops when its final gesture is already audible.
-                (g.until + g.tolerance(tolerance)).min((g.song_end - 0.030).max(g.on))
+                g.until + g.tolerance(tolerance)
             })
     }
-    pub(super) fn record(&mut self, beat: &ExpectedBeat, hit: bool) {
-        if self.at(beat).is_some() {
+    pub(super) fn record(&mut self, beat: &ExpectedBeat, grade: &Grade) {
+        if let Some(observation) = grade.technique {
             self.judged += 1;
-            self.right += u32::from(hit);
-            self.last = Some((beat.secs.to_bits(), hit));
+            self.right += u32::from(observation.hit);
+            self.last = Some((beat.secs.to_bits(), observation));
+            self.marked.insert(beat.notes[0].0);
+        } else if !self.marked.is_empty() {
+            for (key, _) in &beat.notes {
+                self.marked.remove(key);
+            }
         }
     }
     pub(super) fn reset(&mut self) {
+        self.marked.clear();
         self.last = None;
         self.right = 0;
         self.judged = 0;
@@ -159,6 +176,12 @@ pub(super) struct History<'a> {
 }
 
 impl Goal {
+    // A loop ending between a slide/hammer and its destination never plays
+    // the target. Don't judge the *first note of the new pass* in its place.
+    pub(super) fn cut_by(&self, end: f64) -> bool {
+        self.until > end + 0.005
+    }
+
     fn tolerance(&self, tolerance: f64) -> f64 {
         tolerance.max(0.0).min((self.off - self.on) * 0.4)
     }
@@ -168,7 +191,7 @@ impl Goal {
         h: History<'_>,
         tolerance: f64,
         index: impl Fn(f64) -> Option<f64>,
-    ) -> Option<bool> {
+    ) -> Option<Grade> {
         let at = index(self.on)?;
         let until = index(self.until)?;
         let rate = h.rate;
@@ -202,9 +225,9 @@ impl Goal {
         if note.len() < 4 {
             return None;
         }
-        let mut hit = true;
-        for check in &self.checks {
-            hit &= match check {
+        let mut reading = Observation::default();
+        for (i, check) in self.checks.iter().enumerate() {
+            let passed = match check {
                 Check::Bend(bend) => bend_landed(
                     note,
                     bend,
@@ -268,8 +291,19 @@ impl Goal {
                         && energy < reference * 0.64
                 }
             };
+            if !passed {
+                reading.focus = i;
+                reading.hit = false;
+                break;
+            }
         }
-        Some(hit)
+        if let Check::Bend(b) = &self.checks[reading.focus] {
+            reading.bend = feedback::bend_reading(note, on, b);
+        }
+        Some(Grade {
+            notes: vec![reading.hit],
+            technique: Some(reading),
+        })
     }
 }
 

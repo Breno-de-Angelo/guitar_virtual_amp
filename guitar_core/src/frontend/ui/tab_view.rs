@@ -478,6 +478,8 @@ pub type NoteMarks = HashMap<NoteKey, bool>;
 pub struct TabOverlay<'a> {
     /// Practice results per note.
     pub marks: Option<&'a NoteMarks>,
+    /// Frets whose mark represents the articulation rather than pitch alone.
+    pub techniques: Option<&'a std::collections::HashSet<NoteKey>>,
     /// Practice accuracy per bar (0..1), drawn as a red-to-green tint.
     pub bar_heat: Option<&'a HashMap<usize, f32>>,
     /// First and last bar (0-based, inclusive) of the practice loop.
@@ -626,6 +628,7 @@ pub fn tab_view(
                             origin: pos2(origin.x + bar_layout.x, tab_top),
                             staff_height,
                             marks,
+                            techniques: overlay.techniques,
                             // The notation shows the rhythm when both are on.
                             rhythm: layout.notation.is_none(),
                             tab_clef: layout.notation.is_some() && bar_layout.bar == range.start,
@@ -763,6 +766,7 @@ struct TabStaff<'a> {
     origin: Pos2,
     staff_height: f32,
     marks: Option<&'a NoteMarks>,
+    techniques: Option<&'a std::collections::HashSet<NoteKey>>,
     /// Rhythm stems under the staff.
     rhythm: bool,
     /// "TAB" in the lead room (at a row start under notation).
@@ -838,6 +842,9 @@ fn paint_tab_bar(staff: &TabStaff) {
                 painter.rect_filled(rect, 1.0, palette.note_bg);
                 if mark.is_some() {
                     painter.rect_stroke(rect.expand(1.0), 2.0, Stroke::new(1.0_f32, color), egui::StrokeKind::Outside);
+                }
+                if let Some(hit) = mark && staff.techniques.is_some_and(|set| set.contains(&key)) {
+                    super::practice_technique::badge(painter, pos2(rect.left() - 5.0, y - 3.5), hit, color, palette.note_bg);
                 }
                 painter.galley(rect.min + vec2(1.0, -1.0), galley, color);
                 if track.percussion {

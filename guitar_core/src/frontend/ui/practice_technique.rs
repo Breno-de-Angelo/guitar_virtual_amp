@@ -1,0 +1,71 @@
+//! Articulation results in the practice card and on the fret. The written
+//! technique and the ordinary bar heat map remain legible underneath.
+
+use crate::frontend::lib::practice_technique::{LastTechnique, TechniquePractice};
+use crate::shared::i18n::tr;
+use crate::trf;
+use eframe::egui::{Color32, Painter, Pos2, Stroke, Ui, vec2};
+
+pub(super) fn controls(ui: &mut Ui, enabled: &mut bool, session: &TechniquePractice) -> bool {
+    // Keep this available on tracks made entirely of dead notes/harmonics,
+    // for which the pitch-only session may have no beats at all.
+    ui.horizontal_wrapped(|ui| {
+        let changed = ui.checkbox(enabled, tr("Check techniques", "Avaliar técnicas"))
+            .on_hover_text(tr(
+                "Check how isolated notes are played. A check mark means hit; a cross means miss. Changing this starts a fresh score. Dry input works best.",
+                "Avalia como as notas isoladas são tocadas. O visto indica acerto; a cruz, erro. Mudar esta opção zera a pontuação. Prefira o sinal sem efeitos.",
+            )).changed();
+        if session.enabled() {
+            let (right, judged) = session.counts();
+            ui.strong(trf!("Techniques: {right}/{judged}", "Técnicas: {right}/{judged}")).on_hover_text(tr(
+                "Correct / checked single-note techniques. Chords still use ordinary note checking. Very short gestures or incomplete audio are not graded.",
+                "Técnicas certas / avaliadas em notas isoladas. Acordes continuam com a avaliação normal. Gestos muito curtos ou áudio incompleto não recebem nota.",
+            ));
+            if let Some(last) = session.last() {
+                ui.label(feedback(&last)).on_hover_text(last.hint);
+            }
+        }
+        changed
+    }).inner
+}
+
+fn feedback(last: &LastTechnique) -> String {
+    let name = last.name;
+    let verdict = if last.hit {
+        tr("hit", "acerto")
+    } else {
+        tr("miss", "erro")
+    };
+    let mut label = trf!("{name}: {verdict}", "{name}: {verdict}");
+    if let Some(bend) = last.bend {
+        if last.hit
+            && let Some(ms) = bend.reached_ms
+        {
+            label.push_str(&trf!(" · reached in {ms} ms", " · chegou em {ms} ms"));
+        } else {
+            label.push_str(&trf!(
+                " · peak {:+} / target {:+} cents",
+                " · pico {:+} / alvo {:+} cents",
+                bend.peak_cents,
+                bend.target_cents
+            ));
+        }
+    }
+    label
+}
+
+/// Shape as well as color for players who can't distinguish red and green.
+/// Draw rather than depending on a checkmark glyph in the installed fonts.
+pub(super) fn badge(p: &Painter, center: Pos2, hit: bool, ink: Color32, bg: Color32) {
+    p.circle_filled(center, 4.2, bg);
+    let stroke = Stroke::new(1.5, ink);
+    if hit {
+        let turn = center + vec2(-0.8, 2.1);
+        p.line_segment([center + vec2(-3.0, -0.2), turn], stroke);
+        p.line_segment([turn, center + vec2(3.1, -2.5)], stroke);
+    } else {
+        for y in [-2.2, 2.2] {
+            p.line_segment([center + vec2(-2.2, y), center + vec2(2.2, -y)], stroke);
+        }
+    }
+}

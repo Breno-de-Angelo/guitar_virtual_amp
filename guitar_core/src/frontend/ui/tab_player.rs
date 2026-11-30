@@ -1622,31 +1622,14 @@ impl TabPlayerPanel {
         self.ensure_practice();
         let palette = Palette::of(ui.ctx());
         let Some((_, _, session)) = &mut self.practice else { return };
-        let mut prefs_changed = false;
-        // Keep the opt-in available even on tracks made entirely of harmonics
-        // or dead notes, for which ordinary practice has no beats to check.
-        ui.horizontal_wrapped(|ui| {
-            prefs_changed |= ui.checkbox(&mut self.practice_prefs.check_techniques, tr("Check techniques", "Avaliar técnicas"))
-                .on_hover_text(tr(
-                    "Listen for bends, slides, vibrato, harmonics, muted and ghost notes, and legato on single notes. Changing this starts a fresh score. Dry input works best.",
-                    "Avalia bends, slides, vibrato, harmônicos, notas abafadas e fantasmas e ligados em notas isoladas. Mudar esta opção zera a pontuação. Prefira o sinal sem efeitos.",
-                )).changed();
-            if session.techniques.enabled() {
-                let (right, judged) = session.techniques.counts();
-                ui.strong(trf!("Techniques: {right}/{judged}", "Técnicas: {right}/{judged}"));
-                if let Some((name, hit)) = session.techniques.last() {
-                    let verdict = if hit { tr("hit", "acerto") } else { tr("miss", "erro") };
-                    ui.label(trf!("Last: {name} ({verdict})", "Última: {name} ({verdict})"));
-                }
-            }
-        });
+        let mut prefs_changed = super::practice_technique::controls(ui, &mut self.practice_prefs.check_techniques, &session.techniques);
         ui.horizontal_wrapped(|ui| {
             if session.beat_count() == 0 {
                 ui.colored_label(
                     palette.warn,
                     tr(
-                        "This track has no notes to check (drums or empty).",
-                        "Esta faixa não tem notas para conferir (bateria ou vazia).",
+                        "No notes to check on this track with these settings.",
+                        "Não há notas para conferir nesta faixa com estas opções.",
                     ),
                 );
                 return;
@@ -2131,6 +2114,7 @@ impl TabPlayerPanel {
         };
         let overlay = TabOverlay {
             marks,
+            techniques: self.practice.as_ref().filter(|(_, i, _)| self.practice_on && *i == self.selected_track).map(|(_, _, s)| &s.techniques.marked),
             bar_heat: heat.as_ref(),
             loop_bars: self.practice_loop.on.then_some(self.practice_loop.bars),
         };

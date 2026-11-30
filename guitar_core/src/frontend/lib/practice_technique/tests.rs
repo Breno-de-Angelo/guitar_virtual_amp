@@ -46,7 +46,6 @@ fn check(kind: Check, input: &[f32], pitch: u8, base: Option<i32>) -> Option<boo
         pitch,
         fundamental: base,
         reference: None,
-        song_end: on + len + 1.0,
     };
     goal.judge(
         History {
@@ -59,6 +58,7 @@ fn check(kind: Check, input: &[f32], pitch: u8, base: Option<i32>) -> Option<boo
         0.08,
         |s| Some(s * SR),
     )
+    .map(|g| g.notes[0])
 }
 fn up(t: f64) -> f64 {
     ((t - 0.045) / 0.26).clamp(0.0, 1.0)
@@ -456,6 +456,56 @@ fn legacy_and_opt_in_use_different_marks_and_reset_their_own_stats() {
         assert!(session.marks().is_empty());
         assert_eq!(session.techniques.counts(), (0, 0));
     }
+}
+
+#[test]
+fn bend_feedback_reports_the_peak_and_time_first_landed() {
+    let s = score(vec![beat(
+        0,
+        vec![TabNote {
+            bend: Some(Bend::up(4, false)),
+            ..note(0)
+        }],
+    )]);
+    let mut session = session(&s, true);
+    play(&mut session, &guitar(|t| up(t) * 200.0), 1.0);
+    let last = session.techniques.last().expect("coaching feedback");
+    let reading = last.bend.expect("measured bend");
+    assert!(last.hit && (reading.peak_cents - 200).abs() <= 5);
+    assert_eq!(reading.target_cents, 200);
+    assert!(matches!(reading.reached_ms, Some(240..=310)), "{reading:?}");
+    assert!(session.techniques.marked.contains(&key(0)));
+    session.clear_marks_in(0..=0);
+    assert!(session.techniques.marked.is_empty());
+    assert_eq!(
+        session.techniques.counts(),
+        (1, 1),
+        "new loop clears badges but keeps totals"
+    );
+}
+
+#[test]
+fn looping_before_a_link_arrives_does_not_grade_the_next_pass_as_its_target() {
+    let s = score(vec![
+        beat(
+            960,
+            vec![TabNote {
+                hammer: true,
+                ..note(0)
+            }],
+        ),
+        beat(1920, vec![note(2)]),
+    ]);
+    let mut session = session(&s, true);
+    let pcm = tone(1.33, |_| 0.0, |_| 0.14, true);
+    let mut frames = 0;
+    for c in pcm.chunks(600) {
+        frames += c.len();
+        session.feed(c, (frames as f64 / SR) % 1.0, true);
+    }
+    assert!(!session.settling());
+    assert_eq!(session.techniques.counts(), (0, 0));
+    assert!(!session.marks().contains_key(&key(0)));
 }
 
 #[test]
