@@ -17,6 +17,9 @@
 //! running that capture, and how long rebuilding it takes on the audio
 //! thread once the file is preloaded.
 
+#[path = "bench_pedal_chain/loop_station.rs"]
+mod loop_station;
+
 use std::time::Instant;
 
 use guitar_core::backend::pedals::pedal::PedalChain;
@@ -93,6 +96,11 @@ fn main() {
         ))],
     );
     bench("full chain (all 17 pedal types)", full_chain());
+    loop_station::bench();
+    loop_station::audit_recording_tap();
+    if std::env::var_os("GVA_BENCH_TAKES").is_some() {
+        loop_station::measure_reamp().expect("offline take benchmark");
+    }
 
     if let Ok(path) = std::env::var("NAM_MODEL") {
         match guitar_core::backend::pedals::nam::preload(&path) {
