@@ -165,6 +165,9 @@ pub struct PracticeRecord {
     pub runs: u32,
     /// Unix seconds of the last run.
     pub last_run_unix: u64,
+    /// Recent per-track attempts; older runs still contribute to the best score.
+    #[serde(default, skip_serializing_if = "super::practice_timing::TimingHistory::is_empty")]
+    pub timing: super::practice_timing::TimingHistory,
 }
 
 // `serde(default)` keeps settings files written by older versions loadable
