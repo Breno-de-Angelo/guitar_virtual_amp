@@ -144,9 +144,13 @@ pub(super) fn shots(dir: &Path, scratch: &Path) {
                     app
                 });
             let practice = tr("🎯 Practice", "🎯 Prática");
-            for _ in 0..80 {
+            // The tab and optional SoundFont load independently. Wait for
+            // both so wide shots don't randomly include a loading spinner.
+            for _ in 0..160 {
                 h.step();
-                if h.query_by_label(practice).is_some() {
+                if h.query_by_label(practice).is_some()
+                    && (soundfont.is_none() || player.has_synth())
+                {
                     break;
                 }
                 std::thread::sleep(std::time::Duration::from_millis(15));
