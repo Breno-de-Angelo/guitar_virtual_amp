@@ -31,7 +31,10 @@ use crate::shared::i18n::tr;
 use crate::trf;
 
 pub use client::{PendingSignIn, SpotifyClient};
-pub use types::{Context, Device, PlayHistory, PlaybackState, Playlist, Track};
+pub use types::{
+    Context, Device, ExternalUrls, Image, LikedPage, PlayHistory, PlaybackState, Playlist,
+    SearchArtist, SearchKind, SearchResults, Track,
+};
 
 pub const ACCOUNTS_BASE: &str = "https://accounts.spotify.com";
 pub const API_BASE: &str = "https://api.spotify.com/v1";
@@ -46,6 +49,7 @@ pub const DEFAULT_REDIRECT_PORT: u16 = 47824;
 /// - `user-read-currently-playing`: the queue (`GET /me/player/queue`
 ///   needs it besides `user-read-playback-state`).
 /// - `user-read-recently-played`: the last songs played.
+/// - `user-library-read`: read the user's Liked Songs.
 ///
 /// The queue and the recently played songs are the only way to reach the
 /// songs of Daily Mixes and artist radios: since November 2024 the Web API
@@ -58,6 +62,7 @@ pub const SCOPES: &[&str] = &[
     "user-modify-playback-state",
     "user-read-currently-playing",
     "user-read-recently-played",
+    "user-library-read",
 ];
 
 pub fn client_id() -> Option<String> {

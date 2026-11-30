@@ -6,6 +6,7 @@ use serde::Deserialize;
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
 pub struct Image {
+    #[serde(default, deserialize_with = "null_as_default")]
     pub url: String,
     #[serde(default)]
     pub width: Option<u32>,
@@ -14,11 +15,11 @@ pub struct Image {
 /// Smallest image at least `min_px` wide (Spotify lists them large first),
 /// or the last one if none is that big.
 pub fn pick_image(images: &[Image], min_px: u32) -> Option<&str> {
-    images
-        .iter()
+    let mut usable = images.iter().filter(|i| !i.url.is_empty());
+    usable.clone()
         .filter(|i| i.width.is_none_or(|w| w >= min_px))
         .min_by_key(|i| i.width.unwrap_or(u32::MAX))
-        .or(images.last())
+        .or_else(|| usable.next_back())
         .map(|i| i.url.as_str())
 }
 
@@ -29,8 +30,9 @@ pub struct ExternalUrls {
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[serde(bound(deserialize = "T: Deserialize<'de>"))]
 pub struct Paging<T> {
-    #[serde(default = "Vec::new")]
+    #[serde(default = "Vec::new", deserialize_with = "null_as_default")]
     pub items: Vec<T>,
     #[serde(default)]
     pub next: Option<String>,
@@ -83,15 +85,61 @@ impl Playlist {
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
 pub struct Artist {
+    #[serde(default, deserialize_with = "null_as_default")]
     pub name: String,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
 pub struct Album {
-    #[serde(default)]
-    pub name: String,
     #[serde(default, deserialize_with = "null_as_default")]
+    pub name: String,
+    #[serde(default, deserialize_with = "non_null_items")]
     pub images: Vec<Image>,
+}
+
+/// One Web API search type per request (development-mode limit: 10).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SearchKind {
+    Tracks,
+    Artists,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+pub struct SearchArtist {
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub id: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub name: String,
+    #[serde(default, deserialize_with = "non_null_items")]
+    pub images: Vec<Image>,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub external_urls: ExternalUrls,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SearchResults {
+    pub tracks: Vec<Track>,
+    pub artists: Vec<SearchArtist>,
+}
+
+#[derive(Default, Deserialize)]
+pub(crate) struct SearchPage {
+    pub tracks: Option<Paging<Option<Track>>>,
+    pub artists: Option<Paging<Option<SearchArtist>>>,
+}
+
+#[derive(Default, Deserialize)]
+pub(crate) struct SavedTrack {
+    pub track: Option<Track>,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub is_local: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct LikedPage {
+    pub tracks: Vec<Track>,
+    /// Offset in the *unfiltered* library, not the number of visible tracks.
+    pub next_offset: Option<u32>,
 }
 
 /// A track (or, for `kind == "episode"`, a podcast episode, which the app
@@ -101,20 +149,23 @@ pub struct Track {
     /// `None` for local files.
     #[serde(default)]
     pub id: Option<String>,
+    #[serde(default, deserialize_with = "null_as_default")]
     pub name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub uri: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub duration_ms: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "non_null_items")]
     pub artists: Vec<Artist>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub album: Album,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub external_urls: ExternalUrls,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub is_local: bool,
-    #[serde(rename = "type", default)]
+    /// Present when the market/availability check was made by Spotify.
+    pub is_playable: Option<bool>,
+    #[serde(rename = "type", default, deserialize_with = "null_as_default")]
     pub kind: String,
 }
 
@@ -128,7 +179,10 @@ impl Track {
     }
 
     pub fn is_playable_track(&self) -> bool {
-        self.kind == "track" && !self.is_local && self.id.is_some()
+        self.kind == "track"
+            && !self.is_local
+            && self.is_playable != Some(false)
+            && self.id.as_deref().is_some_and(|id| !id.trim().is_empty())
     }
 }
 
@@ -143,18 +197,27 @@ pub struct PlaylistItem {
 pub struct Device {
     #[serde(default)]
     pub id: Option<String>,
+    #[serde(default, deserialize_with = "null_as_default")]
     pub name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub is_active: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub is_restricted: bool,
-    #[serde(rename = "type", default)]
+    #[serde(rename = "type", default, deserialize_with = "null_as_default")]
     pub kind: String,
+}
+
+impl Device {
+    /// Connect IDs are opaque (not Spotify catalog IDs). A restricted
+    /// device can be displayed, but does not accept playback commands.
+    pub fn transferable(&self) -> bool {
+        !self.is_restricted && self.id.as_deref().is_some_and(|id| !id.trim().is_empty())
+    }
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
 pub struct Devices {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "non_null_items")]
     pub devices: Vec<Device>,
 }
 
@@ -260,6 +323,16 @@ pub(crate) struct OAuthErrorBody {
     pub error: String,
     #[serde(default)]
     pub error_description: Option<String>,
+}
+
+/// A null list (or null entries inside it) needn't hide the other metadata.
+fn non_null_items<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    let items = Option::<Vec<Option<T>>>::deserialize(deserializer)?;
+    Ok(items.unwrap_or_default().into_iter().flatten().collect())
 }
 
 fn null_as_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>

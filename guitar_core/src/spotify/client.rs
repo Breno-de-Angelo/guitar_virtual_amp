@@ -1,26 +1,27 @@
-//! Blocking Spotify Web API client. Every method does network I/O, so call
-//! them from a worker thread, never from the UI or audio thread.
+//! Blocking Spotify Web API client. Run requests on worker threads. Session
+//! and scope queries are local and never wait for an HTTP request.
 //!
 //! Sign-in is Authorization Code with PKCE and a loopback redirect, sharing
 //! the listener/PKCE helpers with the TONE3000 client. Tokens are stored in
 //! the app data dir with owner-only permissions and refreshed before they
 //! expire; a revoked refresh token sends the user back to sign-in.
 //!
-//! HTTP 429 is retried after the `Retry-After` delay (exponential backoff
-//! when the header is missing), up to a short cap; 5xx is retried twice.
+//! A 429 immediately starts a cooldown shared by every clone; 5xx is
+//! retried twice. A rejected access token gets one refresh and retry.
 
 use std::net::TcpListener;
 use std::path::PathBuf;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::de::DeserializeOwned;
 use serde_json::json;
 
 use super::types::{
-    Device, Devices, ErrorBody, Named, OAuthErrorBody, Paging, PlayHistory, PlaybackState,
-    Playlist, PlaylistItem, Queue, Track, User,
+    Device, Devices, ErrorBody, LikedPage, Named, OAuthErrorBody, Paging, PlayHistory,
+    PlaybackState, Playlist, PlaylistItem, Queue, SavedTrack, SearchKind, SearchPage, SearchResults,
+    Track, User,
 };
 use super::{ACCOUNTS_BASE, API_BASE, SCOPES, SpotifyError, redirect_uri};
 use crate::shared::i18n::tr;
@@ -33,10 +34,11 @@ use crate::tone3000::storage::{load_session, save_session};
 use crate::trf;
 
 const EXPIRY_MARGIN_SECS: u64 = 60;
-/// Longest `Retry-After` the client sleeps through before giving up.
-const MAX_RETRY_WAIT_SECS: u64 = 10;
-const MAX_ATTEMPTS: u32 = 4;
+/// Spotify documents Retry-After in seconds. Missing/invalid headers must
+/// still suppress the 5-second playback poll and simultaneous UI requests.
+const DEFAULT_COOLDOWN_SECS: u64 = 30;
 const PAGE_SIZE: u32 = 50;
+const SEARCH_LIMIT: usize = 10;
 const MAX_PLAYLISTS: u32 = 1000;
 const MAX_PLAYLIST_TRACKS: u32 = 2000;
 /// The most `GET /me/player/recently-played` returns.
@@ -98,18 +100,54 @@ pub(crate) fn play_body(context_uri: Option<&str>, track_uri: &str) -> serde_jso
     }
 }
 
-/// Whether a session granted `scope` (space-separated) lacks any of
-/// [`SCOPES`]. Sessions saved before the app recorded scopes have `None`.
-pub(crate) fn lacks_scopes(scope: Option<&str>) -> bool {
-    let granted: Vec<&str> = scope.unwrap_or_default().split_whitespace().collect();
-    SCOPES.iter().any(|s| !granted.contains(s))
+fn granted_scope(granted: Option<&str>, scope: &str) -> bool {
+    granted
+        .unwrap_or_default()
+        .split_ascii_whitespace()
+        .any(|s| s == scope)
 }
 
-/// Seconds to wait before retry number `attempt` (0-based) of a 429.
-pub(crate) fn retry_delay_secs(retry_after: Option<&str>, attempt: u32) -> u64 {
-    retry_after
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .unwrap_or(1u64 << attempt.min(5))
+/// Sessions saved before the app recorded scopes have `None`.
+pub(crate) fn lacks_scopes(scope: Option<&str>) -> bool {
+    SCOPES.iter().any(|s| !granted_scope(scope, s))
+}
+
+/// Keep a start time and duration rather than adding an untrusted header
+/// to an Instant (even a huge, valid number of seconds must not overflow).
+#[derive(Default)]
+struct Cooldown(Option<(Instant, Duration)>);
+
+impl Cooldown {
+    fn remaining(&self, now: Instant) -> Duration {
+        self.0.map_or(Duration::ZERO, |(start, wait)| {
+            wait.saturating_sub(now.saturating_duration_since(start))
+        })
+    }
+
+    fn observe(&mut self, now: Instant, retry_after: Option<&str>) -> SpotifyError {
+        let seconds = retry_after
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|&s| s > 0)
+            .unwrap_or(DEFAULT_COOLDOWN_SECS);
+        // Two already-in-flight requests may receive different Retry-Afters.
+        let remaining = self.remaining(now).max(Duration::from_secs(seconds));
+        self.0 = Some((now, remaining));
+        Self::error(remaining)
+    }
+
+    fn check(&self, now: Instant) -> Result<(), SpotifyError> {
+        let remaining = self.remaining(now);
+        if remaining.is_zero() {
+            Ok(())
+        } else {
+            Err(Self::error(remaining))
+        }
+    }
+
+    fn error(remaining: Duration) -> SpotifyError {
+        let seconds = remaining.as_secs().saturating_add(u64::from(remaining.subsec_nanos() != 0));
+        SpotifyError::RateLimited { retry_after_secs: seconds }
+    }
 }
 
 fn from_tone3000(error: Tone3000Error) -> SpotifyError {
@@ -156,6 +194,7 @@ pub struct PendingSignIn {
     pkce: Pkce,
     state: String,
     redirect_uri: String,
+    epoch: u64,
     pub url: String,
 }
 
@@ -186,7 +225,25 @@ impl PendingSignIn {
             .ok_or_else(|| SpotifyError::OAuth(
                     tr("Spotify didn't return a code", "o Spotify não devolveu um código").into(),
                 ))?;
-        client.exchange_code(&code, &self.pkce.verifier, &self.redirect_uri)
+        client.exchange_code(&code, &self.pkce.verifier, &self.redirect_uri, self.epoch, cancel)
+    }
+}
+
+struct SessionState {
+    /// Changes on interactive sign-in, sign-out or invalidation, not refresh.
+    epoch: u64,
+    /// Each successful refresh publishes a distinct token snapshot, even
+    /// if Spotify happens to return the same access token string.
+    session: Option<Arc<Session>>,
+}
+
+impl SessionState {
+    fn check_epoch(&self, epoch: u64) -> Result<(), SpotifyError> {
+        if self.epoch == epoch {
+            Ok(())
+        } else {
+            Err(SpotifyError::Cancelled)
+        }
     }
 }
 
@@ -194,8 +251,13 @@ struct Inner {
     agent: ureq::Agent,
     client_id: String,
     redirect_port: u16,
-    session: Mutex<Option<Session>>,
+    auth: Mutex<SessionState>,
+    /// Only workers acquire this; UI state queries need only `auth`.
+    refresh: Mutex<()>,
+    cooldown: Mutex<Cooldown>,
     session_path: Option<PathBuf>,
+    #[cfg(test)]
+    loopback_port: Option<u16>,
 }
 
 /// Cheap to clone; clones share the session.
@@ -238,46 +300,64 @@ impl SpotifyClient {
                 agent: ureq::Agent::new_with_config(config),
                 client_id,
                 redirect_port,
-                session: Mutex::new(session),
+                auth: Mutex::new(SessionState { epoch: 0, session: session.map(Arc::new) }),
+                refresh: Mutex::new(()),
+                cooldown: Mutex::new(Cooldown::default()),
                 session_path,
+                #[cfg(test)]
+                loopback_port: None,
             }),
         }
     }
 
     pub fn is_signed_in(&self) -> bool {
-        self.inner.session.lock().unwrap().is_some()
+        self.inner.auth.lock().unwrap().session.is_some()
+    }
+
+    /// Whether this session actually granted this exact permission (not
+    /// whether the app requested it in the current version).
+    pub fn has_scope(&self, scope: &str) -> bool {
+        self.inner.auth.lock().unwrap().session.as_ref()
+            .is_some_and(|s| granted_scope(s.scope.as_deref(), scope))
     }
 
     /// Signed in, but without some of the permissions the app now asks for
     /// (the session predates them): connecting again grants them.
     pub fn lacks_scopes(&self) -> bool {
-        self.inner
-            .session
-            .lock()
-            .unwrap()
-            .as_ref()
+        self.inner.auth.lock().unwrap().session.as_ref()
             .is_some_and(|s| lacks_scopes(s.scope.as_deref()))
     }
 
     /// Forgets the tokens, on disk too. Revoking the app's access entirely
     /// is done by the user at spotify.com/account/apps.
     pub fn sign_out(&self) {
-        *self.inner.session.lock().unwrap() = None;
-        if let Some(path) = &self.inner.session_path {
-            let _ = std::fs::remove_file(path);
+        self.clear_session(&mut self.inner.auth.lock().unwrap());
+    }
+
+    // Order the on-disk write/removal with the in-memory change. In
+    // particular a stale refresh cannot recreate session.json after sign-out.
+    fn clear_session(&self, state: &mut SessionState) {
+        state.epoch += 1;
+        state.session = None;
+        if let Some(path) = &self.inner.session_path
+            && let Err(e) = std::fs::remove_file(path)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            log::warn!("could not remove Spotify session: {e}");
         }
     }
 
-    fn store_session(&self, session: Session) {
+    fn store_session(&self, state: &mut SessionState, session: Session) {
         if let Some(path) = &self.inner.session_path
             && let Err(e) = save_session(path, &session)
         {
             log::warn!("could not save Spotify session: {e}");
         }
-        *self.inner.session.lock().unwrap() = Some(session);
+        state.session = Some(Arc::new(session));
     }
 
     pub fn begin_sign_in(&self) -> Result<PendingSignIn, SpotifyError> {
+        let epoch = self.inner.auth.lock().unwrap().epoch;
         let port = self.inner.redirect_port;
         let mut attempt = 0;
         let listener = loop {
@@ -304,18 +384,44 @@ impl SpotifyClient {
             pkce,
             state,
             redirect_uri,
+            epoch,
             url,
         })
     }
 
+    fn endpoint(&self, base: &str, path: &str) -> String {
+        #[cfg(test)]
+        if let Some(port) = self.inner.loopback_port {
+            let prefix = if base == API_BASE { "/v1" } else { "" };
+            return format!("http://127.0.0.1:{port}{prefix}{path}");
+        }
+        format!("{base}{path}")
+    }
+
+    fn check_cooldown(&self) -> Result<(), SpotifyError> {
+        self.inner.cooldown.lock().unwrap().check(Instant::now())
+    }
+
+    fn rate_limited(&self, response: &ureq::http::Response<ureq::Body>) -> SpotifyError {
+        let after = response.headers().get("retry-after").and_then(|h| h.to_str().ok());
+        self.inner.cooldown.lock().unwrap().observe(Instant::now(), after)
+    }
+
     fn post_token(&self, form: &[(&str, &str)]) -> Result<TokenResponse, SpotifyError> {
+        self.check_cooldown()?;
         let mut response = self
             .inner
             .agent
-            .post(format!("{ACCOUNTS_BASE}/api/token"))
+            .post(self.endpoint(ACCOUNTS_BASE, "/api/token"))
             .send_form(form.iter().copied())
             .map_err(http_error)?;
         let status = response.status().as_u16();
+        if status == 429 {
+            return Err(self.rate_limited(&response));
+        }
+        if matches!(status, 401 | 403) {
+            return Err(SpotifyError::NotSignedIn);
+        }
         let body = response
             .body_mut()
             .with_config()
@@ -349,7 +455,7 @@ impl SpotifyClient {
                 .refresh_token
                 .or_else(|| previous.map(|p| p.refresh_token.clone()))
                 .unwrap_or_default(),
-            expires_at: now_secs() + token.expires_in.unwrap_or(3600),
+            expires_at: now_secs().saturating_add(token.expires_in.unwrap_or(3600)),
             scope: token.scope.or_else(|| previous.and_then(|p| p.scope.clone())),
         }
     }
@@ -359,45 +465,70 @@ impl SpotifyClient {
         code: &str,
         verifier: &str,
         redirect_uri: &str,
+        epoch: u64,
+        cancel: &AtomicBool,
     ) -> Result<(), SpotifyError> {
+        self.inner.auth.lock().unwrap().check_epoch(epoch)?;
         let token = self.post_token(&[
             ("grant_type", "authorization_code"),
             ("code", code),
             ("redirect_uri", redirect_uri),
             ("client_id", &self.inner.client_id),
             ("code_verifier", verifier),
-        ])?;
-        self.store_session(Self::session_from(token, None));
+        ]);
+        let mut state = self.inner.auth.lock().unwrap();
+        state.check_epoch(epoch)?;
+        if cancel.load(Ordering::Relaxed) {
+            return Err(SpotifyError::Cancelled);
+        }
+        let session = Self::session_from(token?, None);
+        state.epoch += 1;
+        self.store_session(&mut state, session);
         Ok(())
     }
 
-    fn access_token(&self, force_refresh: bool) -> Result<String, SpotifyError> {
-        let mut guard = self.inner.session.lock().unwrap();
-        let session = guard.as_ref().ok_or(SpotifyError::NotSignedIn)?.clone();
-        if !force_refresh && session.expires_at > now_secs() + EXPIRY_MARGIN_SECS {
-            return Ok(session.access_token);
+    fn session(&self, epoch: u64) -> Result<Arc<Session>, SpotifyError> {
+        let state = self.inner.auth.lock().unwrap();
+        state.check_epoch(epoch)?;
+        state.session.clone().ok_or(SpotifyError::NotSignedIn)
+    }
+
+    /// Serialize refreshes between workers, but never hold the UI-visible
+    /// auth lock over HTTP. A concurrent 401 for the old snapshot can use
+    /// the refresh already performed by another worker.
+    fn refresh_if_needed(
+        &self,
+        epoch: u64,
+        rejected: Option<&Arc<Session>>,
+    ) -> Result<(), SpotifyError> {
+        self.check_cooldown()?;
+        let _worker = self.inner.refresh.lock().unwrap();
+        let session = self.session(epoch)?;
+        let needs_refresh = match rejected {
+            Some(used) => Arc::ptr_eq(used, &session),
+            None => session.expires_at <= now_secs() + EXPIRY_MARGIN_SECS,
+        };
+        if !needs_refresh {
+            return Ok(());
         }
-        // Lock held across the refresh so parallel requests don't race.
-        match self.post_token(&[
-            ("grant_type", "refresh_token"),
-            ("refresh_token", &session.refresh_token),
-            ("client_id", &self.inner.client_id),
-        ]) {
+        let result = if session.refresh_token.trim().is_empty() {
+            Err(SpotifyError::NotSignedIn)
+        } else {
+            self.post_token(&[
+                ("grant_type", "refresh_token"),
+                ("refresh_token", &session.refresh_token),
+                ("client_id", &self.inner.client_id),
+            ])
+        };
+        let mut state = self.inner.auth.lock().unwrap();
+        state.check_epoch(epoch)?;
+        match result {
             Ok(token) => {
-                let fresh = Self::session_from(token, Some(&session));
-                if let Some(path) = &self.inner.session_path {
-                    let _ = save_session(path, &fresh);
-                }
-                let access = fresh.access_token.clone();
-                *guard = Some(fresh);
-                Ok(access)
+                self.store_session(&mut state, Self::session_from(token, Some(&session)));
+                Ok(())
             }
             Err(SpotifyError::NotSignedIn) => {
-                *guard = None;
-                drop(guard);
-                if let Some(path) = &self.inner.session_path {
-                    let _ = std::fs::remove_file(path);
-                }
+                self.clear_session(&mut state);
                 Err(SpotifyError::NotSignedIn)
             }
             Err(other) => Err(other),
@@ -412,12 +543,15 @@ impl SpotifyClient {
         path: &str,
         body: Option<&serde_json::Value>,
     ) -> Result<Option<Vec<u8>>, SpotifyError> {
-        let url = format!("{API_BASE}{path}");
-        let mut refreshed = false;
-        let mut attempt = 0;
+        let url = self.endpoint(API_BASE, path);
+        let epoch = self.inner.auth.lock().unwrap().epoch;
+        self.refresh_if_needed(epoch, None)?;
+        let mut retried_401 = false;
+        let mut server_retries = 0;
         loop {
-            let token = self.access_token(refreshed)?;
-            let auth = format!("Bearer {token}");
+            let session = self.session(epoch)?;
+            self.check_cooldown()?;
+            let auth = format!("Bearer {}", session.access_token);
             let agent = &self.inner.agent;
             let result = match method {
                 Method::Get => agent.get(&url).header("Authorization", &auth).call(),
@@ -435,54 +569,50 @@ impl SpotifyClient {
             };
             let mut response = result.map_err(http_error)?;
             let status = response.status().as_u16();
-            let retry_after = response
-                .headers()
-                .get("retry-after")
-                .and_then(|v| v.to_str().ok())
-                .map(str::to_string);
+            if status == 429 {
+                // Don't wait for the body or sleep on the worker. Gate all
+                // clones immediately; the UI can show the wait and retry.
+                return Err(self.rate_limited(&response));
+            }
             let bytes = response
                 .body_mut()
                 .with_config()
                 .limit(MAX_RESPONSE_BYTES)
                 .read_to_vec()
                 .map_err(http_error)?;
+            self.inner.auth.lock().unwrap().check_epoch(epoch)?;
             match status {
                 200..=299 => return Ok((!bytes.is_empty() && status != 204).then_some(bytes)),
-                // A valid token without the permission: refreshing won't help,
-                // and it isn't a lost session.
-                401 if api_error(status, &bytes).is_missing_scope() => {
-                    return Err(api_error(status, &bytes));
-                }
-                401 if !refreshed => refreshed = true,
-                401 => return Err(SpotifyError::NotSignedIn),
-                429 => {
-                    let wait = retry_delay_secs(retry_after.as_deref(), attempt);
-                    if attempt + 1 >= MAX_ATTEMPTS || wait > MAX_RETRY_WAIT_SECS {
-                        return Err(SpotifyError::RateLimited {
-                            retry_after_secs: wait,
-                        });
+                401 => {
+                    let error = api_error(status, &bytes);
+                    if error.is_missing_scope() {
+                        return Err(error); // Refresh cannot grant new permissions.
                     }
-                    std::thread::sleep(Duration::from_secs(wait));
+                    if retried_401 {
+                        let mut state = self.inner.auth.lock().unwrap();
+                        if state.session.as_ref().is_some_and(|s| Arc::ptr_eq(s, &session)) {
+                            self.clear_session(&mut state);
+                            return Err(SpotifyError::NotSignedIn);
+                        }
+                        return Err(SpotifyError::Cancelled); // Newer credentials won the race.
+                    }
+                    retried_401 = true;
+                    self.refresh_if_needed(epoch, Some(&session))?;
                 }
-                500 | 502 | 503 | 504 if attempt < 2 => {
-                    std::thread::sleep(Duration::from_secs(1u64 << attempt));
+                500 | 502 | 503 | 504 if server_retries < 2 => {
+                    std::thread::sleep(Duration::from_secs(1u64 << server_retries));
+                    server_retries += 1;
                 }
                 _ => return Err(api_error(status, &bytes)),
-            }
-            attempt += 1;
-            if attempt >= MAX_ATTEMPTS {
-                return Err(SpotifyError::Http(trf!(
-                    "{path}: no valid response after {MAX_ATTEMPTS} attempts",
-                    "{path}: sem resposta válida após {MAX_ATTEMPTS} tentativas"
-                )));
             }
         }
     }
 
     fn get_json<T: DeserializeOwned>(&self, path: &str) -> Result<Option<T>, SpotifyError> {
         match self.call(Method::Get, path, None)? {
-            Some(bytes) => serde_json::from_slice(&bytes)
-                .map(Some)
+            // Treat a JSON null like HTTP 204, just as we do for null
+            // members of Spotify's paging and playback responses.
+            Some(bytes) => serde_json::from_slice::<Option<T>>(&bytes)
                 .map_err(|e| SpotifyError::Other(trf!(
                     "unexpected response from {path}: {e}",
                     "resposta inesperada de {path}: {e}"
@@ -545,6 +675,57 @@ impl SpotifyClient {
         Ok(tracks)
     }
 
+    /// One page, only on request. Never follow `next` (an external URL)
+    /// and never advance by the filtered count: an entire page may be local.
+    pub fn liked_songs(&self, offset: u32) -> Result<LikedPage, SpotifyError> {
+        let path = format!("/me/tracks?limit={PAGE_SIZE}&offset={offset}");
+        let page: Paging<Option<SavedTrack>> = self.get_json(&path)?.unwrap_or_default();
+        let next_offset = if page.next.is_some() && !page.items.is_empty() {
+            offset.checked_add(page.items.len() as u32)
+        } else {
+            None
+        };
+        let tracks = page.items.into_iter()
+            .flatten()
+            .filter(|entry| !entry.is_local)
+            .filter_map(|entry| entry.track)
+            .filter(Track::is_playable_track)
+            .collect();
+        Ok(LikedPage { tracks, next_offset })
+    }
+
+    /// Search exactly one catalog type; do not paginate development-mode results.
+    pub fn search(&self, query: &str, kind: SearchKind) -> Result<SearchResults, SpotifyError> {
+        let query = query.trim();
+        if query.is_empty() {
+            return Ok(SearchResults::default());
+        }
+        let api_type = match kind {
+            SearchKind::Tracks => "track",
+            SearchKind::Artists => "artist",
+        };
+        let path = format!("/search?q={}&type={api_type}&limit={SEARCH_LIMIT}", url_encode(query));
+        let page: SearchPage = self.get_json(&path)?.unwrap_or_default();
+        let mut results = SearchResults::default();
+        match kind {
+            SearchKind::Tracks => {
+                results.tracks = page.tracks.unwrap_or_default().items.into_iter()
+                    .flatten()
+                    .filter(Track::is_playable_track)
+                    .take(SEARCH_LIMIT)
+                    .collect();
+            }
+            SearchKind::Artists => {
+                results.artists = page.artists.unwrap_or_default().items.into_iter()
+                    .flatten()
+                    .filter(|a| is_valid_id(&a.id))
+                    .take(SEARCH_LIMIT)
+                    .collect();
+            }
+        }
+        Ok(results)
+    }
+
     /// The song playing and the ones queued after it, each once. This is
     /// how the songs of a Daily Mix or artist radio can be listed: the API
     /// doesn't give those playlists' items.
@@ -598,6 +779,29 @@ impl SpotifyClient {
             .devices)
     }
 
+    /// Transfer to exactly one Connect device. Omitting `play` preserves
+    /// the current play/pause state on the destination device.
+    pub fn transfer_playback(&self, device_id: &str) -> Result<(), SpotifyError> {
+        if device_id.trim().is_empty() {
+            return Err(SpotifyError::Other(
+                tr("missing device ID", "ID do aparelho ausente").into(),
+            ));
+        }
+        let body = json!({ "device_ids": [device_id] });
+        self.call(Method::Put, "/me/player", Some(&body)).map(|_| ())
+    }
+
+    /// Start the artist context, rather than a single track or a playlist.
+    pub fn play_artist(&self, id: &str) -> Result<(), SpotifyError> {
+        if !is_valid_id(id) {
+            return Err(SpotifyError::Other(
+                tr("invalid artist ID", "ID do artista inválido").into(),
+            ));
+        }
+        let body = json!({ "context_uri": format!("spotify:artist:{id}") });
+        self.call(Method::Put, "/me/player/play", Some(&body)).map(|_| ())
+    }
+
     fn device_query(device_id: Option<&str>) -> String {
         device_id
             .map(|id| format!("?device_id={}", url_encode(id)))
@@ -616,7 +820,7 @@ impl SpotifyClient {
                 let device = self
                     .devices()?
                     .into_iter()
-                    .find(|d| !d.is_restricted && d.id.is_some())
+                    .find(Device::transferable)
                     .ok_or(error)?;
                 self.play_on(device.id.as_deref(), context_uri, track_uri)
             }
@@ -666,6 +870,9 @@ impl SpotifyClient {
 }
 
 #[cfg(test)]
+mod offline_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::tone3000::client::pkce_challenge;
@@ -683,7 +890,7 @@ mod tests {
         assert!(url.contains("code_challenge_method=S256"));
         assert!(url.contains(&format!("code_challenge={}", pkce.challenge)));
         assert!(url.contains("redirect_uri=http%3A%2F%2F127.0.0.1%3A47824%2Fcallback"));
-        assert!(url.contains("scope=playlist-read-private%20playlist-read-collaborative%20user-read-playback-state%20user-modify-playback-state%20user-read-currently-playing%20user-read-recently-played"));
+        assert_eq!(url.split_once("&scope=").unwrap().1, "playlist-read-private%20playlist-read-collaborative%20user-read-playback-state%20user-modify-playback-state%20user-read-currently-playing%20user-read-recently-played%20user-library-read");
         assert!(!url.contains("client_secret"));
     }
 
@@ -694,10 +901,13 @@ mod tests {
             "playlist-read-private playlist-read-collaborative user-read-playback-state user-modify-playback-state"
         )));
         assert!(!lacks_scopes(Some(&SCOPES.join(" "))));
+        // A current session missing only the Liked Songs grant needs an upgrade.
+        let old: Vec<_> = SCOPES.iter().copied().filter(|&s| s != "user-library-read").collect();
+        assert!(lacks_scopes(Some(&old.join(" "))));
         // Order and extra scopes don't matter.
         let mut granted: Vec<&str> = SCOPES.to_vec();
         granted.reverse();
-        granted.push("user-library-read");
+        granted.push("user-top-read");
         assert!(!lacks_scopes(Some(&granted.join(" "))));
     }
 
@@ -744,12 +954,22 @@ mod tests {
     }
 
     #[test]
-    fn retry_delay_honors_retry_after_then_backs_off() {
-        assert_eq!(retry_delay_secs(Some("7"), 0), 7);
-        assert_eq!(retry_delay_secs(Some(" 3 "), 2), 3);
-        assert_eq!(retry_delay_secs(None, 0), 1);
-        assert_eq!(retry_delay_secs(None, 2), 4);
-        assert_eq!(retry_delay_secs(Some("soon"), 1), 2);
+    fn cooldown_uses_the_later_deadline_and_never_allows_an_early_retry() {
+        let start = Instant::now();
+        let limited = |retry_after_secs| SpotifyError::RateLimited { retry_after_secs };
+        let mut cooldown = Cooldown::default();
+        assert_eq!(cooldown.check(start), Ok(()));
+        assert_eq!(cooldown.observe(start, Some(" 7 ")), limited(7));
+        let halfway = start + Duration::from_millis(2500);
+        assert_eq!(cooldown.observe(halfway, Some("1")), limited(5));
+        assert_eq!(cooldown.check(start + Duration::from_millis(6999)), Err(limited(1)));
+        assert_eq!(cooldown.check(start + Duration::from_secs(7)), Ok(()));
+        for header in [None, Some(""), Some("soon"), Some("0"), Some("-1")] {
+            let mut cooldown = Cooldown::default();
+            assert_eq!(cooldown.observe(start, header), limited(30));
+        }
+        let mut cooldown = Cooldown::default();
+        assert_eq!(cooldown.observe(start, Some(&u64::MAX.to_string())), limited(u64::MAX));
     }
 
     #[test]
