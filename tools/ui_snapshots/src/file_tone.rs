@@ -96,11 +96,12 @@ pub(super) fn shots(dir: &Path, scratch: &Path) {
             }
             // Track two has no saved song preset and its only amp is bypassed.
             // It must keep the GM suggestion; the dry draft takes a separate tap.
-            let guitar = h
-                .get_all_by_label("Guitar")
-                .min_by(|a, b| a.rect().top().total_cmp(&b.rect().top()))
-                .expect("track selector");
-            guitar.click();
+            // The name beside Solo is a mixer mute checkbox, not the track
+            // selector. The first transport combo is Show, before Count-in.
+            h.get_all_by_role(eframe::egui::accesskit::Role::ComboBox)
+                .next()
+                .expect("track selector")
+                .click();
             h.run_steps(2);
             h.get_all_by_label("Rhythm")
                 .min_by(|a, b| a.rect().top().total_cmp(&b.rect().top()))
