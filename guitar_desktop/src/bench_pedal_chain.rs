@@ -1,21 +1,20 @@
-//! Real-time budget check for the DSP hot path (see ROADMAP.md Phase 3 request
-//! to "test and assure the current implementation is satisfying real-time
-//! requirements").
+//! Offline timing of `PedalChain::process_block`, not the whole audio callback.
 //!
-//! The cpal output callback (`guitar_core::backend::capture::build_output_stream`)
-//! runs `PedalChain::process_block` on each callback's samples; at
-//! `GLOBAL_CONFIG`'s 48kHz the chain has ~20.83us per sample before the
-//! callback risks under-running the audio device's buffer. Blocks here are
-//! `BLOCK_FRAMES` long, the app's default buffer size. This binary builds
-//! the worst realistic case -- every pedal type in the chain at once, each
-//! with default params -- and measures wall-clock time per sample against
-//! that budget. Run with `cargo run --release -p guitar_desktop --bin
-//! bench_pedal_chain` (use `--release`; DSP code is not fast enough in debug
-//! builds to be representative of real playback).
+//! ```text
+//! cargo run --release -p guitar_desktop --bin bench_pedal_chain
+//! cargo run --release -p guitar_desktop --bin bench_pedal_chain -- --palette
+//! ```
 //!
-//! Set `NAM_MODEL=/path/to/capture.nam` to also measure a NAM Model pedal
-//! running that capture, and how long rebuilding it takes on the audio
-//! thread once the file is preloaded.
+//! With no arguments, measure empty, Amp and a fixed legacy 17-pedal chain
+//! at 128 frames. Set `NAM_MODEL=/path/to/capture.nam` to also time cached
+//! rebuilds, NAM alone and the legacy chain with NAM. `--palette` instead
+//! measures empty, four individual default pedals and their chain at 64 and
+//! 128 frames. These are benchmark block sizes, not device defaults.
+//!
+//! Each case starts with a fresh mono chain. Feed a repeating i16 square wave
+//! (+8000 for 16 samples, -8000 for 16), warm up for 48,000 samples, then time
+//! 240,000 samples including the input copy per block. Compare the mean (not
+//! the worst case) with the time to play one block at 48 kHz.
 
 use std::time::Instant;
 
@@ -23,16 +22,16 @@ use guitar_core::backend::pedals::pedal::PedalChain;
 use guitar_core::shared::config::GLOBAL_CONFIG;
 use guitar_core::shared::pedals::{
     AmpParams, CabinetParams, ChorusParams, CompressorParams, DelayParams, DistortionParams,
-    EqParams, FlangerParams, LooperParams, LowPassParams, NamParams, NoiseGateParams, OctaverParams,
-    PedalDescription, PedalInstance, PhaserParams, PitchShifterParams, ReverbParams,
-    TremoloParams, WahWahParams,
+    EnvelopeFilterParams, EqParams, FlangerParams, FuzzParams, HarmonicTremoloParams, LooperParams,
+    LowPassParams, NamParams, NoiseGateParams, OctaverParams, PedalDescription, PedalInstance,
+    PhaserParams, PitchShifterParams, ReverbParams, TapeEchoParams, TremoloParams, WahWahParams,
 };
 
 const WARMUP_SAMPLES: usize = 48_000;
-const BLOCK_FRAMES: usize = 128;
+const LEGACY_FRAMES: usize = 128;
 const MEASURED_SAMPLES: usize = 48_000 * 5;
 
-fn full_chain() -> Vec<PedalInstance> {
+fn legacy_chain() -> Vec<PedalInstance> {
     vec![
         PedalInstance::new(PedalDescription::NoiseGate(NoiseGateParams::default())),
         PedalInstance::new(PedalDescription::Compressor(CompressorParams::default())),
@@ -54,49 +53,79 @@ fn full_chain() -> Vec<PedalInstance> {
     ]
 }
 
-fn bench(label: &str, description: Vec<PedalInstance>) {
+fn bench(label: &str, description: Vec<PedalInstance>, frames: usize) {
     let mut chain = PedalChain::from_description(description);
-    // Square-ish test signal, fed in callback-sized blocks. Warm up first so
-    // steady-state cost is measured, not first-call allocation noise.
-    let signal: Vec<i16> = (0..BLOCK_FRAMES)
+    let signal: Vec<i16> = (0..frames)
         .map(|i| if (i / 16) % 2 == 0 { 8000 } else { -8000 })
         .collect();
     let mut block = signal.clone();
-    for _ in 0..WARMUP_SAMPLES / BLOCK_FRAMES {
+    let mut process = || {
         block.copy_from_slice(&signal);
         chain.process_block(&mut block);
+        std::hint::black_box(block.as_slice());
+    };
+    for _ in 0..WARMUP_SAMPLES / frames {
+        process();
     }
-    let blocks = MEASURED_SAMPLES / BLOCK_FRAMES;
+    let blocks = MEASURED_SAMPLES / frames;
     let start = Instant::now();
     for _ in 0..blocks {
-        block.copy_from_slice(&signal);
-        chain.process_block(&mut block);
+        process();
     }
-    let elapsed = start.elapsed();
-    std::hint::black_box(&block);
-    let per_sample_ns = elapsed.as_nanos() as f64 / (blocks * BLOCK_FRAMES) as f64;
-    let budget_ns = 1_000_000_000.0 / GLOBAL_CONFIG.sample_rate as f64;
-    let headroom_pct = (1.0 - per_sample_ns / budget_ns) * 100.0;
+    let mean_us = start.elapsed().as_secs_f64() * 1_000_000.0 / blocks as f64;
+    let per_sample_ns = mean_us * 1000.0 / frames as f64;
+    let budget_us = frames as f64 * 1_000_000.0 / GLOBAL_CONFIG.sample_rate as f64;
+    let headroom_pct = (1.0 - mean_us / budget_us) * 100.0;
 
     println!(
-        "{label}: {per_sample_ns:.1} ns/sample (budget @ {}Hz: {budget_ns:.1} ns) -> {headroom_pct:.1}% headroom",
+        "{label} ({frames} frames): mean {mean_us:.2} us/block (budget @ {} Hz: {budget_us:.0} us/block), {per_sample_ns:.1} ns/sample -> {headroom_pct:.1}% headroom",
         GLOBAL_CONFIG.sample_rate
     );
 }
 
+fn bench_palette() {
+    let pedals = [
+        PedalDescription::Fuzz(FuzzParams::default()),
+        PedalDescription::EnvelopeFilter(EnvelopeFilterParams::default()),
+        PedalDescription::HarmonicTremolo(HarmonicTremoloParams::default()),
+        PedalDescription::TapeEcho(TapeEchoParams::default()),
+    ]
+    .map(PedalInstance::new);
+    for frames in [64, 128] {
+        bench("empty chain", Vec::new(), frames);
+        for pedal in &pedals {
+            bench(pedal.description.name(), vec![pedal.clone()], frames);
+        }
+        bench("palette chain (4 pedals)", pedals.to_vec(), frames);
+    }
+}
+
 fn main() {
-    bench("empty chain", Vec::new());
+    let mut args = std::env::args_os().skip(1);
+    if let Some(arg) = args.next() {
+        if arg == "--palette" && args.next().is_none() {
+            return bench_palette();
+        }
+        eprintln!("usage: bench_pedal_chain [--palette]");
+        std::process::exit(2);
+    }
+
+    bench("empty chain", Vec::new(), LEGACY_FRAMES);
     bench(
         "single Amp",
         vec![PedalInstance::new(PedalDescription::Amp(
             AmpParams::default(),
         ))],
+        LEGACY_FRAMES,
     );
-    bench("full chain (all 17 pedal types)", full_chain());
+    bench("legacy chain (17 pedals)", legacy_chain(), LEGACY_FRAMES);
 
     if let Ok(path) = std::env::var("NAM_MODEL") {
         match guitar_core::backend::pedals::nam::preload(&path) {
-            Ok(info) => println!("NAM model: {:?} ({}, {} Hz)", info.name, info.architecture, info.sample_rate),
+            Ok(info) => println!(
+                "NAM model: {:?} ({}, {} Hz)",
+                info.name, info.architecture, info.sample_rate
+            ),
             Err(e) => {
                 eprintln!("NAM_MODEL could not be loaded: {e}");
                 return;
@@ -117,9 +146,9 @@ fn main() {
             start.elapsed().as_secs_f64() * 1000.0 / rebuilds as f64
         );
 
-        bench("single NAM Model", nam_chain.clone());
-        let mut with_nam = full_chain();
+        bench("single NAM Model", nam_chain.clone(), LEGACY_FRAMES);
+        let mut with_nam = legacy_chain();
         with_nam.extend(nam_chain);
-        bench("full chain + NAM Model", with_nam);
+        bench("legacy chain + NAM Model", with_nam, LEGACY_FRAMES);
     }
 }
