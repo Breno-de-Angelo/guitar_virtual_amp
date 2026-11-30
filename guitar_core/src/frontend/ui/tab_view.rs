@@ -250,6 +250,13 @@ impl TabLayout {
         self.row_top(bar.row) + self.tab_top + f32::from(string.saturating_sub(1)) * LINE_SPACING
     }
 
+    /// Center of a main-voice tab cell relative to the scroll content rect.
+    pub(super) fn cell_center(&self, bar: usize, beat: usize, string: u8) -> Option<Pos2> {
+        if string == 0 || !self.view.tab() { return None; }
+        let b = self.bars.get(bar)?;
+        Some(pos2(MARGIN_X + b.x + b.beats.get(beat)?.1, ROW_GAP + self.string_y(b, string)))
+    }
+
     pub fn total_height(&self) -> f32 {
         self.row_top(self.rows.len()) + ROW_GAP
     }
@@ -718,7 +725,9 @@ pub fn tab_view(
                 }
             }
             if let Some(cell) = overlay.edit_cell {
-                super::tab_edit::paint_selection(ui, &painter, layout, origin, cell, follow_row);
+                response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Other, true,
+                    crate::shared::i18n::tr("Editable tablature", "Tablatura editável")));
+                super::tab_edit::paint_selection(ui, &painter, layout, rect.min, cell, follow_row);
             }
             if response.hovered() {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);

@@ -318,6 +318,13 @@ fn pitch(track: &ScoreTrack, note: &TabNote) -> i64 {
     open_pitch(track, note.string, note.harmonic) + i64::from(note.semitones())
 }
 
+/// The base note the synth will play, including capo and harmonics. An
+/// unpitched/dead or unplayable cell doesn't get a misleading pitch label.
+pub(crate) fn sounding_midi(track: &ScoreTrack, note: &TabNote) -> Option<u8> {
+    if track.percussion || note.dead || note.string == 0 || usize::from(note.string) > track.tuning.len() { return None; }
+    u8::try_from(pitch(track, note)).ok().filter(|p| *p <= 127)
+}
+
 fn check_pitch(pitch: i64) -> Result<(), String> {
     if (0..=127).contains(&pitch) {
         Ok(())

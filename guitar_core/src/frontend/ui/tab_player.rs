@@ -628,7 +628,7 @@ impl TabPlayerPanel {
         let Some(tab) = &self.tab else { return };
         let status = self.player.status();
         let near = tab.timeline.occurrence_at(status.score_secs()).map_or(0, |i| tab.timeline.occurrences[i].bar);
-        match TabEditor::open(&tab.path, tab.score.clone(), self.selected_track, near) {
+        match TabEditor::prepare(&tab.path, tab.score.clone(), self.selected_track, near) {
             Ok(editor) => {
                 self.player.pause();
                 if self.practice_on { self.set_practice(false, settings); }
@@ -645,6 +645,10 @@ impl TabPlayerPanel {
         let repo = crate::frontend::ui::transcribe::repository_dir(settings);
         match editor.ui(ui, repo.as_deref()) {
             EditOutcome::Stay => (),
+            EditOutcome::Unsupported(e) => {
+                self.editor = None;
+                self.set_message(e, true);
+            }
             EditOutcome::Close { quit } => {
                 self.editor = None;
                 if quit { ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close); }

@@ -95,7 +95,9 @@ fn original_header<'a>(mut raw: &'a [u8], before: &Song, version: &Version) -> R
     Ok(raw)
 }
 
-fn check_supported(score: &Score) -> Result<(), String> {
+/// Cheap, in-memory preflight before offering an editable draft. Disk-only
+/// GP5 details and attachments are verified again on the save worker.
+pub(crate) fn check_supported(score: &Score) -> Result<(), String> {
     if score.backing_audio.is_some() || !score.sync_points.is_empty() {
         return Err(tr(
             "GP5 cannot keep GP8 embedded audio or file sync points. No copy was saved.",
@@ -233,8 +235,18 @@ fn edited_gp5(original: &Path, score: &Score) -> Result<Vec<u8>, String> {
         )
         .into());
     }
-    let mut saved = original_header(&bytes, &gp5_song(&before)?, &version)?.to_vec();
+    let original_model = gp5_song(&before)?;
+    // Song::write appends a zero i32 *after* write_measures. Some other
+    // editors end at the last measure. Verify the body in either case and
+    // keep the original trailer rather than treating it as voice data.
+    let (header, footer) = [4usize, 0].into_iter().find_map(|n| {
+        let (body, footer) = bytes.split_at_checked(bytes.len().checked_sub(n)?)?;
+        if footer.iter().any(|b| *b != 0) { return None; }
+        original_header(body, &original_model, &version).ok().map(|h| (h, footer))
+    }).ok_or_else(source_loss)?;
+    let mut saved = header.to_vec();
     gp5_song(score)?.write_measures(&mut saved, &version).map_err(gp_error)?;
+    saved.extend_from_slice(footer);
     check_reloaded(score, &load_score_bytes(&saved, Some("gp5"))?)?;
     Ok(saved)
 }
@@ -392,6 +404,15 @@ fn copy_tracks(original: &Path, copy: &Path, meta: &TabMetadata, pending: &mut P
         let mut output = pending.file(&dest)?;
         io::copy(&mut input, &mut output).and_then(|_| output.sync_all()).map_err(|e| io_error(&dest, e))?;
     }
+    Ok(())
+}
+
+/// Before a user invests in edits, verify that this original GP5 and its
+/// sidecar are supported. Off the UI thread. Never writes or copies audio.
+/// Saving repeats the checks: the disk contents can change during a session.
+pub(crate) fn check_source(original: &Path, score: &Score) -> Result<(), String> {
+    edited_gp5(original, score)?;
+    metadata(original, score)?;
     Ok(())
 }
 
@@ -563,6 +584,26 @@ mod tests {
         assert_ne!(three, two);
         assert_eq!(three.file_name().unwrap(), "my.tab (edited 3).gp5");
         assert!(repo::list_tabs(&repo).iter().all(|(_, m)| m.origin == EDITED_ORIGIN));
+    }
+
+    #[test]
+    fn gp5_edits_preserve_the_optional_file_trailer_after_the_last_measure() {
+        let scratch = Scratch::new();
+        for version in [(5, 0, 0), (5, 1, 0)] {
+            let whole = gp5_song(&example()).unwrap().write(version, None).unwrap();
+            let bare = whole.strip_suffix(&[0; 4]).unwrap();
+            let path = scratch.0.join("footer.gp5");
+            let edit = |data: &[u8]| {
+                fs::write(&path, data).unwrap();
+                let mut score = load_score_file(&path).unwrap();
+                first(&mut score).fret = 12;
+                let bytes = edited_gp5(&path, &score).unwrap();
+                assert_eq!(first(&mut load_score_bytes(&bytes, Some("gp5")).unwrap()).fret, 12);
+                bytes
+            };
+            let with = edit(&whole);
+            assert_eq!(with.strip_suffix(&[0; 4]).unwrap(), edit(bare));
+        }
     }
 
     #[test]

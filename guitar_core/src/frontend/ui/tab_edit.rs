@@ -9,16 +9,16 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crossbeam::channel::{Receiver, TryRecvError};
-use eframe::egui::{self, Key, Modifiers, Pos2, Rect, RichText, Stroke, Ui, pos2, vec2};
+use eframe::egui::{self, Key, Modifiers, Pos2, Rect, RichText, Stroke, Ui, vec2};
 
 use super::tab_player::{LoadedTab, spawn};
 use super::tab_view::{LINE_SPACING, TabLayout, TabOverlay, tab_view};
-use crate::frontend::lib::pitch::pitch_class_name;
+use crate::frontend::lib::pitch::{note_name, pitch_class_name};
 use crate::frontend::style::{self, Palette};
 use crate::shared::i18n::tr;
 use crate::shared::settings::StaffView;
-use crate::shared::tab::edit::{Cell, Edit, EditHistory, MAX_FRET};
-use crate::shared::tab::edited_copy::save_edited_copy;
+use crate::shared::tab::edit::{Cell, Edit, EditHistory, MAX_FRET, sounding_midi};
+use crate::shared::tab::edited_copy::{check_source, check_supported, save_edited_copy};
 use crate::shared::tab::model::{Bend, Harmonic, Score, ScoreTrack, SlideOut, TabBeat, TabNote};
 use crate::trf;
 
@@ -26,6 +26,7 @@ pub(super) enum Outcome {
     Stay,
     Close { quit: bool },
     Saved(LoadedTab),
+    Unsupported(String),
 }
 
 pub(super) struct TabEditor {
@@ -43,6 +44,7 @@ pub(super) struct TabEditor {
     message: Option<(String, bool)>,
     /// `Some(true)` for a window-close request; `Some(false)` for Back.
     confirm_discard: Option<bool>,
+    checking: Option<Receiver<Result<(), String>>>,
     saving: Option<Receiver<Result<LoadedTab, String>>>,
 }
 
@@ -121,10 +123,14 @@ pub(super) fn hit_cell(layout: &TabLayout, bar: usize, local: Pos2, track: usize
 }
 
 pub(super) fn paint_selection(ui: &Ui, painter: &egui::Painter, layout: &TabLayout, origin: Pos2, at: Cell, reveal: bool) {
-    let Some(b) = layout.bars.get(at.bar) else { return };
-    let Some(&(_, x)) = b.beats.get(at.beat) else { return };
-    let center = pos2(origin.x + b.x + x, origin.y + layout.string_y(b, at.string));
+    let Some(local) = layout.cell_center(at.bar, at.beat, at.string) else { return };
+    let center = origin + local.to_vec2();
     let r = Rect::from_center_size(center, vec2(29.0, LINE_SPACING + 2.0));
+    // Expose the selected cell's position to assistive clients without
+    // intercepting the sheet's pointer events.
+    let target = ui.interact(r, ui.id().with("selected_tab_cell"), egui::Sense::hover());
+    target.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Other, true, trf!(
+        "Selected: bar {}, beat {}, string {}", "Seleção: compasso {}, tempo {}, corda {}", at.bar + 1, at.beat + 1, at.string)));
     let accent = Palette::of(ui.ctx()).accent;
     painter.rect_stroke(r, 3, Stroke::new(2.0_f32, accent), egui::StrokeKind::Outside);
     // A short underline also makes an empty string look like a text cursor.
@@ -135,7 +141,14 @@ pub(super) fn paint_selection(ui: &Ui, painter: &egui::Painter, layout: &TabLayo
 }
 
 impl TabEditor {
-    pub(super) fn open(source: &Path, score: Arc<Score>, track: usize, near: usize) -> Result<Self, String> {
+    pub(super) fn prepare(source: &Path, score: Arc<Score>, track: usize, near: usize) -> Result<Self, String> {
+        let mut editor = Self::open(source, score, track, near)?;
+        let (source, score) = (editor.source.clone(), editor.draft.clone());
+        editor.checking = Some(spawn(move || check_source(&source, &score)));
+        Ok(editor)
+    }
+
+    fn open(source: &Path, score: Arc<Score>, track: usize, near: usize) -> Result<Self, String> {
         if !source
             .extension()
             .and_then(|s| s.to_str())
@@ -147,6 +160,7 @@ impl TabEditor {
             )
             .into());
         }
+        check_supported(&score)?;
         let cell = start_cell(&score, track, near).ok_or_else(|| {
             tr(
                 "Choose a fretted track with beats in its first voice to edit.",
@@ -165,6 +179,7 @@ impl TabEditor {
             keep_pitch: true,
             message: None,
             confirm_discard: None,
+            checking: None,
             saving: None,
         };
         editor.read_fret();
@@ -485,6 +500,8 @@ impl TabEditor {
             .id(field)
             .hint_text("0–99")
             .desired_width(48.0)
+            .vertical_align(egui::Align::Center)
+            .horizontal_align(egui::Align::Center)
             .min_size(vec2(44.0, ui.spacing().interact_size.y))
             .show(ui);
         let response = input.response.labelled_by(label.id);
@@ -601,6 +618,19 @@ impl TabEditor {
     }
 
     pub(super) fn ui(&mut self, ui: &mut Ui, repo: Option<&Path>) -> Outcome {
+        if let Some(job) = &self.checking {
+            match job.try_recv() {
+                Ok(Ok(())) => self.checking = None,
+                Ok(Err(e)) => return Outcome::Unsupported(e),
+                Err(TryRecvError::Disconnected) => return Outcome::Unsupported(tr("Could not check the original tab.", "Não foi possível verificar a tab original.").into()),
+                Err(TryRecvError::Empty) => {
+                    ui.horizontal(|ui| { ui.spinner(); ui.label(tr("Checking GP5 edit support…", "Verificando se o GP5 pode ser editado…")); });
+                    if ui.button(tr("Back to player", "Voltar ao player")).clicked() { return Outcome::Close { quit: false }; }
+                    ui.ctx().request_repaint_after(Duration::from_millis(40));
+                    return Outcome::Stay;
+                }
+            }
+        }
         if let Some(job) = &self.saving {
             let finished = match job.try_recv() {
                 Ok(result) => Some(result),
@@ -671,10 +701,11 @@ impl TabEditor {
                 }
                 ui.horizontal_wrapped(|ui| {
                     if ui
-                        .add_enabled(
-                            self.dirty(),
-                            egui::Button::new(tr("Save edited copy", "Salvar cópia editada")),
-                        )
+                        .add_enabled(self.dirty(), {
+                            let label = tr("Save edited copy", "Salvar cópia editada");
+                            if self.dirty() { egui::Button::new(RichText::new(label).strong().color(p.on_accent)).fill(p.accent) }
+                            else { egui::Button::new(label) }
+                        })
                         .on_hover_text(tr(
                             "Save a separate GP5 to your tab repository and open it. The original stays unchanged.",
                             "Salva um GP5 separado no repositório de tabs e o abre. O original não muda.",
@@ -714,14 +745,19 @@ impl TabEditor {
         if let Some((s, error)) = &self.message {
             ui.colored_label(if *error { p.danger } else { p.ok }, s);
         } else {
-            ui.label(
-                RichText::new(tr(
-                    "Select a string at a beat. Type a fret and press Enter.",
-                    "Selecione uma corda no tempo desejado. Digite a casa e pressione Enter.",
-                ))
-                .small()
-                .color(p.text_dim),
-            );
+            ui.horizontal_wrapped(|ui| {
+                if let Some(pitch) = self.note().and_then(|n| sounding_midi(&self.draft.tracks[self.cell.track], n)) {
+                    ui.monospace(note_name(i32::from(pitch))).on_hover_text(tr("Sounding pitch", "Nota que soa"));
+                } else if self.note().is_none() {
+                    ui.strong(tr("Empty string", "Corda vazia"));
+                }
+                let hint = if ui.ctx().screen_rect().width() < style::NARROW_WIDTH {
+                    tr("Tap a fret to select it; tap the field to replace it.", "Toque na casa para selecioná-la e no campo para alterá-la.")
+                } else {
+                    tr("Select a string at a beat. Type a fret and press Enter.", "Selecione uma corda no tempo desejado. Digite a casa e pressione Enter.")
+                };
+                ui.label(RichText::new(hint).small().color(p.text_dim));
+            });
         }
         ui.separator();
         self.score_view(ui);

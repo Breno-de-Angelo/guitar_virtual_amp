@@ -1,4 +1,5 @@
 use super::*;
+use eframe::egui::pos2;
 use crate::shared::tab::model::{MasterBar, TrackBar};
 
 fn fixture() -> Arc<Score> {

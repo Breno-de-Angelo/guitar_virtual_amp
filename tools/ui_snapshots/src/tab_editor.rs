@@ -60,7 +60,29 @@ pub(super) fn shots(dir: &Path, scratch: &Path, filter: &str) {
         };
         wait_player(&mut app);
         app.get_by_label(edit).click();
-        app.run_steps(4);
+        let staff = tr("Editable tablature", "Tablatura editável");
+        for _ in 0..160 {
+            app.step();
+            if app.query_by_label(staff).is_some() { break; }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        // Use the actual second cell's accessible bounds (including scroll
+        // and text scale), not hard-coded pixels or a test-only UI setter.
+        app.key_press(egui::Key::ArrowRight);
+        app.run_steps(3);
+        let pos = app.get_by_label(tr("Selected: bar 1, beat 2, string 3", "Seleção: compasso 1, tempo 2, corda 3")).rect().center();
+        app.key_press(egui::Key::ArrowLeft);
+        app.run_steps(2);
+        app.input_mut().events.push(egui::Event::PointerMoved(pos));
+        for pressed in [true, false] {
+            app.input_mut().events.push(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() });
+            app.run_steps(1);
+        }
+        app.run_steps(2);
+        assert!(app.query_by_label(tr("Bar 1 · Beat 2", "Compasso 1 · Tempo 2")).is_some(), "staff hit test");
+        app.key_press(egui::Key::ArrowLeft);
+        app.run_steps(2);
+        assert!(app.query_by_label(tr("Bar 1 · Beat 1", "Compasso 1 · Tempo 1")).is_some(), "keyboard left");
         // The phone path uses the numeric field and full-size Apply button;
         // desktop enters a fret directly on the selected cell.
         if size == PHONE {
@@ -93,6 +115,7 @@ pub(super) fn shots(dir: &Path, scratch: &Path, filter: &str) {
         app.run_steps(2);
         app.get_by_label("Palm mute").click();
         app.run_steps(2);
+        assert!(app.query_by_label("G4").is_some(), "pitch readout must follow string 3, fret 12");
         let save_label = tr("Save edited copy", "Salvar cópia editada");
         let save_rect = app.get_by_label(save_label).rect();
         assert!(
