@@ -1,0 +1,13 @@
+# RSE — tone from the tab file
+
+Branch: `agent/rse`. Scope: suggest an editable live pedal chain for the selected track; never replace the player's board just because a tab was opened. Keep song/artist presets first and the GM suggestion as a fallback.
+
+## Baseline (18:08 BRT)
+
+The existing importer calls `guitarpro` 0.5.0. Its typed GPIF track has neither `RSE`, `Sounds` nor track `Automations`; no track can currently supply a pedal chain. The app instead calls `guess_tone` for a factory preset. GP6 BCFZ and GP7/8 ZIP require different extraction, but both contain `score.gpif`.
+
+Read-only inventory: the nine original modern tabs under `~/gva_real/tabs` are GP6, with 46 tracks, 122 named effect slots across all four variations and 29 distinct gear IDs. The nine matching files in `~/gva_real/check` are copies/rewrites, **not** nine extra observations. Report and reproducer: `~/gva_agents/rse-out/rse_sample_inventory.{tsv,py}` (`python3 -B ~/gva_agents/rse-out/rse_sample_inventory.py`). Separately, the 172 GOAT `.gp` files under `~/.cache/gva_test/goat` are GP7.6: each has one sound with a `Path;Name;Role` automation reference and two bypassed effects. This is a useful negative control for fallback, not 172 independent rig designs. No song, score, IR or backing audio will be checked in.
+
+## Planned verification
+
+Generated GP6/7/8 fixtures, normalized knob and bypass tests, actual board application and fallback, real-file coverage counted through the Rust importer, offline synthetic audio, and bilingual offscreen UI checks. Final results, commands, limits and proposed release copy below when verified.
