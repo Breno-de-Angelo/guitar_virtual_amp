@@ -25,8 +25,7 @@ pub trait Pedal: Send {
     /// preserving internal DSP state (delay lines, loop buffers, LFO phase,
     /// etc.) instead of the caller reconstructing the pedal from scratch.
     /// Returns `true` if applied, `false` to tell the caller to fall back to
-    /// full reconstruction (the default, and today's behavior for every
-    /// pedal except `Looper`).
+    /// full reconstruction (the default for stateless or cheaply rebuilt pedals).
     ///
     /// This exists because `PedalChain` used to be rebuilt wholesale from
     /// `Vec<PedalInstance>` on *every* chain edit -- including edits to a
@@ -69,14 +68,15 @@ impl PedalChain {
 
     pub fn from_description(description: Vec<PedalInstance>) -> Self {
         PedalChain {
-            pedals: description
-                .into_iter()
-                .map(|instance| PedalEntry {
-                    enabled: instance.enabled,
-                    kind: std::mem::discriminant(&instance.description),
-                    pedal: Self::build_pedal(instance.description),
-                })
-                .collect(),
+            pedals: description.into_iter().map(Self::build_entry).collect(),
+        }
+    }
+
+    fn build_entry(instance: PedalInstance) -> PedalEntry {
+        PedalEntry {
+            enabled: instance.enabled,
+            kind: std::mem::discriminant(&instance.description),
+            pedal: Self::build_pedal(instance.description),
         }
     }
 
@@ -84,12 +84,26 @@ impl PedalChain {
     /// preferring in-place updates (see `Pedal::update_in_place`) over
     /// reconstruction so pedals with meaningful session state (the `Looper`)
     /// survive edits to *other* pedals in the chain, or to their own
-    /// transport/parameters. Falls back to a full rebuild (`from_description`)
-    /// if the chain's length changed (a pedal was added/removed/reordered),
-    /// since positions no longer line up 1:1 with the previous chain.
+    /// transport/parameters. A length change invalidates positional matching;
+    /// only cabinets can be retained by IR identity across an insertion/removal.
     pub fn apply_description(&mut self, description: Vec<PedalInstance>) {
         if description.len() != self.pedals.len() {
-            *self = Self::from_description(description);
+            let mut previous = std::mem::take(&mut self.pedals);
+            self.pedals = description.into_iter().map(|instance| {
+                if matches!(&instance.description, PedalDescription::Cabinet(_)) {
+                    let kind = std::mem::discriminant(&instance.description);
+                    if let Some(index) = previous.iter_mut().position(|old| {
+                        old.kind == kind && old.pedal.update_in_place(&instance.description)
+                    }) {
+                        // Consume each cabinet at most once (duplicates need
+                        // independent convolution tails); keep old order on ties.
+                        let mut entry = previous.remove(index);
+                        entry.enabled = instance.enabled;
+                        return entry;
+                    }
+                }
+                Self::build_entry(instance)
+            }).collect();
             return;
         }
 

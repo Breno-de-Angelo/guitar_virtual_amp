@@ -1,5 +1,5 @@
 mod amp;
-mod cabinet;
+pub(crate) mod cabinet;
 mod chorus;
 mod compressor;
 mod delay;

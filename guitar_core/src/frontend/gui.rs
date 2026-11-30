@@ -17,7 +17,7 @@ use crate::{
         capture::AudioSetup,
         controls::{AudioControls, RecordSource, db_to_gain, gain_to_db},
         midi::MidiInputManager,
-        pedals::nam,
+        pedals::{cabinet, nam},
         recorder::{Recorder, recordings_dir},
     },
     frontend::{
@@ -166,28 +166,33 @@ fn nav_item(ui: &mut egui::Ui, page: Page, selected: bool, size: egui::Vec2, bot
     response
 }
 
-/// Parses every NAM model the chain uses into the model cache, on the UI
-/// thread, so the audio thread doesn't read files when it rebuilds the chain
-/// (see `backend::pedals::nam`). Cache hits are a map lookup, so this is
-/// cheap to call on every chain update.
-fn preload_nam_models(chain: &[PedalInstance]) {
-    let paths: Vec<&str> = chain
-        .iter()
-        .filter_map(|pedal| match &pedal.description {
-            PedalDescription::Nam(params) => params.model_path.as_deref(),
-            _ => None,
-        })
-        .collect();
-    for path in &paths {
+/// Prepares file-backed pedals before publishing a UI chain, including a
+/// restored preset. Unchanged paths (including invalid ones) are cache hits.
+fn preload_pedal_files(chain: &[PedalInstance]) -> Option<String> {
+    let mut models = Vec::new();
+    let mut irs = Vec::new();
+    for pedal in chain {
+        match &pedal.description {
+            PedalDescription::Nam(params) => models.extend(params.model_path.as_deref()),
+            PedalDescription::Cabinet(params) => irs.extend(params.ir_path.as_deref()),
+            _ => {}
+        }
+    }
+    for path in &models {
         let _ = nam::preload(path);
     }
-    nam::retain_only(&paths);
+    nam::retain_only(&models);
+    cabinet::preload(&irs)
 }
 
 /// Puts a tone downloaded from TONE3000 into the pedal that asked for it.
 /// If that pedal was deleted or replaced meanwhile, appends a new pedal
 /// instead so the download isn't lost.
-fn apply_loaded_tone(chain: &mut Vec<PedalInstance>, loaded: LoadedTone) {
+fn apply_loaded_tone(chain: &mut Vec<PedalInstance>, loaded: LoadedTone) -> Result<(), String> {
+    if loaded.target == ToneTarget::Ir {
+        let path = std::path::Path::new(&loaded.path);
+        cabinet::select_ir(path).map_err(|e| e.message(path))?;
+    }
     let target_pedal = chain.get_mut(loaded.pedal_index).map(|p| &mut p.description);
     match (target_pedal, loaded.target) {
         (Some(PedalDescription::Nam(params)), ToneTarget::Nam) => {
@@ -209,6 +214,7 @@ fn apply_loaded_tone(chain: &mut Vec<PedalInstance>, loaded: LoadedTone) {
             ..Default::default()
         }))),
     }
+    Ok(())
 }
 
 /// The preset the chain was last loaded from, to show its name and whether
@@ -224,6 +230,12 @@ struct Toast {
     text: String,
     error: bool,
     until: Instant,
+}
+
+impl Toast {
+    fn new(text: String, error: bool) -> Self {
+        Self { text, error, until: Instant::now() + Duration::from_secs(3) }
+    }
 }
 
 pub struct AudioApp {
@@ -289,10 +301,13 @@ impl AudioApp {
             })
         });
         let initial_pedal_chain = current_preset.as_ref().map(|c| c.pedals.clone()).unwrap_or_default();
-        if !initial_pedal_chain.is_empty() {
-            preload_nam_models(&initial_pedal_chain);
+        let ir_warning = if !initial_pedal_chain.is_empty() {
+            let warning = preload_pedal_files(&initial_pedal_chain);
             devices.send_chain(&setup.pedal_tx, &initial_pedal_chain);
-        }
+            warning
+        } else {
+            None
+        };
 
         let mut metronome_panel =
             MetronomePanel::new(setup.metronome_running.clone(), setup.metronome_bpm.clone(), controls.clone());
@@ -335,7 +350,7 @@ impl AudioApp {
             user_muted: false,
             in_meter: MeterState::default(),
             out_meter: MeterState::default(),
-            toast: None,
+            toast: ir_warning.map(|warning| Toast::new(warning, true)),
             show_shortcuts: false,
             applied_style: None,
             applied_language: settings.ui.language,
@@ -374,7 +389,7 @@ impl AudioApp {
     }
 
     fn toast(&mut self, text: impl Into<String>, error: bool) {
-        self.toast = Some(Toast { text: text.into(), error, until: Instant::now() + Duration::from_secs(3) });
+        self.toast = Some(Toast::new(text.into(), error));
     }
 
     /// Replaces the chain with a preset, as an undoable edit.
@@ -533,13 +548,16 @@ impl AudioApp {
                     })));
                     self.toast(tr("Added a NAM Model pedal", "Pedal NAM Model adicionado"), false);
                 }
-                "wav" => {
-                    self.pedal_chain.push(PedalInstance::new(PedalDescription::Cabinet(CabinetParams {
-                        ir_path: Some(path.display().to_string()),
-                        ..Default::default()
-                    })));
-                    self.toast(tr("Added a Cabinet pedal with this IR", "Pedal Cabinet adicionado com este IR"), false);
-                }
+                "wav" => match cabinet::select_ir(&path) {
+                    Ok(file) => {
+                        self.pedal_chain.push(PedalInstance::new(PedalDescription::Cabinet(CabinetParams {
+                            ir_path: Some(file.to_owned()),
+                            ..Default::default()
+                        })));
+                        self.toast(tr("Added a Cabinet pedal with this IR", "Pedal Cabinet adicionado com esta IR"), false);
+                    }
+                    Err(error) => self.toast(error.message(&path), true),
+                },
                 _ => self.toast(
                     tr(
                         "Drop a preset (.json), a NAM capture (.nam) or an IR (.wav) here; tabs go on the Tabs page",
@@ -926,7 +944,9 @@ impl AudioApp {
     fn finish_frame(&mut self, frame_start_chain: &[PedalInstance], chain_changed: bool) {
         self.pedalboard.end_frame(frame_start_chain, &self.pedal_chain);
         if chain_changed || self.pedal_chain != frame_start_chain {
-            preload_nam_models(&self.pedal_chain);
+            if let Some(error) = preload_pedal_files(&self.pedal_chain) {
+                self.toast(error, true);
+            }
             self.devices.send_chain(&self.pedal_tx, &self.pedal_chain);
         }
     }
@@ -1194,7 +1214,11 @@ impl eframe::App for AudioApp {
             });
 
         if let Some(loaded) = self.tone3000_panel.show(ctx) {
-            apply_loaded_tone(&mut self.pedal_chain, loaded);
+            let reload_ir = loaded.target == ToneTarget::Ir;
+            match apply_loaded_tone(&mut self.pedal_chain, loaded) {
+                Ok(()) => chain_changed |= reload_ir,
+                Err(error) => self.toast(error, true),
+            }
         }
 
         if self.show_shortcuts {
@@ -1247,6 +1271,7 @@ impl eframe::App for AudioApp {
         let tuning_mute = self.page == Page::Tuner && self.settings.ui.mute_while_tuning;
         self.controls.set_muted(self.user_muted || tuning_mute);
 
+        chain_changed |= crate::frontend::ui::pedals::take_ir_reload(ctx);
         self.finish_frame(&frame_start_chain, chain_changed);
         if self.save_due.is_some_and(|due| Instant::now() >= due) {
             self.save_due = None;
