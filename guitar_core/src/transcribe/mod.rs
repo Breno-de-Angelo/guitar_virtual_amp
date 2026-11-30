@@ -421,7 +421,7 @@ fn transcribe_stem_uncached(
             let samples = audio.at(guitar_crnn::SAMPLE_RATE);
             let post = guitar_crnn::posteriors(path, &samples, &mut report, cancel)?;
             let notes = decoder.extract(&post);
-            Ok((guitar_crnn::merge_unstruck_repeats(notes, &post, &samples), None))
+            Ok((decoder.finish_repeats(notes, &post, &samples), None))
         }
     }
 }
@@ -709,7 +709,11 @@ fn transcribe_guitars(
     let rhythm = mid(&split.rhythm);
     let mut parts = {
         let mut sub = part_progress(progress, separating, 0, 2);
-        transcribe_pan_parts(&rhythm, None, engine, separating, &mut sub, cancel)?
+        let mut rhythm_engine = engine.clone();
+        if let Engine::GuitarCrnn(_, decoder, name) = &mut rhythm_engine {
+            *decoder = decoder.on_rhythm_stem(name);
+        }
+        transcribe_pan_parts(&rhythm, None, &rhythm_engine, separating, &mut sub, cancel)?
     };
     let lead_audio = mid(&split.lead);
     let power = |x: &[f32]| x.iter().map(|v| (*v as f64).powi(2)).sum::<f64>() / x.len().max(1) as f64;

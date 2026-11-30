@@ -362,14 +362,22 @@ fn song(run: &Run, s: &Setting, id: &str, name: &str) -> Result<()> {
         let diag = notes_dir.join(&key);
         let pruned = {
             let samples = audio.at(guitar_crnn::SAMPLE_RATE);
-            let decoder = decoder(s)?;
+            let mut decoder = decoder(s)?;
+            if matches!(s.policy, Policy::Production) && info.stem == "guitar (base)" {
+                let engine = if s.model == "electric" {
+                    guitar_crnn::ELECTRIC_ENGINE_NAME
+                } else {
+                    guitar_crnn::ENGINE_NAME
+                };
+                decoder = decoder.on_rhythm_stem(engine);
+            }
             let post = posteriors(&post_path, samples.len())?;
             let raw = match s.policy {
                 Policy::Baseline => guitar_crnn::extract_notes(&post, &decoder.params),
                 Policy::Production => production_notes(&post, &decoder),
             };
             dump(&diag, "raw", &raw)?;
-            let merged = guitar_crnn::merge_unstruck_repeats(raw, &post, &samples);
+            let merged = decoder.finish_repeats(raw, &post, &samples);
             dump(&diag, "merged", &merged)?;
             let (ratio, overtone) = Engine::GuitarCrnn(post_path, decoder, "cached CRNN").pruning();
             prune_weak(merged, ratio, overtone)

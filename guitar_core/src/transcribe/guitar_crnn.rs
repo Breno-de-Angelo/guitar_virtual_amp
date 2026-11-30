@@ -268,7 +268,8 @@ impl CrnnParams {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Decoder {
     pub(super) params: CrnnParams,
-    power08: bool,
+    recover_chord_tones: bool,
+    merge_repeats: bool,
 }
 
 impl Decoder {
@@ -280,13 +281,37 @@ impl Decoder {
         }
         Self {
             params,
-            power08: separated && resolved_engine == ENGINE_NAME,
+            recover_chord_tones: separated && resolved_engine == ENGINE_NAME,
+            merge_repeats: true,
+        }
+    }
+
+    /// The lead/rhythm separator attenuates pick attacks on the rhythm stem.
+    /// There an apparently unpicked repeat is often another strum, not a
+    /// sustained lead note. Keep the usual sustain rule everywhere else.
+    pub(super) fn on_rhythm_stem(mut self, resolved_engine: &str) -> Self {
+        if matches!(resolved_engine, ENGINE_NAME | ELECTRIC_ENGINE_NAME) {
+            self.merge_repeats = false;
+        }
+        self
+    }
+
+    pub(super) fn finish_repeats(
+        &self,
+        notes: Vec<NoteEstimate>,
+        post: &Posteriors,
+        samples: &[f32],
+    ) -> Vec<NoteEstimate> {
+        if self.merge_repeats {
+            merge_unstruck_repeats(notes, post, samples)
+        } else {
+            notes
         }
     }
 
     pub(super) fn extract(&self, post: &Posteriors) -> Vec<NoteEstimate> {
         let mut stock = extract_notes(post, &self.params);
-        if !self.power08 || stock.is_empty() {
+        if !self.recover_chord_tones || stock.is_empty() {
             return stock;
         }
         // Decode every low onset (even a sub-.08 peak can end a preceding note),
@@ -710,6 +735,27 @@ mod tests {
         // Two weak notes do not bootstrap each other in GAPS; no strong notes here.
         for (engine, separated) in [(ENGINE_NAME, true), (ELECTRIC_ENGINE_NAME, false)] {
             assert!(Decoder::for_guitar(engine, separated).extract(&post).is_empty());
+        }
+    }
+
+    #[test]
+    fn separated_rhythm_keeps_attacks_that_look_like_lead_sustains() {
+        let mut post = empty(120);
+        hit(&mut post, 10, 95, 52, 0.9, 0.8);
+        hit(&mut post, 50, 95, 52, 0.9, 0.8);
+        let raw = extract_notes(&post, &CrnnParams::guitar());
+        assert_eq!(raw.len(), 2);
+        let quiet = vec![0.0; SAMPLE_RATE as usize];
+        for name in [ENGINE_NAME, ELECTRIC_ENGINE_NAME, CUSTOM_ENGINE_NAME] {
+            let lead = Decoder::for_guitar(name, true);
+            assert_eq!(lead.finish_repeats(raw.clone(), &post, &quiet).len(), 1);
+            let base = lead.on_rhythm_stem(name);
+            let kept = base.finish_repeats(raw.clone(), &post, &quiet);
+            if name == CUSTOM_ENGINE_NAME {
+                assert_eq!(kept.len(), 1);
+            } else {
+                assert_eq!(kept, raw);
+            }
         }
     }
 
