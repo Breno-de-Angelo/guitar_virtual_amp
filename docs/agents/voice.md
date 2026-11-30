@@ -36,4 +36,21 @@ On Spark, in `~/gva_agents/voice`: `~/gva/venv/bin/python repo/scripts/train/sco
 
 `python -m unittest discover -s scripts/train -p 'test_*voice*.py'`: 19 tests passed (prepared reference identities, split stability, missing/silent roles, native/residual semantics, invalid inputs, masked metrics, paired inference). The release workspace suite with the added Rust downstream check passed on the laptop: 426 passed, 0 failed, 16 ignored. On this host set `PKG_CONFIG_PATH=$HOME/.local/alsa-dev/usr/lib/x86_64-linux-gnu/pkgconfig` and `CARGO_BUILD_JOBS=6` before `cargo test --release --locked --workspace --exclude guitar_android`.
 
-For native downstream scoring, set `GVA_VOICE_DATA=$O/data`, `GVA_VOICE_RUNS=$O/native-runs`, `GVA_VOICE_SONGS=$O/data/dev.txt`, `GVA_VOICE_ROWS=sw` (or comma-separated rows), `GVA_VOICE_REPORT=$O/native-dev-sw.json`, `GVA_EVAL_CACHE=$O/native-note-cache`; export these and run `cargo test --release --locked --workspace --exclude guitar_android eval_voice_tracks::eval_voice_tracks -- --ignored --nocapture`. Copy the selected rows' `settings.json` and float WAVs from Spark `runs/` without normalizing; the test uses the real Rust `transcribe_stem`, vocal `NoteParams`, `monophonic`, and `agreement` functions.
+For native downstream scoring, set `GVA_VOICE_DATA=$O/data`, `GVA_VOICE_RUNS=$O/native-runs`, `GVA_VOICE_SONGS=$O/data/dev.txt`, `GVA_VOICE_ROWS=sw` (or comma-separated rows), `GVA_VOICE_REPORT=$O/native-dev-sw.json`, `GVA_EVAL_CACHE=$O/native-note-cache`; export these and run `cargo test --release --locked --workspace --exclude guitar_android eval_voice_tracks::eval_voice_tracks -- --ignored --nocapture`. Copy the selected rows' `settings.json` and float WAVs from Spark `runs/` without normalizing; the test uses the real Rust `transcribe_stem`, vocal `NoteParams`, `monophonic`, and `agreement` functions. To reduce transfer size, `native_mids.py` on the Spark writes exact float32 `(left+right)*0.5` WAVs solely for this mono note check. Do not score stereo metrics on these mids.
+
+### GPU timing and decision checkpoints
+
+At 18:16, before holdout scoring: `score_voice.py` now reports the preregistered karaoke objective per positive song (mean of its two role SDRs in dB), its paired CI and Wilcoxon p, and the change in backing-detection accuracy on all eligible songs (paired bootstrap CI and exact two-sided McNemar p). For all-vocal ensembles, consider a second *extra* pass only if it beats the best one-extra-pass option by >0.15 dB on dev; the SW pass already exists, and equal-weight averaging with SW costs no second model. No threshold, head, blend weight or selection is fit on test. Python voice tests: 21 passed.
+
+Measured on the actual 8 GB RTX 4070 Laptop, 240 s stereo 44.1 kHz input, default configs, no TTA. `~/gva_agents/voice-out/timing_idle.py` waits for an idle GPU and yields to any other compute job. Each runs one complete `scripts/separate_msst.py --msst "$TOOLS/msst-venv/src/msst" --config CONFIG --checkpoint CKPT --model-type TYPE --device cuda INPUT OUT` in the app venv. The input is a concatenation of dev windows, not a timing extrapolation. Cold/OS cache, desktop load and model import times vary; one sample, not a latency guarantee. Wall includes process startup, model load, inference and file writes (polled to ~1 s); peak is PyTorch allocated, not total device memory. Exact commands and logs in `voice-out/laptop-probe/{row}.{json,log}`.
+
+| Pass | Input | Demix s | End-to-end s | Peak MiB |
+|---|---|---:|---:|---:|
+| SW | mix | 34.0 | 58.5 | 2314 |
+| aufr33 | SW vocals | 23.9 | 34.1 | 2060 |
+| anvuew FT1 vocals | mix | 32.3 | 62.1 | 1561 |
+| Leap Xe vocals | mix | 60.7 | 66.1 | 3307 |
+| anvuew karaoke | SW vocals | 29.4 | 34.1 | 1210 |
+| becruily karaoke | SW vocals | 30.4 | 36.1 | 1473 |
+
+For example, SW+Xe uses **one extra** 66.1 s pass per 4 min from the mix, not SW wall plus Xe as an incremental cost (averaging time separate). These timings alone do not select a model.
