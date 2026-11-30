@@ -14,7 +14,10 @@ Branch: `agent/midi`, based on `319ac4c`. Ready for merge. No new crates, extern
 
 Controllers that send the MIDI Active Sensing byte (`FE`) now get cable-loss protection even if their USB interface remains connected. Any nonempty packet refreshes the 300 ms deadline, including clock, pressure and SysEx. At the first UI poll after timeout, the app releases momentaries, stops externally started transport, clears the bank and pending ramps, and shows a bilingual cable warning. The next valid control works without selecting the port again. Ordinary controllers that never send `FE` still hold a switch through arbitrary silence. This is not a general silence detector or a promise of sample-accurate timing.
 
-The scripted deadline test checks no warning at 299,999 µs, a single generation change at 300,000 µs, recovery without stale running status, re-arming with a fresh `FE`, and a timeout that occurs while the UI is asleep. The audible comparison and private ALSA measurements below use the shipping decoder and router; no physical DIN cable was required.
+The scripted deadline test checks no warning at 299,999 µs, a single generation change at 300,000 µs, recovery without stale running status, re-arming with a fresh `FE`, and a timeout that occurs while the UI is asleep. The audible comparison and private ALSA measurements use the shipping decoder and router; no physical DIN cable was required.
+
+- Offline A/B: same MIDI Start and CC 51 momentary pedal press, no release, then 330 ms without input. One rig also received `FE`; the other reproduced the old ignored-heartbeat behavior. In a 48 kHz one-second `OfflineOutput` render without guitar or song, the old/non-sensing rig kept the pedal engaged and produced **2,584** click samples above 0.001 full scale. The supervised rig released the pedal and produced **0** such samples. A fresh CC worked on the same input without restarting the metronome. Reproduce: `cargo test --release --workspace --exclude guitar_android midi_active_sensing -- --nocapture --test-threads=1` (`sensing-audio.log`).
+- Real midir/ALSA test: keep the virtual source and subscription alive, send `FE`, Start and a held note, then no more data (no Stop or note-off). With 10 ms polling the application detected the loss **292.6 ms after consuming the last control** in the measured run; this interval is measured from the consumer's poll, not from the driver callback. The exact deadline from last packet receipt is 300 ms. The router released the gate and stopped transport, the port remained open, and PC 3 resumed normally. Reproduce with the ignored ALSA test command below (`sensing-alsa.log`).
 
 ## Implementation and merge notes
 
@@ -44,7 +47,7 @@ Clock test: `midi_router_clock_ui_accuracy_against_single_intertick_jitter`. MID
 
 ## Verification and reproduction
 
-From the worktree, the release workspace check, build and full suite passed. Full suite: **473 passed, 0 failed**, 15 opt-in core benchmarks plus the opt-in ALSA test skipped by default; the latter passed when explicitly run. Logs: `check-alsa.log`, `release-build.log`, `workspace-tests.log`, `measurements.log`, `audio-ramp.log`, `alsa-loopback.log`.
+From the worktree, the release workspace check, build and full suite passed. Full suite: **476 passed, 0 failed**, 15 opt-in core benchmarks plus the opt-in ALSA test skipped by default; the latter passed when explicitly run. The default suite does not need MIDI hardware. Logs: `sensing-check.log`, `sensing-build.log`, `sensing-tests.log`, `sensing-audio.log`, `sensing-alsa.log`, `measurements.log` and `audio-ramp.log`.
 
 ```bash
 cargo check --release --locked --offline --workspace --exclude guitar_android
@@ -54,7 +57,7 @@ cargo test --release --locked --offline --workspace --exclude guitar_android mid
 cargo test --release --locked --offline --workspace --exclude guitar_android midi_alsa_virtual_footboard -- --ignored --nocapture
 ```
 
-The tables/logs were collected from the release test executables printed by Cargo, using the individual test names above with `--nocapture --test-threads=1` (to avoid interleaved output). The physical ALSA test command uses `--ignored --exact midi_alsa_virtual_footboard_survives_unplug_and_reconnect --nocapture` on the `midi_loopback` executable.
+The tables/logs were collected from the release test executables printed by Cargo, using the individual test names above with `--nocapture --test-threads=1` (to avoid interleaved output). The private virtual ALSA test command uses `--ignored --exact midi_alsa_virtual_footboard_survives_unplug_and_reconnect --nocapture` on the `midi_loopback` executable.
 
 Eight actual Settings screenshots were rendered and inspected: EN/PT × dark/light × 1280×820/390×844. The fixture clicks the MIDI section, cancels and repeats Learn, verifies the learned mapping reloads from scratch settings, checks a shared-CC warning, learns a banked PC and checks the monitor still shows CC 11 while receiving 120 BPM clock. `~/gva_agents/midi-out/snapshots/midi_{en,pt}_{dark,light}_{wide,narrow}.png`; `overview.jpg` shows all eight. `snapshot-run.log` records the successful run.
 
@@ -70,6 +73,6 @@ Host details if resuming: use the provided Cargo wrapper. The workspace check us
 
 - Verified Linux, synthetic musical timing, offline audio and the real Linux virtual MIDI driver. Not tested on a physical foot controller, Windows, macOS or an Android device. Desktop-only midir/native file dialogs remain cfg-gated; Android has manual mapping editing, not hardware Learn. No Android SDK/NDK was configured for an APK build.
 - This is tempo following, **not** a sample-accurate phase-locked MIDI sequencer. Capture timestamps feed tempo estimation (first four valid intervals, then publish once per quarter); transport and expression delivery run at UI-frame cadence. Smoothing shorter than one UI frame may not produce an intermediate value. The optional division applies to all current delays/tremolos; file selectors, voicing switches and model-loading controls are not rotary targets. Bindings are positional, not pedal-instance UUIDs.
-- Suggested CHANGELOG: “Learn a MIDI footboard per device: banked setlist changes, latching or momentary switches, ranged expression on pedal knobs/levels/tempo, and clock-synced metronome, delay and tremolo. Monitor messages and transfer profiles as JSON.”
+- Suggested CHANGELOG: “Learn a MIDI footboard per device: banked setlist changes, latching or momentary switches, ranged expression on pedal knobs/levels/tempo, and clock-synced metronome, delay and tremolo. Monitor messages, recover held controls after MIDI heartbeat loss, and transfer profiles as JSON.”
 - ROADMAP status: desktop live MIDI control implemented and measured; physical hardware and other OS smoke tests remain.
 - Promo scene to add: select **Clean Jazz**, show banked PC selecting **Rock Lead**, sweep Amp Gain with one expression CC over a held DI chord, then start a 120 BPM clock with dotted-eighth delay (375 ms). Cut to Settings showing the last CC alongside the clock. Use `AudioApp::inject_midi` + `OfflineOutput` for a reproducible take.
