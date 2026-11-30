@@ -59,9 +59,9 @@ impl SpotifyPanel {
         &mut self,
         ui: &mut Ui,
         track: &Track,
-        settings: &AppSettings,
+        local_path: Option<PathBuf>,
     ) -> Option<SpotifyAction> {
-        if let Some((path, _)) = self.tab_for(track, settings) {
+        if let Some(path) = local_path {
             if ui
                 .button(tr("Open tab", "Abrir tab"))
                 .on_hover_text(path.display().to_string())

@@ -158,7 +158,7 @@ impl Mock {
         req
     }
 
-    fn idle(&self) {
+    pub(crate) fn idle(&self) {
         assert_eq!(
             self.listener.accept().unwrap_err().kind(),
             std::io::ErrorKind::WouldBlock

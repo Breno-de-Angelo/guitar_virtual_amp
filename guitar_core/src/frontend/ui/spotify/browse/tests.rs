@@ -1,5 +1,7 @@
 use super::*;
 
+mod ready_filter;
+
 fn scene(name: &str) -> SpotifyPanel {
     let mut panel = SpotifyPanel::with_client(None);
     panel.seed_snapshot(name, None);

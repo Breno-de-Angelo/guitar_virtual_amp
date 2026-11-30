@@ -61,7 +61,15 @@ impl SpotifyPanel {
             ..Default::default()
         });
         let dir = tab_folder.unwrap_or(std::path::Path::new("Demo"));
-        self.library = LibraryIndex::new(vec![dir.join("Harbor Lights - Copper Skies.gp5")]);
+        let dirs = if scene == "ready" {
+            vec![
+                dir.join("Harbor Lights - Copper Skies.gp5"),
+                dir.join("Small Hours - Paper Satellites.gp5"),
+            ]
+        } else {
+            vec![dir.join("Harbor Lights - Copper Skies.gp5")]
+        };
+        self.library = Arc::new(LibraryIndex::new(dirs));
         if scene == "lookup" {
             self.choose_tab(&songs[1]);
         }

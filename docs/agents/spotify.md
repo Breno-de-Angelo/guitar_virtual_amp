@@ -2,6 +2,15 @@
 
 Scope: remote control of Spotify Connect and opt-in lookup of a player's own Guitar Pro files. No Spotify audio enters the app. No playback cursor sync, audio analysis, downloaded tablature, forced navigation, new crates or client secrets.
 
+## Follow-up, 19:36 BRT — find Liked Songs you can open now
+
+On **Liked Songs**, choose **With local tabs / Com tab local**. The page narrows the loaded songs to ones with an existing linked or automatically matched Guitar Pro file, keeps Spotify's order, and shows how many of the loaded songs are ready. **Open tab** opens that file without starting or seeking either player. **All songs** restores the unfiltered list. **Load more** still requires a click; the filter itself makes no Spotify calls.
+
+- The local index is shared read-only with one background matcher. An appended page only checks its new songs; settled frames do not re-match or stat files. A rescan, replaced first page, or changed manual link invalidates the result. Leaving the view, switching back to All, or disconnecting cancels outstanding work. Nothing about the filter is saved on disk.
+- A saved path that no longer exists does not qualify; if the user chose that arrangement manually, the filter does not silently substitute another. Repair the link under **All songs → Change**. External file changes are picked up on the next rescan or filter reopening.
+- Measured with the same synthetic 250-song list in both modes: the exact same 15 openable files (10 filename matches and 5 manual links, last match at row 250) are offered in the same order. To inspect all candidates: **250 rows → 15 rows (94% fewer)**. This measures list size, not a claim about real listening behavior or time saved. A separate real-frame test covers a match by embedded metadata, a broken manual link, a deleted indexed file, both click-through paths and zero HTTP requests to a loopback listener.
+- Reproduce: `cargo test --release --locked --workspace --exclude guitar_android ready_filter -- --nocapture`. Initial feature check and three interactive tests passed; final suite and final screenshot checks in progress.
+
 ## What shipped
 
 - Baseline (319ac4c): playlists, queue, recent, current device name, transport and a filename/metadata-based local library index existed. No Liked Songs endpoint/view, catalog search or transfer command/picker. The old session check took the same mutex as a blocking token refresh. The current-track tab button had no way to link a file unless the song was also in a list.

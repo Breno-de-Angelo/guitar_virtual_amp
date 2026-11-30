@@ -11,6 +11,7 @@ pub(super) struct Browse {
     // Ignore replies to an older submission (including leaving and re-entering a view).
     request: u64,
     busy: bool,
+    pub(super) ready_tabs: super::ready_tabs::ReadyTabs,
     pub(super) liked: Option<Vec<Track>>,
     pub(super) next_offset: Option<u32>,
     pub(super) query: String,
@@ -29,6 +30,7 @@ impl Default for Browse {
         Self {
             request: 0,
             busy: false,
+            ready_tabs: Default::default(),
             liked: None,
             next_offset: None,
             query: String::new(),
@@ -48,6 +50,7 @@ impl Browse {
     pub(super) fn reset_results(&mut self) {
         self.request = self.request.wrapping_add(1);
         self.busy = false;
+        self.ready_tabs = Default::default();
         self.liked = None;
         self.next_offset = None;
         self.results = None;
@@ -125,6 +128,7 @@ impl SpotifyPanel {
             Ok(page) => {
                 self.browse.next_offset = page.next_offset;
                 if offset == 0 {
+                    self.browse.ready_tabs.invalidate();
                     self.browse.liked = Some(page.tracks);
                 } else {
                     self.browse
@@ -256,6 +260,11 @@ impl SpotifyPanel {
                     self.load_liked(0);
                 }
             });
+            if let Some(tracks) = &self.browse.liked {
+                self.browse
+                    .ready_tabs
+                    .ui(ui, tracks, settings, &self.library, self.scanning);
+            }
         } else {
             if !compact_page {
                 ui.heading(tr("Search Spotify", "Buscar no Spotify"));
@@ -309,7 +318,11 @@ impl SpotifyPanel {
             ui.spinner();
         }
         let artists = !liked && self.browse.kind == SearchKind::Artists;
-        let len = if liked {
+        let with_tabs = liked && self.browse.ready_tabs.enabled();
+        if with_tabs && self.scanning { return None; }
+        let len = if with_tabs {
+            self.browse.ready_tabs.rows().len()
+        } else if liked {
             self.browse.liked.as_ref()?.len()
         } else {
             let results = self.browse.results.as_ref()?;
@@ -323,7 +336,12 @@ impl SpotifyPanel {
             ui.weak(trf!("Results for “{query}”", "Resultados para “{query}”"));
         }
         if len == 0 {
-            ui.label(if liked {
+            if with_tabs && (self.browse.ready_tabs.still_checking() || self.scanning) {
+                return None;
+            }
+            ui.label(if with_tabs {
+                tr("No loaded songs have a local tab. Load more songs or link a file from All songs.", "Nenhuma música carregada tem tab local. Carregue mais músicas ou associe um arquivo em Todas as músicas.")
+            } else if liked {
                 tr(
                     "No playable saved tracks on the loaded pages.",
                     "Nenhuma música salva disponível nas páginas carregadas.",
@@ -346,7 +364,12 @@ impl SpotifyPanel {
         };
         let mut action = None;
         egui::ScrollArea::vertical()
-            .id_salt(("spotify_catalog", liked, self.browse.submitted.as_deref()))
+            .id_salt((
+                "spotify_catalog",
+                liked,
+                with_tabs,
+                self.browse.submitted.as_deref(),
+            ))
             .auto_shrink([false, false])
             .max_height(ui.available_height().max(140.0))
             .show_rows(ui, height, len, |ui, range| {
@@ -365,14 +388,20 @@ impl SpotifyPanel {
                                 self.artist_row(ui, &a, ready, narrow);
                             }
                         } else {
+                            let row = with_tabs.then(|| &self.browse.ready_tabs.rows()[i]);
+                            let index = row.map_or(i, |r| r.index);
                             let track = if liked {
-                                self.browse.liked.as_ref()?.get(i)?
+                                self.browse.liked.as_ref()?.get(index)?
                             } else {
-                                self.browse.results.as_ref()?.tracks.get(i)?
+                                self.browse.results.as_ref()?.tracks.get(index)?
                             }
                             .clone();
+                            // The worker already resolved this path. Don't score it again on the UI thread.
+                            let path = row
+                                .map(|r| r.path.clone())
+                                .or_else(|| self.tab_for(&track, settings).map(|(p, _)| p));
                             if let Some(open) =
-                                self.catalog_track_row(ui, &track, settings, ready, narrow)
+                                self.catalog_track_row(ui, &track, path, ready, narrow)
                             {
                                 action = Some(open);
                             }
@@ -388,7 +417,7 @@ impl SpotifyPanel {
         &mut self,
         ui: &mut Ui,
         track: &Track,
-        settings: &AppSettings,
+        local_path: Option<PathBuf>,
         ready: bool,
         narrow: bool,
     ) -> Option<SpotifyAction> {
@@ -408,7 +437,7 @@ impl SpotifyPanel {
                     self.command(move |c| c.play_track(None, &uri));
                 }
             }
-            action = self.local_tab_button(ui, track, settings);
+            action = self.local_tab_button(ui, track, local_path);
             self.track_spotify_link(ui, track);
         };
         let details = format!(

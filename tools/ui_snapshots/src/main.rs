@@ -106,7 +106,8 @@ fn spotify_extras_shots(dir: &Path, scratch: &Path) {
     let tabs = scratch.join("tabs");
     std::fs::create_dir_all(&tabs).expect("fixture tab folder");
     let tab = demo_tab_named(&tabs, "Copper Skies", "Harbor Lights");
-    for scene in ["liked", "search", "devices", "lookup", "permission"] {
+    demo_tab_named(&tabs, "Paper Satellites", "Small Hours");
+    for scene in ["liked", "search", "devices", "lookup", "permission", "ready"] {
         for (theme, theme_name) in [(ThemePref::Dark, "dark"), (ThemePref::Light, "light")] {
             for (size, size_name) in [(WIDE, "wide"), (PHONE, "phone")] {
                 let name = format!("spotify_extras_{scene}_{theme_name}_{size_name}");
@@ -117,9 +118,22 @@ fn spotify_extras_shots(dir: &Path, scratch: &Path) {
                 let (mut harness, _tx) = harness_with(settings, size, None, 1.0, true);
                 harness.state_mut().show_spotify_snapshot(scene);
                 harness.run_steps(3);
+                if scene == "ready" {
+                    harness.get_by_label(tr("With local tabs", "Com tab local")).click();
+                    // The local-only worker checks which fixture paths still exist.
+                    for _ in 0..120 {
+                        harness.step();
+                        if harness.query_by_label(tr("With a tab: 2 of 4 loaded", "Com tab: 2 de 4 carregadas")).is_some() { break; }
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    assert!(harness.query_by_label("Second Window").is_none());
+                    assert!(harness.query_by_label("West of the Bridge").is_none());
+                    assert!(harness.query_by_label(tr("Find local tab", "Buscar tab local")).is_none());
+                }
 
                 let viewport = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
                 let title = match scene {
+                    "ready" => tr("With a tab: 2 of 4 loaded", "Com tab: 2 de 4 carregadas"),
                     "liked" => tr("Load more", "Carregar mais"),
                     "search" => tr("Find tracks", "Ver músicas"),
                     "devices" => "Studio Monitor",
@@ -130,7 +144,7 @@ fn spotify_extras_shots(dir: &Path, scratch: &Path) {
                     harness.query_all_by_label_contains(title).any(|node| viewport.contains(node.rect().center())),
                     "{name}: expected {title:?} in the viewport",
                 );
-                if size == WIDE && matches!(scene, "liked" | "search") {
+                if size == WIDE && matches!(scene, "liked" | "search" | "ready") {
                     let xs: Vec<_> = harness.get_all_by_role_and_label(egui::accesskit::Role::Button, tr("Play", "Tocar")).map(|n| n.rect().left()).collect();
                     assert!(xs.len() >= 2 && xs.iter().all(|x| (x - xs[0]).abs() <= 1.0), "{name}: misaligned Play controls: {xs:?}");
                 }

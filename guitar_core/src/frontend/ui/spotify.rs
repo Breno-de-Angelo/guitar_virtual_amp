@@ -22,6 +22,7 @@
 
 mod browse;
 mod local_tabs;
+mod ready_tabs;
 mod snapshot;
 
 use browse::Browse;
@@ -270,7 +271,7 @@ pub struct SpotifyPanel {
     playback_at: Option<Instant>,
     next_poll: Option<Instant>,
     polling: bool,
-    library: LibraryIndex,
+    library: Arc<LibraryIndex>,
     /// Folders the index was built from: the user's tab folder and the
     /// transcription repository.
     library_dirs: Vec<PathBuf>,
@@ -324,7 +325,7 @@ impl SpotifyPanel {
             playback_at: None,
             next_poll: None,
             polling: false,
-            library: LibraryIndex::default(),
+            library: Arc::default(),
             library_dirs: Vec::new(),
             scanning: false,
             match_cache: HashMap::new(),
@@ -716,9 +717,10 @@ impl SpotifyPanel {
                     self.request_playback(AFTER_COMMAND_POLL);
                 }
                 Job::Library(dirs, index) => {
-                    self.scanning = false;
                     if self.library_dirs == dirs {
-                        self.library = index;
+                        self.scanning = false;
+                        self.library = Arc::new(index);
+                        self.browse.ready_tabs.invalidate();
                         self.match_cache.clear();
                         if let Some(lookup) = &mut self.tab_lookup { lookup.refresh(&self.library); }
                     }
@@ -801,7 +803,8 @@ impl SpotifyPanel {
             let wanted: Vec<PathBuf> = settings.tab_library_dir.iter().cloned().chain(repository_dir(settings)).collect();
             if wanted != self.library_dirs {
                 self.library_dirs = wanted.clone();
-                self.library = LibraryIndex::default();
+                self.library = Arc::default();
+                self.browse.ready_tabs.invalidate();
                 self.match_cache.clear();
                 self.scan_library_dirs(wanted);
             }
@@ -1556,7 +1559,7 @@ mod tests {
             client: None,
             ..SpotifyPanel::with_client(None)
         };
-        panel.library = LibraryIndex::new(vec![PathBuf::from("/tabs/AC DC - Back In Black.gp5")]);
+        panel.library = Arc::new(LibraryIndex::new(vec![PathBuf::from("/tabs/AC DC - Back In Black.gp5")]));
         let track = Track {
             id: Some("t1".into()),
             name: "Back In Black".into(),
