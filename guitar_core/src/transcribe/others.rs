@@ -12,6 +12,9 @@
 
 use super::basic_pitch::{NoteEstimate, NoteParams};
 
+#[cfg(test)]
+mod eval_voice_tracks;
+
 /// A separator stem that can become a track.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OtherStem {
