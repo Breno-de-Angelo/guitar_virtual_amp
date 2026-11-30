@@ -481,20 +481,35 @@ impl SongPlayer {
 
     /// Loads a new song, stopping playback and rewinding to the start.
     pub fn set_song(&self, timeline: Arc<Timeline>, channels: ChannelSetup, track_count: usize) {
+        self.replace_song(Some(timeline), channels, track_count);
+    }
+
+    /// Unloads the song and its recordings, keeping the SoundFont and independent preview.
+    pub fn clear_song(&self) {
+        self.replace_song(None, Vec::new(), 0);
+    }
+
+    fn replace_song(&self, timeline: Option<Arc<Timeline>>, channels: ChannelSetup, track_count: usize) {
         let old = self.with(|e| {
             e.playing = false;
             e.loop_range = None;
             e.count_in = None;
             e.channel_setup = channels;
             e.track_enabled = vec![true; track_count];
-            e.track_audio = vec![None; track_count];
+            let old = (
+                std::mem::replace(&mut e.timeline, timeline),
+                e.backing.take(),
+                std::mem::replace(&mut e.track_audio, vec![None; track_count]),
+            );
             e.track_audio_on = vec![false; track_count];
+            e.use_backing = true;
+            e.sync = SyncMap::default();
             e.status.loop_passes.store(0, Ordering::Relaxed);
-            let old = e.timeline.replace(timeline);
             e.apply_channel_setup();
             e.seek_score(0.0);
             old
         });
+        // Release the old timeline and recordings outside the audio engine lock.
         drop(old);
     }
 
@@ -888,7 +903,7 @@ mod tests {
     }
 
     #[test]
-    fn a_new_song_starts_with_no_loop_passes() {
+    fn a_new_song_rewinds_without_the_old_loop_or_backing_sync() {
         let player = player_at(1000);
         player.set_loop(Some((0.0, 1.0)));
         player.play();
@@ -897,8 +912,15 @@ mod tests {
             player.try_render(&mut buf);
         }
         assert_eq!(player.status().loop_passes(), 1);
+        // Audio 0 in the old recording corresponds to score time 3, not 0.
+        let audio = Arc::new(DecodedAudio { samples: vec![0.5; 4000], sample_rate: 1000 });
+        player.set_backing(Some(audio.clone()), SyncMap::Linear { offset_secs: -3.0, tempo_ratio: 1.0 });
+        assert_eq!(player.status().score_secs(), 3.0);
         player.set_song(two_bar_timeline(), Vec::new(), 1);
         assert_eq!(player.status().loop_passes(), 0);
+        assert_eq!((player.status().score_secs(), player.status().audio_secs()), (0.0, 0.0));
+        assert!(!player.status().playing());
+        assert_eq!(Arc::strong_count(&audio), 1);
     }
     #[test]
     fn seeking_past_the_loop_end_plays_on_without_a_pass() {

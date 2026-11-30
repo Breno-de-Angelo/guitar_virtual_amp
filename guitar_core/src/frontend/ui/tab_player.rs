@@ -172,7 +172,8 @@ pub struct TabPlayerPanel {
     tab: Option<LoadedTab>,
     loading_tab: Pending<LoadedTab>,
     loading_soundfont: Pending<(PathBuf, Arc<SoundFont>)>,
-    loading_backing: Pending<(BackingSource, Arc<DecodedAudio>)>,
+    /// Keep the requested source while decoding so incompatible stems stay silent.
+    loading_backing: Option<(BackingSource, Receiver<AudioResult>)>,
     soundfont_name: Option<String>,
     /// Text, whether it's an error, and when it was set (others fade out).
     message: Option<(String, bool, Instant)>,
@@ -632,30 +633,56 @@ impl TabPlayerPanel {
         ctx.request_repaint_after(if self.soundfont_search.is_some() { Duration::from_millis(200) } else { SOUNDFONT_RECHECK });
     }
 
-    fn close_tab(&mut self, settings: &mut AppSettings) {
-        self.player.stop();
-        self.player.set_loop(None);
-        self.player.set_backing(None, SyncMap::default());
-        if self.practice_on && self.was_playing {
+    /// Retire tab-scoped work before closing or installing another tab (even the same path).
+    fn finish_tab(&mut self, settings: &mut AppSettings) {
+        // Playback may already have ended off-page. record_run counts only unlogged judgments.
+        if self.practice_on {
             self.record_run(settings);
         }
+        self.was_playing = false;
+        self.run_start = (0, 0);
         self.tab = None;
         self.loading_tab = None;
         self.loading_backing = None;
+        self.loading_track_audio.clear();
+        self.loading_song_presets = None;
+        if let Some(job) = self.separating.take() {
+            job.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         self.backing = None;
+        self.file_sync = None;
+        self.sidecar_sync = None;
+        self.transcription_sync = None;
+        self.separable = false;
+        self.track_files.clear();
+        self.use_track_audio.clear();
+        self.track_audio_ready.clear();
+        self.muted.clear();
+        self.soloed.clear();
+        self.sent_tracks = Default::default();
         self.practice = None;
         self.practice_loop = PracticeLoop::default();
         self.layout = None;
+        self.song_presets.clear();
+        self.tone_guess = None;
+    }
+
+    fn close_tab(&mut self, settings: &mut AppSettings) {
+        self.player.clear_song();
+        self.finish_tab(settings);
         self.message = None;
         settings.last_tab = None;
         save_settings(settings);
     }
 
+    fn start_loading_backing(&mut self, source: BackingSource, result: Receiver<AudioResult>) {
+        self.loading_backing = Some((source, result));
+        self.sync_tracks();
+    }
+
     fn load_backing_file(&mut self, path: PathBuf) {
-        self.loading_backing = Some(spawn(move || {
-            let audio = audio_file::decode_file(&path)?;
-            Ok((BackingSource::File(path), Arc::new(audio)))
-        }));
+        let source = BackingSource::File(path.clone());
+        self.start_loading_backing(source, spawn(move || audio_file::decode_file(&path).map(Arc::new)));
     }
 
     fn manual_sync(&self) -> SyncMap {
@@ -698,9 +725,11 @@ impl TabPlayerPanel {
             .collect()
     }
 
-    /// Track `i` is set to its isolated recording (and has one).
+    /// Track `i`'s selected isolated recording is available and fits the backing.
     fn wants_track_audio(&self, i: usize) -> bool {
-        self.use_track_audio.get(i).copied().unwrap_or(false) && self.track_files.get(i).is_some_and(Option::is_some)
+        self.use_track_audio.get(i).copied().unwrap_or(false)
+            && self.track_files.get(i).is_some_and(Option::is_some)
+            && self.track_audio_fits_backing()
     }
 
     /// Tells the player about track changes (mixer, solo, practice, synth
@@ -749,14 +778,11 @@ impl TabPlayerPanel {
         self.loading_track_audio.push((i, spawn(move || audio_file::decode_file(&path).map(Arc::new))));
     }
 
-    /// The isolated tracks can play with the loaded recording: none, or the
-    /// transcription's own (another file would need its own sync).
+    /// Neither the playing nor the incoming backing may belong to a different recording.
     fn track_audio_fits_backing(&self) -> bool {
-        match &self.backing {
-            None => true,
-            Some(Backing { source: BackingSource::File(path), .. }) => self.sidecar_sync_for(path).is_some(),
-            Some(Backing { source: BackingSource::Embedded, .. }) => false,
-        }
+        let fits = |source: &BackingSource| matches!(source, BackingSource::File(path) if self.sidecar_sync_for(path).is_some());
+        self.backing.as_ref().is_none_or(|b| fits(&b.source))
+            && self.loading_backing.as_ref().is_none_or(|(source, _)| fits(source))
     }
 
     fn start_separating(&mut self) {
@@ -854,11 +880,9 @@ impl TabPlayerPanel {
     }
 
     fn on_tab_loaded(&mut self, tab: LoadedTab, settings: &mut AppSettings) {
+        self.finish_tab(settings);
         let score = &tab.score;
         self.player.set_song(tab.timeline.clone(), tab.timeline.channel_setup(score), score.tracks.len());
-        self.player.set_backing(None, SyncMap::default());
-        // A recording still decoding for the previous tab must not land here.
-        self.loading_backing = None;
         self.use_backing = true;
         self.selected_track = score.tracks.iter().position(|t| !t.percussion).unwrap_or(0);
         self.muted = vec![false; score.tracks.len()];
@@ -867,15 +891,8 @@ impl TabPlayerPanel {
         self.sent_tracks = (vec![true; score.tracks.len()], vec![false; score.tracks.len()]);
         self.use_track_audio = vec![false; score.tracks.len()];
         self.track_audio_ready = vec![false; score.tracks.len()];
-        self.loading_track_audio.clear();
-        self.layout = None;
-        self.practice = None;
-        self.practice_loop = PracticeLoop::default();
-        self.song_presets.clear();
-        self.tone_guess = None;
         let (title, artist) = (score.title.clone(), score.artist.clone());
         self.loading_song_presets = Some(spawn(move || find_song_presets(title, artist)));
-        self.backing = None;
         self.file_sync = SyncMap::from_file_points(&score.sync_points, &tab.timeline);
 
         let saved = settings.tab_sync.get(&tab_key(&tab.path)).cloned().unwrap_or_default();
@@ -896,10 +913,7 @@ impl TabPlayerPanel {
         } else if let Some(path) = saved.audio_path.filter(|p| p.is_file()) {
             self.load_backing_file(path);
         } else if let Some(bytes) = score.backing_audio.clone() {
-            self.loading_backing = Some(spawn(move || {
-                let audio = audio_file::decode_bytes(bytes)?;
-                Ok((BackingSource::Embedded, Arc::new(audio)))
-            }));
+            self.start_loading_backing(BackingSource::Embedded, spawn(move || audio_file::decode_bytes(bytes).map(Arc::new)));
         } else if let Some((path, _)) = self.sidecar_sync.clone() {
             self.load_backing_file(path);
         }
@@ -919,12 +933,12 @@ impl TabPlayerPanel {
     }
 
     fn poll_background(&mut self, settings: &mut AppSettings) {
-        self.poll_track_jobs();
         match poll(&mut self.loading_tab) {
             Some(Ok(tab)) => self.on_tab_loaded(tab, settings),
             Some(Err(e)) => self.set_message(e, true),
             None => {}
         }
+        self.poll_track_jobs();
         if let Some(Ok(Some(path))) = poll(&mut self.soundfont_search)
             && self.soundfont_name.is_none()
             && self.loading_soundfont.is_none()
@@ -959,17 +973,25 @@ impl TabPlayerPanel {
         if let Some(Ok(found)) = poll(&mut self.loading_song_presets) {
             self.song_presets = found;
         }
-        match poll(&mut self.loading_backing) {
-            Some(Ok((source, audio))) => {
+        let Some((source, rx)) = &self.loading_backing else { return };
+        let result = match rx.try_recv() {
+            Ok(result) => result,
+            Err(crossbeam::channel::TryRecvError::Empty) => return,
+            Err(_) => Err(tr("Audio decoding stopped.", "A decodificação do áudio parou.").into()),
+        };
+        let source = source.clone();
+        self.loading_backing = None;
+        match result {
+            Ok(audio) => {
                 self.backing = Some(Backing { source, duration_secs: audio.duration_secs() });
                 let sync = self.active_sync();
                 self.player.set_backing(Some(audio), sync);
                 self.player.set_use_backing(self.use_backing);
                 self.persist_tab_sync(settings);
             }
-            Some(Err(e)) => self.set_message(e, true),
-            None => {}
+            Err(e) => self.set_message(e, true),
         }
+        self.sync_tracks();
     }
 
     fn handle_dropped_files(&mut self, ctx: &egui::Context) {
@@ -1976,6 +1998,7 @@ impl TabPlayerPanel {
                         self.player.set_gains(self.synth_gain, self.backing_gain);
                     }
                     if ui.button(tr("Remove", "Remover")).clicked() {
+                        self.loading_backing = None;
                         self.backing = None;
                         self.player.set_backing(None, self.active_sync());
                         sync_changed = true;
@@ -2328,6 +2351,105 @@ mod tests {
             }],
             ..Default::default()
         }
+    }
+
+    fn loaded_tab(path: &str, score: Score) -> LoadedTab {
+        let timeline = Arc::new(Timeline::build(&score));
+        LoadedTab { path: path.into(), score: Arc::new(score), timeline }
+    }
+
+    #[test]
+    fn close_releases_media_and_disconnects_tab_workers() {
+        let mut settings = AppSettings::default();
+        let player = SongPlayer::new();
+        let mut panel = TabPlayerPanel::new(player.clone(), &settings);
+        let tab = loaded_tab("closing.gp5", four_bar_score());
+        let timeline = Arc::downgrade(&tab.timeline);
+        panel.on_tab_loaded(tab, &mut settings);
+        let audio = Arc::new(DecodedAudio { samples: vec![0.25; 100], sample_rate: 1000 });
+        let weak_audio = Arc::downgrade(&audio);
+        player.set_track_audio(0, Some(audio.clone()));
+        // Another decoded stem already in the worker's result channel.
+        let (stem, rx) = bounded(1);
+        stem.send(Ok(audio)).unwrap();
+        drop(stem);
+        panel.loading_track_audio.push((0, rx));
+        let (worker, result) = bounded(1);
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        panel.separating = Some(SeparateJob { tab: "closing.gp5".into(), result, progress: Arc::default(), cancel: cancel.clone() });
+        player.play_with_count_in(2, 0.5);
+
+        panel.close_tab(&mut settings);
+        assert!(timeline.upgrade().is_none() && weak_audio.upgrade().is_none());
+        assert!(cancel.load(std::sync::atomic::Ordering::Relaxed));
+        assert!(worker.try_send(Err("late separation error".into())).is_err());
+        player.play();
+        assert!(!player.status().playing() && !player.status().counting_in());
+    }
+
+    #[test]
+    fn replacing_a_practiced_tab_logs_the_run_against_the_old_tab() {
+        let mut settings = AppSettings::default();
+        let player = SongPlayer::new();
+        player.set_output_rate(8000);
+        let mut panel = TabPlayerPanel::new(player.clone(), &settings);
+        let mut score = four_bar_score();
+        // Two notes per bar meet the history's eight-note minimum in one run.
+        for bar in &mut score.tracks[0].bars {
+            bar.voices[0][0].notes.push(crate::shared::tab::model::TabNote { string: 4, velocity: 100, ..Default::default() });
+        }
+        panel.on_tab_loaded(loaded_tab("practice.gp5", score), &mut settings);
+        panel.set_practice(true, &mut settings);
+        player.play();
+        for _ in 0..8 {
+            let mut samples = [0.0; 8000];
+            player.try_render(&mut samples);
+            panel.feed_input(&samples, 0.0);
+        }
+        player.pause(); // The old run can end before the next Tabs frame observes it.
+        panel.on_tab_loaded(loaded_tab("next.gp5", four_bar_score()), &mut settings);
+        assert_eq!(settings.practice_log["practice.gp5"].runs, 1);
+        assert!(!settings.practice_log.contains_key("next.gp5"));
+        assert!(!panel.was_playing && panel.practice.is_none());
+    }
+
+    #[test]
+    fn incompatible_backing_silences_loaded_and_pending_stems() {
+        let mut settings = AppSettings::default();
+        let player = SongPlayer::new();
+        player.set_output_rate(1000);
+        let mut panel = TabPlayerPanel::new(player.clone(), &settings);
+        panel.soundfont_search = None;
+        let mut score = four_bar_score();
+        score.tracks.push(score.tracks[0].clone());
+        panel.on_tab_loaded(loaded_tab("stems.gp5", score), &mut settings);
+        panel.track_files.fill(Some("stem.flac".into()));
+        panel.use_track_audio.fill(true);
+        let clip = |v| Arc::new(DecodedAudio { samples: vec![v; 1000], sample_rate: 1000 });
+        player.set_track_audio(0, Some(clip(0.25)));
+        panel.track_audio_ready[0] = true;
+        let (stem, rx) = bounded(1);
+        panel.loading_track_audio.push((1, rx));
+        panel.sync_tracks();
+        player.play();
+        let render = || { let mut buf = [0.0; 16]; player.try_render(&mut buf); buf };
+        assert_eq!(render(), [0.25; 16]);
+
+        let (mix, rx) = bounded(1);
+        panel.start_loading_backing(BackingSource::File("other.wav".into()), rx);
+        assert_eq!(render(), [0.0; 16], "silenced at request time");
+        stem.send(Ok(clip(0.25))).unwrap();
+        panel.poll_track_jobs();
+        panel.sync_tracks();
+        assert_eq!(render(), [0.0; 16], "a late stem cannot start during decode");
+        mix.send(Err("decode failed".into())).unwrap();
+        panel.poll_background(&mut settings);
+        assert_eq!(render(), [0.5; 16], "the original stems remain usable after failure");
+        let (mix, rx) = bounded(1);
+        panel.start_loading_backing(BackingSource::File("other.wav".into()), rx);
+        mix.send(Ok(clip(0.75))).unwrap();
+        panel.poll_background(&mut settings);
+        assert_eq!(render(), [0.75; 16], "only the new recording plays");
     }
 
     #[test]
