@@ -8,6 +8,22 @@ Only `guitar_core/src/tone/` and this handoff changed. No audio, models, data, d
 
 Measure the existing optional guitar calibration on the 12 separated Marshall inputs, using the already extracted full-stem GAPS notes and app velocities. Keep the estimator at `11c0bc8`. Simulate a one-minute clean take by concatenating whole **development DIs in frozen lexicographic order**, stopping after first reaching 60 s (`10,115,135,150`, chosen only by duration); run `transcribe::calibrate_guitar` once on that separate take. No target DI or target labels for fitting. Matched control = the same frozen estimator without calibration. Score **both** the search and the chosen factory preset + match after each fit using the same clean reference, true-DI excerpt, 30 generations, seeds 1 and 17. Primary question: does calibration lower the search's error with realistic notes, and does it beat the *equally calibrated* factory comparator? Do not change a knob, select a seed, or change production behavior on these items. Add the missing equally calibrated preset comparator to the ignored benchmark so later investigations can reproduce it. As a separate diagnostic, compute the same frozen seed-1 calibrated/uncalibrated contrast with the original **labeled** notes. That isolates whether the calibration result depends on transcription; it is not a basis for picking a curve or a setting.
 
+The measured take was 77.551 s, 257 GAPS notes, playing RMS 0.05419 (the app would suggest +5.32 dB input gain). Its colour has 40 bands, 25 nonzero, −9.00…+8.58 dB; JSON SHA-256 `1fee22623f326436f159e66ba2b6a241bb944e6b492bb7aedc3bacfed3756058`. This experiment measures **colour**, not interface gain: both referee arms normalize their player input identically. No stored calibration was written to app settings. The score table now includes the preset selected and matched in the *same calibrated estimate*, not merely the old preset given a different IR. Optional `GVA_TONE_ROWS` writes round-trip per-item scores without overwriting other results; `GVA_TONE_GROUP` leaves the per-item target RNG order unchanged.
+
+To replay on Spark with the observed notes (use `GVA_TONE_SEED=17` for the second seed or `prepared/eval_egdb.tsv` and `eval_mix_bsrofo_sw.tsv` for the labeled-note control):
+
+```sh
+source ~/gva_agents/tone/env-tone.sh
+ROOT="$HOME/gva_agents/tone"; OBS="$ROOT/transfer/observed-notes"
+GVA_TONE_MANIFEST="$OBS/manifest.tsv" GVA_TONE_STEMS="$OBS/stems.tsv" \
+GVA_TONE_GROUP=sep-Marshall GVA_TONE_STEMS_ONLY=1 GVA_TONE_LIMIT=12 \
+GVA_TONE_ORACLE=0 GVA_TONE_SEED=1 GVA_TONE_GENS=30 GVA_TONE_SECS=12 \
+GVA_TONE_FLOOR=80 GVA_TONE_PRIOR=1 \
+GVA_TONE_CALIBRATION_FILE="$ROOT/calibration/measured-colour.json" \
+GVA_TONE_ROWS="$ROOT/calibration/replay-$(date +%s).tsv" \
+  cargo test --locked --release --workspace --exclude guitar_android tone::eval::eval_tone -- --ignored --nocapture
+```
+
 ## Standard held-out result
 
 `eval_tone`, **12 items per group**, 48 kHz mono, loudest 12 s of the observed target, labeled notes through the unmodified pluck for estimation, true DI played through the resulting chain for scoring. For the stem the estimator sees only the separated Marshall; the score uses the clean aligned Marshall. Primary = `features::plain_distance`, original loudness-normalized, two-resolution mean absolute log-band error in dB, lower is better. Pairs check case sets, exact excerpts, identical observed/clean waveforms, input levels and non-reverb pedals. Factory comparator, search budget, target RNG and excerpts are unchanged. “Wins” are strictly smaller *unrounded* scores.
