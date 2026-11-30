@@ -38,8 +38,9 @@ pub(super) fn options(
     changed
 }
 
-/// The paired tap has its own clock, so we never zip two independently drained
-/// channels. The ordinary analysis feed still goes unchanged to every other tool.
+/// Mic and reference arrive together on the output-frame clock, not by
+/// zipping two independently drained channels. Other tools keep their usual
+/// analysis feed unchanged.
 #[derive(Default)]
 pub(super) struct PracticeMic {
     filter: Option<(u32, BleedCanceller)>,
@@ -152,6 +153,16 @@ fn hit_key(egui_event: &egui::Event) -> bool {
     matches!(egui_event, egui::Event::Key {key: Key::J, pressed: true, repeat: false, modifiers, ..} if modifiers.is_none())
 }
 
+/// Timestamp the downstroke, not the later release. A fast down/up can arrive
+/// in the same frame: egui then clears `is_pointer_button_down_on` but retains
+/// the click. Also honor keyboard/accessibility activation without a pointer.
+fn pad_struck(ui: &Ui, pad: &egui::Response) -> bool {
+    let (pressed, released) =
+        ui.input(|i| (i.pointer.primary_pressed(), i.pointer.primary_released()));
+    (pressed && (pad.is_pointer_button_down_on() || pad.clicked_by(egui::PointerButton::Primary)))
+        || (pad.clicked() && !released)
+}
+
 pub(super) fn drum_feedback(ui: &mut Ui, session: &mut PracticeSession, player: &SongPlayer) {
     let palette = Palette::of(ui.ctx());
     let status = player.status();
@@ -163,13 +174,9 @@ pub(super) fn drum_feedback(ui: &mut Ui, session: &mut PracticeSession, player: 
                 "Start playback to tap along",
                 "Inicie a reprodução para acompanhar",
             ));
-        // Time the downstroke, not the release of a held finger. Still support
-        // a keyboard/accessibility activation of the focused button.
-        let pressed = pad.is_pointer_button_down_on() && ui.input(|i| i.pointer.primary_pressed());
-        let activated = pad.clicked() && !ui.input(|i| i.pointer.primary_released());
         let key = (!ui.ctx().wants_keyboard_input() || pad.has_focus())
             && ui.input(|i| i.events.iter().any(hit_key));
-        if active && (key || pressed || activated) {
+        if active && (key || pad_struck(ui, &pad)) {
             session.tap_drum(status.score_secs());
         }
         if let Some(hit) = session.drum_results().next_back() {
@@ -253,6 +260,41 @@ mod tests {
         assert_eq!(timing(Some(10.2)), "10 ms late");
         assert_eq!(timing(None), "Miss");
         assert_eq!(lane_label(DrumLane::Hat), "Hi-hat");
+    }
+
+    #[test]
+    fn practice_input_pad_catches_fast_clicks_and_never_recounts_a_release() {
+        let ctx = egui::Context::default();
+        let frame = |events| {
+            let mut response = (egui::Pos2::ZERO, false);
+            let input = egui::RawInput {
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let pad = ui.button("Tap");
+                    response.0 = pad.rect.center();
+                    response.1 |= pad_struck(ui, &pad);
+                });
+            });
+            response
+        };
+        let (pos, _) = frame(vec![]);
+        let button = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame(vec![egui::Event::PointerMoved(pos)]);
+        assert!(frame(vec![button(true)]).1, "respond at the downstroke");
+        assert!(!frame(vec![]).1, "a finger is still held");
+        assert!(!frame(vec![button(false)]).1, "don't recount on release");
+        assert!(
+            frame(vec![button(true), button(false)]).1,
+            "a short tap between repaints is also a hit"
+        );
     }
 
     #[test]

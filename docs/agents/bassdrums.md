@@ -1,5 +1,7 @@
 # Bass, drums and microphone practice — `agent/bassdrums`
 
+Local branch based on `319ac4c`; no push, external models, new dependencies or committed media.
+
 ## What to try
 
 Open a tab, choose the track in **Show**, enable **Practice** and start playback. The card is directly under the transport, above the tracks mixer. Options are also in **Settings → Latency and analysis → Practice input**. They are saved independently; an existing user's latency, strictness and tolerance are preserved.
@@ -47,11 +49,13 @@ Bleed (`musical_room_a_improves_practice_marks`, `musical_room_b_held_out`): the
 | A: 48 kHz, 2,267-sample delay, quiet intro, `0x2dd092f3` | 10/24 → 22/24 | 6/8/4/6 → 12/2/10/0 | 32.69 dB (10.62) | −6.49 → 28.38 dB |
 | B: held out; 44.1 kHz, 6,049-sample delay, inverted path, 3× noise, player present in half the intro, `0x98bcd607` | 11/24 → 20/24 | 7/8/4/5 → 12/4/8/0 | 33.76 dB (11.24) | −5.99 → 12.19 dB |
 
-Played-guitar projection gain: 0.9992 and 0.9646. In the release measurement, DSP alone took 28.5 ms (A) and 26.6 ms (B) for a full 10.24 s take on this laptop; these are elapsed times in this run, not callback deadlines. In B, all six wrong notes are now rejected, but four of six skipped notes still receive credit from weak pitched residue. Not presented as isolation.
+Played-guitar projection gain: 0.9992 and 0.9646. In the filtered release measurement, DSP alone took 28.5 ms (A) and 26.6 ms (B) per 10.24 s take; the full-suite run on the shared laptop took 48.4 and 32.7 ms respectively. These are elapsed times, not callback deadlines. In B, all six wrong notes are now rejected, but four of six skipped notes still receive credit from weak pitched residue. Not presented as isolation.
 
 ## Verification / resume
 
-The release-filtered workspace run passed all 47 practice tests (including panel selection, real J events vs key repeats, and `OfflineOutput` proving that the option removes a backing-only bass mark while retaining the live bass). The full release suite passed: **458 passed, 0 failed, 15 ignored**. Initial workspace check found `alsa.pc` missing from the default search path; the local path above fixed it. All 24 English/Portuguese, dark/light, phone/desktop screenshots were rendered and inspected. Phone inspection prompted compact read-only lane rows (the touch pad stays large) and higher-contrast numeric labels in the light theme. The final re-render and release build are being checked. Output directory: `~/gva_agents/bassdrums-out/` (logs and generated evidence only; no media committed).
+Linux release check, desktop build and strict Clippy (`-D warnings`) passed. The final workspace suite passed **459 tests, 0 failed; 15 ignored benchmarks**, including all **48 practice tests**. Coverage includes panel selection, J-down vs auto-repeat, same-frame touch down/up vs a held finger, and `OfflineOutput` proving the option removes a backing-only bass mark while retaining the live bass. The first workspace check needed the local `alsa.pc` path above. The Android SDK/NDK wasn't configured here, so no APK or live-hardware run was performed; the new runtime code uses no desktop-only dependency.
+
+Visual/interaction evidence: **24 PNGs** = bass, drums and settings × English/Portuguese × dark/light × 1280×820/390×844. All were generated from the real app and inspected, including the final render after making read-only drum rows compact on phones and increasing light-theme text contrast. The snapshot driver clicks the bleed checkbox, checks its value reloaded from scratch settings, and asserts a learned speaker path and **4/5** bass notes (one played an octave high). It supplies mic hits, a physical J event and a press held past the target's window on the on-screen pad, and checks **7/8** drum onsets (one deliberate miss). The score and backing are generated locally; an already installed SoundFont is optional, never bundled. Browse `~/gva_agents/bassdrums-out/shots-{en,pt}/` or the six contact sheets in `evidence/`. `practice-tests.log` contains the filtered measurements; `verified.log` records the final suite (`--nocapture`), desktop build, screenshot assertions and lint run. No media committed.
 
 ```bash
 # After tests; render an original GP5 study, real app, real OfflineOutput:
@@ -59,8 +63,11 @@ export CARGO_TARGET_DIR="$PWD/target"
 cargo build --release --locked --offline --manifest-path tools/ui_snapshots/Cargo.toml
 for lang in en pt; do GVA_SNAPSHOT_LANG="$lang" "$CARGO_TARGET_DIR/release/ui_snapshots" \
   "$HOME/gva_agents/bassdrums-out/shots-$lang" practice_inputs; done
-# Release gate:
-cargo test --release --locked --offline --workspace --exclude guitar_android
+# Release gates (from the worktree root):
+cargo check --release --locked --offline --workspace --exclude guitar_android
+cargo build --release --locked --offline --workspace --exclude guitar_android
+cargo test --release --locked --offline --workspace --exclude guitar_android -- --nocapture --test-threads=2
+cargo clippy --release --locked --offline --workspace --exclude guitar_android -- -D warnings
 ```
 
 Limits / next step: try a physical bass and a pad through a calibrated interface, especially muted low notes and fast rolls (<30 ms spacing can merge). Keyboard/touch marks are sampled on UI frames while the tab plays. The reference is the app's tab playback only: external music, live monitored guitar, the standalone metronome, nonlinear speaker clipping and very long room tails are not modeled. A written octave pair can make its upper pitch acoustically ambiguous. If mic spill is still high, use headphones or mute the practiced track. No live-hardware validation claimed.
