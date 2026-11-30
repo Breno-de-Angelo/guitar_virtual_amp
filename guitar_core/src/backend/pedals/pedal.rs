@@ -4,6 +4,7 @@ use crate::{
         distortion::Distortion, eq::EqPedal, flanger::Flanger, looper::Looper, low_pass::LowPass,
         nam::NamPedal, noise_gate::NoiseGate, octaver::Octaver, phaser::Phaser, pitch_shifter::PitchShifter,
         reverb::Reverb, tremolo::Tremolo, wah_wah::WahWah,
+        envelope_filter::EnvelopeFilter, tape_echo::TapeEcho,
     },
     shared::pedals::{PedalDescription, PedalInstance},
 };
@@ -157,6 +158,8 @@ impl PedalChain {
                 Box::new(Cabinet::new(params)) as Box<dyn Pedal>
             }
             PedalDescription::Nam(params) => Box::new(NamPedal::new(params)) as Box<dyn Pedal>,
+            PedalDescription::EnvelopeFilter(params) => Box::new(EnvelopeFilter::new(params)),
+            PedalDescription::TapeEcho(params) => Box::new(TapeEcho::new(params)),
         }
     }
 

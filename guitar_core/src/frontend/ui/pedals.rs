@@ -3,6 +3,8 @@
 //! footswitch. `pedal_card` returns what the user did as a [`PedalAction`];
 //! the pedalboard (`frontend::ui::pedalboard`) applies it to the chain.
 
+mod analog;
+
 use eframe::egui::{self, Color32, Response, RichText, Sense, Ui, vec2};
 
 use crate::backend::pedals::nam;
@@ -206,6 +208,8 @@ fn reset_to_defaults(description: &mut PedalDescription) {
             p.max_loop_seconds = LooperParams::default().max_loop_seconds;
         }
         PedalDescription::Cabinet(p) => p.mix = CabinetParams::default().mix,
+        PedalDescription::EnvelopeFilter(p) => *p = Default::default(),
+        PedalDescription::TapeEcho(p) => *p = Default::default(),
         PedalDescription::Nam(p) => {
             let d = NamParams::default();
             p.input_gain_db = d.input_gain_db;
@@ -240,6 +244,8 @@ pub fn pedal_controls(
         PedalDescription::Octaver(params) => octaver_ui(ui, params, color),
         PedalDescription::PitchShift(params) => pitch_shifter_ui(ui, params, color),
         PedalDescription::Looper(params) => looper_ui(ui, params, color),
+        PedalDescription::EnvelopeFilter(p) => analog::envelope_filter(ui, p, color),
+        PedalDescription::TapeEcho(p) => analog::tape_echo(ui, p, color),
         PedalDescription::Cabinet(params) => {
             let (updated, cabinet_request) = cabinet_ui(ui, params, color);
             request = cabinet_request;

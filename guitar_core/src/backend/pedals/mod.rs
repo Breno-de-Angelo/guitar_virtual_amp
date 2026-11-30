@@ -17,3 +17,6 @@ mod pitch_shifter;
 mod reverb;
 mod tremolo;
 mod wah_wah;
+mod envelope_filter;
+mod smooth;
+mod tape_echo;

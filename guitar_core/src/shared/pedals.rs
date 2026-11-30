@@ -3,6 +3,9 @@ use strum_macros::EnumIter;
 
 use crate::shared::i18n::tr;
 
+mod analog;
+pub use analog::{EnvelopeFilterParams, TapeEchoParams};
+
 #[derive(Clone, Debug, PartialEq, EnumIter, Serialize, Deserialize)]
 pub enum PedalDescription {
     Amp(AmpParams),
@@ -23,6 +26,8 @@ pub enum PedalDescription {
     Looper(LooperParams),
     Cabinet(CabinetParams),
     Nam(NamParams),
+    EnvelopeFilter(EnvelopeFilterParams),
+    TapeEcho(TapeEchoParams),
 }
 
 /// One entry in a pedal chain: a [`PedalDescription`] plus whether it's
@@ -81,6 +86,8 @@ impl PedalDescription {
             PedalDescription::Looper(_) => "Looper",
             PedalDescription::Cabinet(_) => "Cabinet",
             PedalDescription::Nam(_) => "NAM Model",
+            PedalDescription::EnvelopeFilter(_) => "Envelope Filter",
+            PedalDescription::TapeEcho(_) => "Tape Echo",
         }
     }
 
@@ -103,6 +110,8 @@ impl PedalDescription {
             PedalDescription::Octaver(_) | PedalDescription::PitchShift(_) => PedalCategory::Pitch,
             PedalDescription::Delay(_) | PedalDescription::Reverb(_) => PedalCategory::Time,
             PedalDescription::Looper(_) => PedalCategory::Utility,
+            PedalDescription::EnvelopeFilter(_) => PedalCategory::Filter,
+            PedalDescription::TapeEcho(_) => PedalCategory::Time,
         }
     }
 
@@ -155,6 +164,14 @@ impl PedalDescription {
             PedalDescription::Cabinet(_) => tr(
                 "Speaker cabinet from an impulse response (.wav)",
                 "Gabinete de alto-falante a partir de uma resposta ao impulso (.wav)",
+            ),
+            PedalDescription::EnvelopeFilter(_) => tr(
+                "Touch wah: pick harder to open the filter, then let it fall back",
+                "Wah sensível ao toque: palhete com mais força para abrir o filtro",
+            ),
+            PedalDescription::TapeEcho(_) => tr(
+                "Tape repeats that darken and wobble; turn up Drive for softer peaks",
+                "Ecos de fita que escurecem e oscilam; aumente o Drive para suavizar os picos",
             ),
             PedalDescription::Nam(_) => tr(
                 "Neural Amp Modeler capture (.nam) of a real amp or pedal",
