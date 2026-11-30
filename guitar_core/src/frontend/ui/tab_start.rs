@@ -23,7 +23,7 @@ use crate::frontend::ui::transcribe::repository_dir;
 use crate::shared::i18n::tr;
 use crate::shared::settings::{save_settings, AppSettings};
 use crate::shared::tab::import::SUPPORTED_EXTENSIONS;
-use crate::shared::tab::library::{scan_library, words};
+use crate::shared::tab::library::{scan_library_checked, words};
 use crate::shared::tab::repository::{self, TabMetadata};
 use crate::trf;
 
@@ -143,7 +143,10 @@ fn list_local(recent: Vec<PathBuf>, repo: Option<PathBuf>) -> Result<LocalListin
 }
 
 fn list_library(dir: PathBuf) -> Result<(PathBuf, Vec<TabEntry>), String> {
-    let entries = scan_library(&dir)
+    let entries = scan_library_checked(&dir).map_err(|e| trf!(
+        "Can't scan {}: {e}. Reconnect the folder or choose another one.",
+        "Não foi possível ler {}: {e}. Reconecte a pasta ou escolha outra.", dir.display()
+    ))?
         .into_iter()
         .map(|path| {
             let folder = path
@@ -214,6 +217,7 @@ pub struct TabStartPage {
     /// Folder the cached library listing is for.
     library_dir: Option<PathBuf>,
     library: Vec<TabEntry>,
+    library_error: Option<String>,
     loading_library: Pending<(PathBuf, Vec<TabEntry>)>,
     /// `recent`, `transcribed` and `library` merged, for searching.
     all: Vec<TabEntry>,
@@ -228,15 +232,14 @@ impl TabStartPage {
     fn refresh(&mut self, settings: &AppSettings) {
         let (recent, repo) = (settings.recent_tabs.clone(), repository_dir(settings));
         self.loading_local = Some(spawn(move || list_local(recent, repo)));
-        self.library_dir = settings.tab_library_dir.clone();
-        match self.library_dir.clone() {
-            Some(dir) => self.loading_library = Some(spawn(move || list_library(dir))),
-            None => {
-                self.library.clear();
-                self.loading_library = None;
-                self.merge();
-            }
+        if self.library_dir != settings.tab_library_dir {
+            // Never offer the previous folder's cached rows while a new scan runs.
+            self.library.clear();
+            self.merge();
         }
+        self.library_dir.clone_from(&settings.tab_library_dir);
+        self.library_error = None;
+        self.loading_library = self.library_dir.clone().map(|dir| spawn(move || list_library(dir)));
     }
 
     fn merge(&mut self) {
@@ -258,11 +261,18 @@ impl TabStartPage {
             self.transcribed = listing.transcribed;
             changed = true;
         }
-        if let Some(Ok((dir, entries))) = poll(&mut self.loading_library)
-            && Some(&dir) == self.library_dir.as_ref()
-        {
-            self.library = entries;
-            changed = true;
+        match poll(&mut self.loading_library) {
+            Some(Ok((dir, entries))) if Some(&dir) == self.library_dir.as_ref() => {
+                self.library = entries;
+                self.library_error = None;
+                changed = true;
+            }
+            Some(Err(e)) => {
+                self.library_error = Some(e);
+                self.library.clear();
+                changed = true;
+            }
+            _ => {}
         }
         if changed {
             self.merge();
@@ -301,6 +311,10 @@ impl TabStartPage {
                     ui.label(RichText::new(total.to_string()).color(palette.text_dim));
                 }
             });
+            if let Some(error) = &self.library_error {
+                ui.colored_label(ui.visuals().error_fg_color, error);
+                empty_note(ui, tr("Clear the search to rescan or change the folder.", "Limpe a busca para reler ou trocar a pasta."));
+            }
             if total == 0 && !self.loading() {
                 empty_note(
                     ui,
@@ -449,6 +463,10 @@ impl TabStartPage {
             self.refresh(settings);
         }
         self.choose_folder(choose, settings);
+        if let Some(error) = &self.library_error {
+            ui.colored_label(ui.visuals().error_fg_color, error);
+            return None;
+        }
         if self.library.is_empty() {
             if self.loading_library.is_none() {
                 empty_note(ui, tr("No Guitar Pro files in this folder.", "Nenhum arquivo Guitar Pro nesta pasta."));
@@ -592,10 +610,39 @@ mod tests {
     }
 
     #[test]
+    fn disconnected_library_is_not_an_empty_folder_and_rescan_recovers() {
+        let scratch = tempfile::tempdir().unwrap();
+        let selected = scratch.path().join("offline library");
+        let settings = AppSettings {
+            tab_library_dir: Some(selected.clone()), tab_repository_dir: Some(scratch.path().join("repo")), ..Default::default()
+        };
+        let ctx = egui::Context::default();
+        let mut page = TabStartPage { library_dir: Some(scratch.path().join("old")),
+            library: vec![TabEntry::new("old.gp5".into(), None, String::new())],
+            last_frame: Some(ctx.cumulative_frame_nr()), ..Default::default() };
+        page.merge();
+        let wait = |page: &mut TabStartPage| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+            while page.loading() && std::time::Instant::now() < deadline {
+                page.poll(&ctx, &settings);
+                std::thread::yield_now();
+            }
+            assert!(!page.loading());
+        };
+        page.refresh(&settings);
+        assert!(page.library.is_empty() && page.all.is_empty(), "old results are no longer actionable");
+        wait(&mut page);
+        assert!(page.library_error.as_ref().is_some_and(|e| e.contains("offline library")));
+        std::fs::create_dir(&selected).unwrap();
+        page.refresh(&settings);
+        wait(&mut page);
+        assert!(page.library_error.is_none() && page.library.is_empty(), "an accessible empty directory is not an error");
+    }
+
+    #[test]
     fn listing_workers_keep_sidecar_names_for_library_and_duplicate_recents() {
-        let dir = std::env::temp_dir().join(format!("gva_tab_start_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let scratch = tempfile::tempdir().unwrap();
+        let dir = scratch.path().to_owned();
         let there = dir.join("there.gp5");
         std::fs::write(&there, b"x").unwrap();
         let meta = TabMetadata { title: "Tempo Perdido".into(), artist: "Legião Urbana".into(), ..Default::default() };
@@ -612,6 +659,5 @@ mod tests {
             assert_eq!(all[0].path, there);
             assert_eq!(filter_by_name(&[&all[0].folded], "legiao perdido", 1), (vec![0], 1));
         }
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

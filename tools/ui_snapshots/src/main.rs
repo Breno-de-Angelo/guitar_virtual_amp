@@ -301,11 +301,21 @@ fn library_shots(dir: &Path, scratch: &Path, filter: &str) {
     let estimated = guitar_core::shared::preset::user_preset_dir()
         .expect("preset folder")
         .join(format!("{}.json", guitar_core::shared::preset::sanitize_file_stem("Comfortably Numb_Guitarra solo (IA)_timbre estimado")));
-    for (name, size, page) in [("tabs_library", WIDE, Page::Tabs), ("tabs_library_phone", PHONE, Page::Tabs), ("presets_library", WIDE, Page::Presets)] {
+    for (name, size, page) in [
+        ("tabs_library", WIDE, Page::Tabs), ("tabs_library_phone", PHONE, Page::Tabs), ("presets_library", WIDE, Page::Presets),
+        ("tabs_unavailable_dark", WIDE, Page::Tabs), ("tabs_unavailable_light", WIDE, Page::Tabs),
+        ("tabs_unavailable_dark_phone", PHONE, Page::Tabs), ("tabs_unavailable_light_phone", PHONE, Page::Tabs),
+    ] {
         if !name.contains(filter) {
             continue;
         }
         let mut settings = settings.clone();
+        if name.starts_with("tabs_unavailable") {
+            settings.recent_tabs.clear();
+            settings.tab_repository_dir = Some(scratch.join("empty repository"));
+            settings.tab_library_dir = Some(scratch.join("unavailable library"));
+            settings.ui.theme = if name.contains("light") { ThemePref::Light } else { ThemePref::Dark };
+        }
         if page == Page::Presets {
             settings.last_preset = Some(PresetRef::User(estimated.clone()));
         }
@@ -595,7 +605,7 @@ fn main() {
     if "transcribe_calibration_open_recording".contains(&filter) || filter.is_empty() {
         calibration_shots(&dir);
     }
-    if "tabs_library_phone tabs_search presets_library".contains(&filter) || filter.is_empty() {
+    if "tabs_library_phone tabs_search presets_library".contains(&filter) || filter.starts_with("tabs_unavailable") || filter.is_empty() {
         library_shots(&dir, &scratch, &filter);
     }
     if let Ok(tab) = std::env::var("GVA_SNAPSHOT_TAB") {
