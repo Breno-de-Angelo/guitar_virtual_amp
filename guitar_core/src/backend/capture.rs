@@ -1425,12 +1425,15 @@ mod tests {
                 let s = session.status();
                 assert_eq!((s.command, s.length_samples, s.armed), (Cmd::Play, play_len, false));
                 if next_bar { assert_eq!(setup.controls.metronome_position().0, beats - 1); }
-                let audio = out.render(512);
-                if next_bar { assert_eq!(setup.controls.metronome_position().0, 0, "playback wraps on the next real bar"); }
+                setup.input_tx.try_send(1111).unwrap();
+                let first = out.render(1);
+                assert_eq!((first[0] * i16::MAX as f32).round() as i16, 1111, "first playback sample is dry + faded frame zero");
+                if next_bar { assert_eq!(setup.controls.metronome_position().0, 0, "playback starts on the next actual beat one"); }
+                let audio = out.render(511);
                 let want = if start == desired { 12_000 } else if start + 300 >= desired { 8000 } else { -5000 };
-                assert_eq!((audio[300] * i16::MAX as f32).round() as i16, want);
+                assert_eq!((audio[299] * i16::MAX as f32).round() as i16, want);
                 if next_bar {
-                    assert_eq!(audio.iter().position(|x| (*x * i16::MAX as f32).round() as i16 == 12_000), Some(300));
+                    assert_eq!(audio.iter().position(|x| (*x * i16::MAX as f32).round() as i16 == 12_000), Some(299)); // plus the first sample above
                     detected_markers += 1;
                 }
                 let error = start.abs_diff(desired);
