@@ -49,7 +49,8 @@ pub(super) fn store_run(settings: &mut AppSettings, path: &Path, track: usize, n
         let best = record.best_accuracy.entry(name.to_owned()).or_default();
         *best = best.max(s.matched as f32 / s.judged as f32);
     }
-    record.timing.push(TimingRun { number: record.runs, track, track_name: name.to_owned(), take });
+    let focus = crate::shared::practice_timing::TimingFocus::from_attempts(&take.attempts);
+    record.timing.push(TimingRun { number: record.runs, track, track_name: name.to_owned(), focus, take });
     trim_history(settings, Some(&key));
     save_settings_checked(settings)
 }
@@ -144,11 +145,10 @@ fn attempt_text(a: &NoteAttempt) -> String {
          "Compasso {bar} · voz {voice} · tempo {beat} · nota {note} ({mode}): {result}")
 }
 
-pub(super) fn history(ui: &mut Ui, path: &Path, track: usize, name: &str, history: &TimingHistory) {
+pub(super) fn history(ui: &mut Ui, path: &Path, track: usize, name: &str, history: &TimingHistory, bar_count: usize) -> Option<usize> {
     let mut runs = history.for_track(track, name).peekable();
-    if runs.peek().is_none() {
-        return;
-    }
+    runs.peek()?;
+    let mut retry = None;
     egui::CollapsingHeader::new(tr("Recent runs for this track", "Sessões recentes desta faixa"))
         .id_salt(("timing_history", path, track))
         .show(ui, |ui| {
@@ -158,10 +158,22 @@ pub(super) fn history(ui: &mut Ui, path: &Path, track: usize, name: &str, histor
                     .id_salt(run.number)
                     .show(ui, |ui| {
                         summary_row(ui, tr("Run timing", "Tempo da sessão"), s);
+                        if let Some(f) = run.focus.filter(|f| f.bar < bar_count) {
+                            let (bar, ms, n) = (f.bar + 1, f.mean_abs_ms, f.attacks);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(egui::RichText::new(tr("Timing focus", "Foco no tempo")).strong());
+                                ui.label(trf!("Bar {bar}: {ms} ms off the beat on average ({n} attacks).",
+                                              "Compasso {bar}: desvio médio de {ms} ms em {n} ataques."))
+                                    .on_hover_text(tr("Mean distance from the beat, regardless of direction. At least three measured attacks; silence is not a timing measurement.",
+                                                      "Distância média ao tempo, tanto adiantado como atrasado. Pelo menos três ataques medidos; silêncio não mede tempo."));
+                                if ui.button(trf!("Loop bar {bar}", "Repetir compasso {bar}")).clicked() { retry = Some(f.bar); }
+                            });
+                        }
                         attempt_pages(ui, &run.take);
                     });
             }
         });
+    retry
 }
 
 fn attempt_pages(ui: &mut Ui, take: &TimingTake) {
@@ -231,6 +243,34 @@ mod tests {
         assert_eq!(old.attempts.len(), DETAIL_BUDGET - 10_000);
         assert_eq!(old.attempts.back().unwrap().beat, 4999);
         assert_eq!(old.summary, song.summary);
+    }
+
+    #[test]
+    fn practice_timing_focus_survives_reload_and_expired_note_details() {
+        use crate::shared::practice_timing::{DETAIL_BUDGET, TimingFocus};
+        let mut settings = AppSettings::default();
+        let mut take = TimingTake::default();
+        for (beat, ms) in [(0, -60), (1, 60), (2, -60), (3, 60)] {
+            take.record(NoteAttempt { beat, bar: 3, offset_ms: Some(ms), ..Default::default() });
+        }
+        store_run(&mut settings, Path::new("study"), 0, "DI", take).unwrap();
+        let mut other = TimingTake::default();
+        for beat in 0..DETAIL_BUDGET {
+            other.record(NoteAttempt { beat: beat as u16, offset_ms: Some(0), ..Default::default() });
+        }
+        store_run(&mut settings, Path::new("new"), 0, "DI", other).unwrap();
+        let saved = serde_json::to_string(&settings).unwrap();
+        let restored: AppSettings = serde_json::from_str(&saved).unwrap();
+        let run = restored.practice_log["study"].timing.for_track(0, "DI").next().unwrap();
+        assert!(run.take.attempts.is_empty());
+        assert_eq!(run.focus, Some(TimingFocus { bar: 3, attacks: 4, mean_abs_ms: 60 }));
+        // Same record as written by the previous version, without the optional summary.
+        let mut old: serde_json::Value = serde_json::from_str(&saved).unwrap();
+        old["practice_log"]["study"]["timing"][0].as_object_mut().unwrap().remove("focus");
+        let old: AppSettings = serde_json::from_value(old).unwrap();
+        let old_run = old.practice_log["study"].timing.for_track(0, "DI").next().unwrap();
+        assert!(old_run.focus.is_none());
+        assert_eq!(old_run.take.summary, run.take.summary);
     }
 
     #[test]

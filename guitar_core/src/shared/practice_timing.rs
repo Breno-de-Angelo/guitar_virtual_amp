@@ -6,6 +6,9 @@ use std::marker::PhantomData;
 
 use serde::{de, Deserialize, Deserializer, Serialize};
 
+mod focus;
+pub(crate) use focus::TimingFocus;
+
 /// One shared detail budget across saved tabs, not 128 notes per take:
 /// a normal full song keeps its opening and its ending. Only very long,
 /// uninterrupted looping can exhaust it in one take. Summaries never sample.
@@ -123,6 +126,10 @@ pub(crate) struct TimingRun {
     pub(crate) number: u32,
     pub(crate) track: usize,
     pub(crate) track_name: String,
+    /// Based on the available detail at save time; remains useful after
+    /// individual attempts age out of the shared review budget.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) focus: Option<TimingFocus>,
     pub(crate) take: TimingTake,
 }
 
@@ -265,7 +272,7 @@ mod tests {
         take.record(attempt(2, Some(0), true));
         take.record(attempt(2, None, true));
         for number in 0..=MAX_RUNS_PER_TAB as u32 {
-            record.timing.push(TimingRun { number, track: 1, track_name: "Lead".into(), take: take.clone() });
+            record.timing.push(TimingRun { number, track: 1, track_name: "Lead".into(), focus: None, take: take.clone() });
         }
         assert_eq!(record.timing.runs.len(), MAX_RUNS_PER_TAB);
         assert_eq!(record.timing.runs[0].number, 1);

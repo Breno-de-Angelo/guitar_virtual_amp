@@ -24,6 +24,7 @@ fn practice_timing_trims_oversized_restored_settings_before_review() {
             number: 3,
             track: 0,
             track_name: "Guitar".into(),
+            focus: None,
             take: take.clone(),
         });
         settings.practice_log.insert(n.to_string(), record);
