@@ -77,6 +77,18 @@ impl SpotifyPanel {
             self.denied_scopes.insert("user-library-read");
         }
         self.view = Some(View::Liked);
+        if scene == "queued" {
+            let picked = songs[1].clone();
+            self.view = Some(View::Search);
+            self.browse.kind = SearchKind::Tracks;
+            self.browse.query = "second".into();
+            self.browse.submitted = Some(self.browse.query.clone());
+            self.browse.results = Some(SearchResults {
+                tracks: vec![picked.clone()],
+                ..Default::default()
+            });
+            self.finish_enqueue(picked.name, Ok(()));
+        }
         self.browse.liked = Some(songs);
         self.browse.next_offset = Some(50);
         if scene == "devices" {

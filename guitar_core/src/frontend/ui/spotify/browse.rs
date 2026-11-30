@@ -23,6 +23,8 @@ pub(super) struct Browse {
     pub(super) devices: Option<Vec<Device>>,
     pub(super) loading_devices: bool,
     pub(super) transferring: bool,
+    /// One append in flight across all rows and sources: preserve click order.
+    pub(super) queue_pending: Option<String>,
 }
 
 impl Default for Browse {
@@ -42,6 +44,7 @@ impl Default for Browse {
             devices: None,
             loading_devices: false,
             transferring: false,
+            queue_pending: None,
         }
     }
 }
@@ -194,7 +197,7 @@ impl SpotifyPanel {
             if devices.is_empty() {
                 ui.label(tr("No devices found. Open Spotify on a phone, computer or speaker, then refresh.", "Nenhum aparelho encontrado. Abra o Spotify no celular, computador ou caixa de som e atualize."));
             }
-            let ready = self.cooldown().is_none() && !self.browse.loading_devices && !self.browse.transferring;
+            let ready = self.cooldown().is_none() && !self.browse.loading_devices && !self.browse.transferring && self.browse.queue_pending.is_none();
             let mut target = None;
             for d in devices {
                 let name = if d.name.is_empty() { tr("Unnamed device", "Aparelho sem nome") } else { &d.name };
@@ -423,6 +426,90 @@ impl SpotifyPanel {
         action
     }
 
+    fn enqueue_button(&mut self, ui: &mut Ui, track: &Track, ready: bool) {
+        let Some(id) = track
+            .id
+            .as_deref()
+            .filter(|id| spotify::client::is_valid_id(id))
+        else {
+            return;
+        };
+        let pending = self.browse.queue_pending.as_deref();
+        let adding = pending == Some(id);
+        let label = if adding {
+            tr("Sending…", "Enviando…")
+        } else {
+            tr("+ Queue", "+ Fila")
+        };
+        let tip = tr(
+            "Add to the Spotify queue without interrupting the current song",
+            "Adicionar à fila do Spotify sem interromper a música atual",
+        );
+        let device_restricted = self
+            .playback
+            .as_ref()
+            .and_then(|p| p.device.as_ref())
+            .is_some_and(|d| d.is_restricted);
+        let enabled = ready && !device_restricted && !self.browse.transferring && pending.is_none();
+        if ui
+            .add_enabled(enabled, egui::Button::new(label))
+            .on_hover_text(tip)
+            .on_disabled_hover_text(if device_restricted {
+                tr(
+                    "This device is restricted. Choose another under Devices.",
+                    "Este aparelho é restrito. Escolha outro em Aparelhos.",
+                )
+            } else {
+                tr(
+                    "Wait for the current Spotify request to finish.",
+                    "Aguarde a conclusão do pedido ao Spotify.",
+                )
+            })
+            .clicked()
+        {
+            let id = id.to_string();
+            self.browse.queue_pending = Some(id.clone());
+            let name = if track.name.trim().is_empty() {
+                tr("Untitled", "Sem título").into()
+            } else {
+                track.name.clone()
+            };
+            self.spawn(move |c| Job::Enqueued(name, c.enqueue_track(&id)));
+        }
+    }
+
+    pub(super) fn finish_enqueue(&mut self, name: String, result: Result<(), SpotifyError>) {
+        self.browse.queue_pending = None;
+        match result {
+            Ok(()) => {
+                self.set_message(
+                    trf!(
+                        "Added to the Spotify queue: {name}.",
+                        "Adicionada à fila do Spotify: {name}."
+                    ),
+                    false,
+                );
+                // If the user switched here while the command was in flight,
+                // refresh the list. Otherwise no network read is necessary.
+                if self.view == Some(View::Queue) {
+                    self.reload_view(View::Queue);
+                }
+            }
+            Err(e) if e.is_no_active_device() => {
+                self.set_message(tr("Not added: open Spotify on a device, or choose one under Devices, then try again.", "Não adicionada: abra o Spotify em um aparelho ou escolha um em Aparelhos e tente de novo."), true);
+            }
+            Err(
+                e @ (SpotifyError::Http(_)
+                | SpotifyError::Api {
+                    status: 500..=599, ..
+                }),
+            ) => {
+                self.set_message(trf!("Could not confirm the queue change. Check Up next before trying again. {e}", "Não foi possível confirmar a alteração. Confira a Fila atual antes de tentar de novo. {e}"), true);
+            }
+            Err(e) => self.handle_error(e),
+        }
+    }
+
     fn catalog_track_row(
         &mut self,
         ui: &mut Ui,
@@ -432,6 +519,7 @@ impl SpotifyPanel {
         narrow: bool,
     ) -> Option<SpotifyAction> {
         let mut action = None;
+        let local_path_is_some = local_path.is_some();
         let buttons = |ui: &mut Ui| {
             if ui
                 .add_enabled(
@@ -447,8 +535,22 @@ impl SpotifyPanel {
                     self.command(move |c| c.play_track(None, &uri));
                 }
             }
+            self.enqueue_button(ui, track, ready);
             action = self.local_tab_button(ui, track, local_path);
-            self.track_spotify_link(ui, track);
+            if narrow && local_path_is_some {
+                ui.menu_button(tr("More", "Mais"), |ui| {
+                    if ui.button(tr("Change", "Trocar")).clicked() {
+                        self.choose_tab(track);
+                        ui.close();
+                    }
+                    self.track_spotify_link(ui, track);
+                });
+            } else {
+                if local_path_is_some && ui.button(tr("Change", "Trocar")).clicked() {
+                    self.choose_tab(track);
+                }
+                self.track_spotify_link(ui, track);
+            }
         };
         let details = format!(
             "{} · {}",
@@ -553,7 +655,7 @@ fn catalog_row(
         ui.horizontal_wrapped(buttons);
     } else {
         ui.horizontal(|ui| {
-            let width = (ui.available_width() - 330.0).clamp(150.0, 440.0);
+            let width = (ui.available_width() - 415.0).clamp(120.0, 440.0);
             ui.allocate_ui_with_layout(
                 egui::vec2(width, 46.0),
                 egui::Layout::left_to_right(egui::Align::Center),

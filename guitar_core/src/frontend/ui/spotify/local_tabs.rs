@@ -69,16 +69,6 @@ impl SpotifyPanel {
             {
                 return Some(SpotifyAction::OpenTab(path));
             }
-            if ui
-                .button(tr("Change", "Trocar"))
-                .on_hover_text(tr(
-                    "Change this song's local tab",
-                    "Trocar a tab local desta música",
-                ))
-                .clicked()
-            {
-                self.choose_tab(track);
-            }
         } else if ui
             .add_enabled(
                 track.id.is_some(),

@@ -107,7 +107,7 @@ fn spotify_extras_shots(dir: &Path, scratch: &Path) {
     std::fs::create_dir_all(&tabs).expect("fixture tab folder");
     let tab = demo_tab_named(&tabs, "Copper Skies", "Harbor Lights");
     demo_tab_named(&tabs, "Paper Satellites", "Small Hours");
-    for scene in ["liked", "search", "devices", "lookup", "permission", "ready"] {
+    for scene in ["liked", "search", "devices", "lookup", "permission", "ready", "queued"] {
         for (theme, theme_name) in [(ThemePref::Dark, "dark"), (ThemePref::Light, "light")] {
             for (size, size_name) in [(WIDE, "wide"), (PHONE, "phone")] {
                 let name = format!("spotify_extras_{scene}_{theme_name}_{size_name}");
@@ -133,6 +133,7 @@ fn spotify_extras_shots(dir: &Path, scratch: &Path) {
 
                 let viewport = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
                 let title = match scene {
+                    "queued" => tr("Added to the Spotify queue: Second Window.", "Adicionada à fila do Spotify: Second Window."),
                     "ready" => tr("With a tab: 2 of 4 loaded", "Com tab: 2 de 4 carregadas"),
                     "liked" => tr("Load more", "Carregar mais"),
                     "search" => tr("Find tracks", "Ver músicas"),
@@ -144,6 +145,14 @@ fn spotify_extras_shots(dir: &Path, scratch: &Path) {
                     harness.query_all_by_label_contains(title).any(|node| viewport.contains(node.rect().center())),
                     "{name}: expected {title:?} in the viewport",
                 );
+                if matches!(scene, "liked" | "ready" | "queued") {
+                    let button = harness.get_all_by_role_and_label(egui::accesskit::Role::Button, tr("+ Queue", "+ Fila")).next().expect("a queue action");
+                    assert!(viewport.contains_rect(button.rect()), "{name}: queue button outside viewport");
+                    if scene == "queued" {
+                        assert!(harness.query_all_by_label("Copper Skies").count() > 0, "the receipt must not replace Now Playing");
+                        assert!(harness.query_all_by_label("Second Window").count() > 0);
+                    }
+                }
                 if scene == "ready" {
                     let opens: Vec<_> = harness.get_all_by_role_and_label(egui::accesskit::Role::Button, tr("Open tab", "Abrir tab")).map(|n| n.rect()).collect();
                     assert_eq!(opens.len(), 2, "{name}: both matched rows must have an Open action");

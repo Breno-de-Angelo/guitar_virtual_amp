@@ -6,8 +6,9 @@
 //! the app data dir with owner-only permissions and refreshed before they
 //! expire; a revoked refresh token sends the user back to sign-in.
 //!
-//! A 429 immediately starts a cooldown shared by every clone; 5xx is
-//! retried twice. A rejected access token gets one refresh and retry.
+//! A 429 immediately starts a cooldown shared by every clone. Transient 5xx
+//! responses are retried for reads/PUTs, never for a non-idempotent player
+//! POST. A rejected access token gets one refresh and retry.
 
 use std::net::TcpListener;
 use std::path::PathBuf;
@@ -619,7 +620,10 @@ impl SpotifyClient {
                     retried_401 = true;
                     self.refresh_if_needed(epoch, Some(&session))?;
                 }
-                500 | 502 | 503 | 504 if server_retries < 2 => {
+                // A 5xx can arrive *after* the player applied a POST. A replay
+                // would enqueue the same track twice (or skip twice). A 401
+                // above, in contrast, explicitly rejected the credentials.
+                500 | 502 | 503 | 504 if !matches!(method, Method::Post) && server_retries < 2 => {
                     std::thread::sleep(Duration::from_secs(1u64 << server_retries));
                     server_retries += 1;
                 }
@@ -797,6 +801,17 @@ impl SpotifyClient {
             .get_json::<Devices>("/me/player/devices")?
             .unwrap_or_default()
             .devices)
+    }
+
+    /// Append one catalog track to the active Connect queue without starting,
+    /// resuming, transferring or replacing playback. A success is an accepted
+    /// command, not a guarantee of the track's precise position in the queue.
+    pub fn enqueue_track(&self, track_id: &str) -> Result<(), SpotifyError> {
+        if !is_valid_id(track_id) {
+            return Err(SpotifyError::Other(tr("invalid track ID", "ID de música inválido").into()));
+        }
+        let uri = url_encode(&format!("spotify:track:{track_id}"));
+        self.call(Method::Post, &format!("/me/player/queue?uri={uri}"), None).map(|_| ())
     }
 
     /// Transfer to exactly one Connect device. Omitting `play` preserves

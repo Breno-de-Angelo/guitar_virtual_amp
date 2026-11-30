@@ -57,7 +57,7 @@ impl Incoming {
         write!(self.stream, "HTTP/1.1 429 Mock\r\nRetry-After: {seconds}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
     }
 
-    fn reply(mut self, status: u16, body: &str) {
+    pub(crate) fn reply(mut self, status: u16, body: &str) {
         write!(self.stream, "HTTP/1.1 {status} Mock\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
     }
 
@@ -69,6 +69,16 @@ impl Incoming {
 impl Mock {
     pub(crate) fn signed_in() -> Self {
         Self::new(session())
+    }
+
+    pub(crate) fn hold_queue_add(&self, id: &str) -> Incoming {
+        let request = self.expect(
+            "POST",
+            &format!("/v1/me/player/queue?uri=spotify%3Atrack%3A{id}"),
+            Some(OLD),
+        );
+        assert!(request.body.is_empty());
+        request
     }
 
     pub(crate) fn hold_get(&self, path: &str) -> Incoming {
@@ -164,6 +174,61 @@ impl Mock {
             std::io::ErrorKind::WouldBlock
         );
     }
+}
+
+#[test]
+fn enqueue_is_one_encoded_post_and_never_replays_an_ambiguous_failure() {
+    let m = Mock::new(session());
+    for invalid in ["", "bad/id", "a&device_id=other", "spotify:track:A1"] {
+        assert!(matches!(
+            m.client.enqueue_track(invalid),
+            Err(SpotifyError::Other(_))
+        ));
+    }
+    m.idle();
+    for status in [204, 503] {
+        let job = m.job(|c| c.enqueue_track("A1"));
+        m.hold_queue_add("A1").reply(status, "");
+        if status == 204 {
+            assert_eq!(job.join().unwrap(), Ok(()));
+        } else {
+            assert!(matches!(
+                job.join().unwrap(),
+                Err(SpotifyError::Api { status: 503, .. })
+            ));
+        }
+        m.idle();
+    }
+    // A connection lost after the POST is equally ambiguous: do not retry.
+    let job = m.job(|c| c.enqueue_track("A1"));
+    drop(m.hold_queue_add("A1"));
+    assert!(matches!(job.join().unwrap(), Err(SpotifyError::Http(_))));
+    m.idle();
+}
+
+#[test]
+fn enqueue_401_replays_only_after_rejection_and_429_stops_all_clones() {
+    let m = Mock::new(session());
+    let job = m.job(|c| c.enqueue_track("A1"));
+    m.hold_queue_add("A1").reply(401, "{}");
+    m.refresh().json(json!({"access_token":FRESH}));
+    m.expect(
+        "POST",
+        "/v1/me/player/queue?uri=spotify%3Atrack%3AA1",
+        Some(FRESH),
+    )
+    .rate_limit(10);
+    assert_eq!(
+        job.join().unwrap(),
+        Err(SpotifyError::RateLimited {
+            retry_after_secs: 10
+        })
+    );
+    assert!(matches!(
+        m.client.clone().enqueue_track("B2"),
+        Err(SpotifyError::RateLimited { .. })
+    ));
+    m.idle();
 }
 
 #[test]

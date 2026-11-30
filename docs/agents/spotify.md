@@ -2,6 +2,12 @@
 
 Scope: remote control of Spotify Connect and opt-in lookup of a player's own Guitar Pro files. No Spotify audio enters the app. No playback cursor sync, audio analysis, downloaded tablature, forced navigation, new crates or client secrets.
 
+## Follow-up, 19:56 BRT — queue a track without interrupting the current one
+
+On **Liked Songs**, including **With local tabs**, and in **track search results**, **+ Queue / + Fila** sends that one track to the active Spotify Connect queue. **Play** remains the separate immediate-play action. A receipt names the track Spotify accepted, with an in-progress state until it replies. On phones, secondary actions for matched files are under **More / Mais**; **Open tab** stays one click. Artists can be played or browsed for tracks, but are not themselves queue items.
+
+This uses the existing `user-modify-playback-state` permission, `POST /me/player/queue?uri=…`, one percent-encoded, validated track URI, no body, no new dependencies and no locally persisted queue. A single append is in flight at a time; transfers and duplicate submissions are disabled during the write. Expired/rejected credentials, Premium, restricted devices, missing active devices and Retry-After remain visible. Neither a dropped connection nor a 5xx is replayed automatically: the server may already have appended the track. Check **Up next** before explicitly retrying. There is no fallback that starts playing a song, switches devices or guesses a queue position. [Official endpoint](https://developer.spotify.com/documentation/web-api/reference/add-to-queue).
+
 ## Follow-up, 19:36 BRT — find Liked Songs you can open now
 
 On **Liked Songs**, choose **With local tabs / Com tab local**. The page narrows the loaded songs to ones with an existing linked or automatically matched Guitar Pro file, keeps Spotify's order, and shows how many of the loaded songs are ready. **Open tab** opens that file without starting or seeking either player. **All songs** restores the unfiltered list. **Load more** still requires a click; the filter itself makes no Spotify calls.

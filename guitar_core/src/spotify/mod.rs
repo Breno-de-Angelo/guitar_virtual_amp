@@ -45,7 +45,7 @@ pub const DEFAULT_REDIRECT_PORT: u16 = 47824;
 /// - `playlist-read-private` / `playlist-read-collaborative`: list the
 ///   user's playlists and read the tracks of the ones they own or share.
 /// - `user-read-playback-state`: what's playing, on which device.
-/// - `user-modify-playback-state`: play/pause/skip.
+/// - `user-modify-playback-state`: play/pause/skip, transfer and add to queue.
 /// - `user-read-currently-playing`: the queue (`GET /me/player/queue`
 ///   needs it besides `user-read-playback-state`).
 /// - `user-read-recently-played`: the last songs played.
