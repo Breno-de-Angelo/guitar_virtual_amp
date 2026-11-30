@@ -114,17 +114,29 @@ impl Widget for Knob<'_> {
         let palette = Palette::of(ui.ctx());
         let label_font = FontId::proportional(style::text::SMALL);
         let width = (self.size + 18.0).max(58.0);
-        let height = self.size + 30.0;
+        let height = self.size + 36.0; // dial, parameter name, and a separate unit/value line
         let (rect, mut response) = ui.allocate_exact_size(vec2(width, height), Sense::click_and_drag());
         let accent = self.color.unwrap_or(palette.accent);
 
         let before = *self.value;
         let mut t = self.value_to_t(*self.value);
+        let (min, max) = (*self.range.start(), *self.range.end());
+        let drag_id = response.id.with("drag_position");
         if response.dragged() {
             let fine = ui.input(|i| i.modifiers.shift);
             let pixels = if fine { DRAG_PIXELS * 5.0 } else { DRAG_PIXELS };
-            t = (t - response.drag_delta().y / pixels + response.drag_delta().x / pixels).clamp(0.0, 1.0);
-            *self.value = self.t_to_value(t);
+            // Integer detents must accumulate small moves rather than rounding
+            // away every frame of a slow drag. Start anew for each gesture.
+            let last = if self.integer && !response.drag_started() {
+                ui.data(|d| d.get_temp::<f32>(drag_id)).unwrap_or(t)
+            } else { t };
+            let delta = response.drag_delta();
+            let position = (last + (delta.x - delta.y) / pixels).clamp(0.0, 1.0);
+            if self.integer {
+                ui.data_mut(|d| d.insert_temp(drag_id, position));
+            }
+            *self.value = self.t_to_value(position);
+            t = self.value_to_t(*self.value);
         }
         // Shift+wheel arrives as horizontal scroll, so sum both axes.
         let scroll = if response.hovered() && !response.dragged() {
@@ -157,6 +169,20 @@ impl Widget for Knob<'_> {
                 ui.data_mut(|d| d.insert_temp(carry_id, target - t));
             }
         }
+        // Like a horizontal slider: Tab chooses the control; Left/Right
+        // turn it. Leave vertical arrows available for focus navigation.
+        if response.has_focus() {
+            ui.memory_mut(|m| m.set_focus_lock_filter(response.id, egui::EventFilter { horizontal_arrows: true, ..Default::default() }));
+            let (turn, fine) = ui.input(|i| (
+                i.num_presses(egui::Key::ArrowRight) as f32 - i.num_presses(egui::Key::ArrowLeft) as f32,
+                i.modifiers.shift,
+            ));
+            if turn != 0.0 {
+                let step = if self.integer { 1.0 / (*self.range.end() - *self.range.start()).max(1.0) } else if fine { 0.002 } else { 0.01 };
+                *self.value = self.t_to_value(t + turn * step);
+                t = self.value_to_t(*self.value);
+            }
+        }
         if response.double_clicked()
             && let Some(default) = self.default
         {
@@ -164,7 +190,6 @@ impl Widget for Knob<'_> {
             t = self.value_to_t(default);
         }
         let mut typed = *self.value;
-        let (min, max) = (*self.range.start(), *self.range.end());
         response.context_menu(|ui| {
             ui.label(self.label);
             let drag = egui::DragValue::new(&mut typed)
@@ -191,6 +216,7 @@ impl Widget for Knob<'_> {
             ui.ctx().set_cursor_icon(CursorIcon::ResizeVertical);
         }
 
+        let value_text = format_value(*self.value, self.decimals, self.suffix);
         if ui.is_rect_visible(rect) {
             let painter = ui.painter_at(rect.expand(2.0));
             let radius = self.size / 2.0;
@@ -228,27 +254,18 @@ impl Widget for Knob<'_> {
                 [center + dir * (radius * 0.18), center + dir * (radius - 9.0)],
                 Stroke::new(2.5_f32, Color32::from_gray(235)),
             );
-            // Label, and the value while hovering/dragging.
-            let text = if active {
-                format_value(*self.value, self.decimals, self.suffix)
-            } else {
-                self.label.to_string()
-            };
-            let text_color = if active { accent } else { palette.text_dim };
-            painter.text(
-                pos2(rect.center().x, rect.bottom() - 2.0),
-                Align2::CENTER_BOTTOM,
-                text,
-                label_font,
-                text_color,
-            );
+            // Touch and keyboard users don't have to hover to compare values.
+            painter.text(pos2(rect.center().x, rect.top() + self.size + 1.0), Align2::CENTER_TOP,
+                self.label, label_font, palette.text_dim);
+            painter.text(pos2(rect.center().x, rect.bottom() - 1.0), Align2::CENTER_BOTTOM,
+                &value_text, FontId::monospace(style::text::SMALL), if active { accent } else { palette.text });
+            style::focus_ring(ui, &response, palette.accent);
         }
-        let value_text = format_value(*self.value, self.decimals, self.suffix);
         let (value, label) = (*self.value as f64, self.label.to_string());
-        response.widget_info(|| egui::WidgetInfo::slider(true, value, label.clone()));
+        response.widget_info(|| egui::WidgetInfo::slider(response.enabled(), value, label.clone()));
         response.on_hover_text(trf!(
-            "{}: {value_text}\nDrag or scroll to turn (Shift: fine), double-click to reset, right-click to type",
-            "{}: {value_text}\nArraste ou role para girar (Shift: fino), clique duplo para redefinir, botão direito para digitar",
+            "{}: {value_text}\nDrag, scroll or use Left/Right to turn (Shift: fine). Double-click to reset; right-click to type.",
+            "{}: {value_text}\nArraste, role ou use Esquerda/Direita (Shift: ajuste fino). Clique duplo para redefinir; botão direito para digitar.",
             self.label
         ))
     }
@@ -277,7 +294,12 @@ pub fn knob_usize(
 /// A round status light. Clickable.
 pub fn led(ui: &mut Ui, on: bool, size: f32, on_color: Color32) -> Response {
     let palette = Palette::of(ui.ctx());
-    let (rect, response) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
+    let touch = ui.ctx().screen_rect().width() < style::NARROW_WIDTH;
+    let target = if touch { size.max(style::TOUCH_TARGET) } else { size.max(20.0) };
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(target), Sense::click());
+    response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, response.enabled(), on,
+        tr("Effect enabled", "Efeito ligado")));
+    style::focus_ring(ui, &response, palette.accent);
     if ui.is_rect_visible(rect) {
         let painter = ui.painter();
         let c = rect.center();
@@ -296,12 +318,18 @@ pub fn led(ui: &mut Ui, on: bool, size: f32, on_color: Color32) -> Response {
 
 /// A stompbox footswitch: a metal button that looks pressed while held.
 pub fn footswitch(ui: &mut Ui, on: bool) -> Response {
-    let size = 34.0;
-    let (rect, response) = ui.allocate_exact_size(vec2(size + 8.0, size + 4.0), Sense::click());
+    let palette = Palette::of(ui.ctx());
+    let state = if on { tr("On", "Ligado") } else { tr("Bypassed", "Em bypass") };
+    let height = if ui.ctx().screen_rect().width() < style::NARROW_WIDTH { style::TOUCH_TARGET } else { 36.0 };
+    let (rect, response) = ui.allocate_exact_size(vec2(110.0, height), Sense::click());
+    response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, response.enabled(), on,
+        tr("Effect enabled", "Efeito ligado")));
     if ui.is_rect_visible(rect) {
         let painter = ui.painter();
-        let c = rect.center();
-        let r = size / 2.0;
+        painter.rect_filled(rect, 6.0, if response.hovered() { palette.selected } else { palette.panel });
+        painter.rect_stroke(rect, 6.0, Stroke::new(1.0_f32, palette.control_stroke), egui::StrokeKind::Inside);
+        let c = pos2(rect.left() + 21.0, rect.center().y);
+        let r = 12.0;
         let pressed = response.is_pointer_button_down_on();
         painter.circle_filled(c + vec2(0.0, 2.0), r, Color32::from_black_alpha(90));
         let outer = if response.hovered() { Color32::from_gray(200) } else { Color32::from_gray(170) };
@@ -309,6 +337,8 @@ pub fn footswitch(ui: &mut Ui, on: bool) -> Response {
         painter.circle_filled(c, r - 4.0, if pressed { Color32::from_gray(120) } else { Color32::from_gray(150) });
         painter.circle_stroke(c, r - 4.0, Stroke::new(1.0_f32, Color32::from_gray(100)));
         painter.circle_filled(c + vec2(-3.0, -4.0), 3.0, Color32::from_white_alpha(if on { 140 } else { 90 }));
+        painter.text(pos2(c.x + r + 8.0, c.y), Align2::LEFT_CENTER, state, FontId::proportional(style::text::BODY), palette.text);
+        style::focus_ring(ui, &response, palette.accent);
     }
     response.on_hover_cursor(CursorIcon::PointingHand)
 }
@@ -358,9 +388,13 @@ pub fn level_meter(ui: &mut Ui, state: &MeterState, size: Vec2, label: &str) -> 
     let (rect, response) = ui.allocate_exact_size(size, Sense::hover());
     if ui.is_rect_visible(rect) {
         let painter = ui.painter();
-        painter.rect_filled(rect, 2.0, ui.visuals().extreme_bg_color);
-        let clip_w = 6.0;
-        let bar = Rect::from_min_max(rect.min, pos2(rect.max.x - clip_w - 2.0, rect.max.y));
+        // Keep the jack name on the panel, never over a variable-color peak.
+        // Reserve the same gutter for IN and OUT so stacked scales line up.
+        let label_w = if label.is_empty() { 0.0 } else { 26.0 };
+        let track = Rect::from_min_max(pos2(rect.left() + label_w, rect.center().y - 4.0), pos2(rect.right(), rect.center().y + 4.0));
+        painter.rect_filled(track, 2.0, ui.visuals().extreme_bg_color);
+        let clip_w = 5.0;
+        let bar = Rect::from_min_max(track.min, pos2(track.max.x - clip_w - 2.0, track.max.y));
         // Colored segments: green to -12 dB, yellow to -3 dB, red above.
         let frac = MeterState::fraction(state.level);
         let segments = [(-12.0, palette.ok), (-3.0, palette.warn), (0.0, palette.danger)];
@@ -380,7 +414,7 @@ pub fn level_meter(ui: &mut Ui, state: &MeterState, size: Vec2, label: &str) -> 
         if state.hold > 1e-4 {
             painter.line_segment([pos2(hold_x, bar.top()), pos2(hold_x, bar.bottom())], Stroke::new(1.5_f32, palette.text));
         }
-        let clip = Rect::from_min_max(pos2(rect.max.x - clip_w, rect.min.y), rect.max);
+        let clip = Rect::from_min_max(pos2(track.max.x - clip_w, track.min.y), track.max);
         painter.rect_filled(
             clip,
             1.0,
@@ -388,11 +422,11 @@ pub fn level_meter(ui: &mut Ui, state: &MeterState, size: Vec2, label: &str) -> 
         );
         if !label.is_empty() {
             painter.text(
-                pos2(bar.left() + 3.0, bar.center().y),
+                pos2(rect.left(), rect.center().y),
                 Align2::LEFT_CENTER,
                 label,
-                FontId::proportional(9.5),
-                if palette.dark { Color32::from_gray(230) } else { Color32::from_gray(30) },
+                FontId::monospace(style::text::SMALL),
+                palette.text,
             );
         }
     }
@@ -491,6 +525,76 @@ mod tests {
         assert!(value < 5.0);
         assert_eq!(taps, 3);
         assert_eq!(offset, 0.0);
+    }
+
+    #[test]
+    fn knob_keeps_name_and_value_visible_and_accepts_fine_keys() {
+        let ctx = egui::Context::default();
+        let mut value = 5.0;
+        let mut frame = |key: Option<(egui::Key, egui::Modifiers)>, focus: bool| {
+            let mut input = egui::RawInput::default();
+            if let Some((key, modifiers)) = key {
+                input.modifiers = modifiers;
+                input.events.push(egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers });
+            }
+            let out = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let r = ui.add(Knob::new(&mut value, 0.0..=10.0, "Gain").suffix(" dB"));
+                    if focus { r.request_focus(); }
+                });
+            });
+            let labels: Vec<_> = out.shapes.iter().filter_map(|s| match &s.shape {
+                Shape::Text(t) => Some(t.galley.text().to_owned()), _ => None,
+            }).collect();
+            assert!(labels.iter().any(|s| s == "Gain"));
+            assert!(labels.contains(&format!("{value:.2} dB")), "{labels:?}");
+            value
+        };
+        assert_eq!(frame(None, true), 5.0);
+        assert!((frame(Some((egui::Key::ArrowRight, egui::Modifiers::NONE)), false) - 5.10).abs() < 1e-4);
+        assert!((frame(Some((egui::Key::ArrowLeft, egui::Modifiers::SHIFT)), false) - 5.08).abs() < 1e-4);
+    }
+
+    #[test]
+    fn slow_integer_drag_accumulates_and_double_click_restores_default() {
+        let ctx = egui::Context::default();
+        let mut value = 4.0;
+        let mut frame = |time, events| {
+            let mut rect = Rect::NOTHING;
+            let input = egui::RawInput { time: Some(time), events, ..Default::default() };
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    rect = ui.add(Knob::new(&mut value, 1.0..=8.0, "Taps").integer().default_value(3.0)).rect;
+                });
+            });
+            (rect.center(), value)
+        };
+        let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        let (start, _) = frame(0.0, vec![]);
+        frame(0.1, vec![egui::Event::PointerMoved(start), button(start, true)]);
+        let mut end = start;
+        for i in 1..=32 {
+            end = start + vec2(i as f32 * 2.0, 0.0);
+            frame(0.1 + i as f64 * 0.02, vec![egui::Event::PointerMoved(end)]);
+        }
+        assert_eq!(frame(0.8, vec![button(end, false)]).1, 7.0);
+        frame(2.0, vec![egui::Event::PointerMoved(start), button(start, true)]);
+        frame(2.05, vec![button(start, false)]);
+        frame(2.10, vec![button(start, true)]);
+        assert_eq!(frame(2.15, vec![button(start, false)]).1, 3.0);
+    }
+
+    #[test]
+    fn phone_switches_and_toolbar_icons_have_physical_touch_targets() {
+        let ctx = egui::Context::default();
+        let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(390.0, 844.0))), ..Default::default() };
+        let _ = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                for r in [led(ui, true, 13.0, Color32::RED), footswitch(ui, false), style::icon_button(ui, egui::Button::new("▶"), "Next preset")] {
+                    assert!(r.rect.width() >= 48.0 && r.rect.height() >= 48.0, "{:?}", r.rect);
+                }
+            });
+        });
     }
 
     #[test]

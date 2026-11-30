@@ -83,23 +83,29 @@ pub fn add_pedal_menu(ui: &mut Ui) -> Option<PedalDescription> {
     let mut picked = None;
     let categories: Vec<PedalCategory> = PedalCategory::iter().collect();
     let (left, right) = categories.split_at(categories.len() / 2);
-    ui.horizontal_top(|ui| {
+    let viewport = ui.ctx().screen_rect().size();
+    let narrow = viewport.x < style::NARROW_WIDTH;
+    let column_width = ((viewport.x - 3.0 * style::space::M) / 2.0).clamp(80.0, 170.0);
+    let columns = |ui: &mut Ui| ui.horizontal_top(|ui| {
         for column in [left, right] {
             ui.vertical(|ui| {
-                ui.set_min_width(170.0);
+                ui.set_width(column_width);
                 for &category in column {
                     ui.label(RichText::new(category.label()).small().strong().color(palette.category(category)));
                     for pedal in PedalDescription::iter().filter(|p| p.category() == category) {
-                        if ui.button(pedal.name()).on_hover_text(pedal.blurb()).clicked() {
+                        let button = egui::Button::new(pedal.name()).min_size(egui::vec2(column_width,
+                            if narrow { style::TOUCH_TARGET } else { ui.spacing().interact_size.y }));
+                        if ui.add(button).on_hover_text(pedal.blurb()).clicked() {
                             picked = Some(pedal);
                             ui.close();
                         }
                     }
-                    ui.add_space(4.0);
+                    ui.add_space(style::space::XS);
                 }
             });
         }
     });
+    egui::ScrollArea::vertical().max_height((viewport.y * 0.58).max(96.0)).show(ui, columns);
     picked
 }
 
@@ -158,8 +164,11 @@ impl PedalboardPage {
         // fits on one row.
         let narrow = ui.ctx().screen_rect().width() < style::NARROW_WIDTH;
         ui.horizontal_wrapped(|ui| {
-            let add = ui.menu_button(RichText::new(tr("➕ Add pedal", "➕ Adicionar pedal")).strong(), add_pedal_menu);
-            if let Some(Some(pedal)) = add.inner {
+            let palette = Palette::of(ui.ctx());
+            let button = style::primary_button(tr("➕ Add pedal", "➕ Adicionar pedal"), &palette);
+            let (add, menu) = egui::containers::menu::MenuButton::from_button(button).ui(ui, add_pedal_menu);
+            style::focus_ring(ui, &add, palette.on_accent);
+            if let Some(pedal) = menu.and_then(|m| m.inner) {
                 insert_in_signal_order(chain, pedal);
             }
             ui.separator();
@@ -290,10 +299,10 @@ impl PedalboardPage {
             // learns while drawing them, so the rows are laid out here.
             let gap = style::space::M;
             let available = ui.available_width();
-            let per_row = (((available + gap) / (style::PEDAL_CARD_WIDTH + gap)).floor() as usize).max(1);
-            let width = if per_row == 1 { available.min(520.0) } else { style::PEDAL_CARD_WIDTH };
-            // Phones show one card per row: nothing to line up.
-            let align = per_row > 1;
+            let narrow = ui.ctx().screen_rect().width() < style::NARROW_WIDTH;
+            let (per_row, width) = card_columns(available, narrow, count);
+            // Keep natural heights measured on a grid, even for its final card.
+            let align = !narrow && available >= 2.0 * style::PEDAL_CARD_WIDTH + gap;
             let mut tallest = Vec::new();
             for (row, row_start) in (0..count).step_by(per_row).enumerate() {
                 let body_height = if align { self.row_heights.target(per_row, row) } else { 0.0 };
@@ -368,6 +377,17 @@ impl PedalboardPage {
             }
         }
     }
+}
+
+/// Use the width left by the rail instead of leaving a spare half-column
+/// at 720 pt. The desktop cap keeps three knob columns legible; phones
+/// always get one full-width card regardless of the touch hit boxes.
+fn card_columns(available: f32, narrow: bool, count: usize) -> (usize, f32) {
+    let gap = style::space::M;
+    if narrow { return (1, available); }
+    let fit = ((available + gap) / (style::PEDAL_CARD_WIDTH + gap)).floor() as usize;
+    let cols = fit.min(count).max(1);
+    (cols, ((available + gap) / cols as f32 - gap).min(256.0))
 }
 
 /// "Bypass all" while any pedal is on, else "Enable all". Hidden for an
@@ -489,6 +509,19 @@ mod tests {
         assert_eq!(chain, a);
         assert!(page.swap_compare(&mut chain));
         assert_eq!(chain, b);
+    }
+
+    #[test]
+    fn card_grid_fits_the_window_and_keeps_touch_cards_full_width() {
+        for width in [284.0, 374.0, 685.0] {
+            assert_eq!(card_columns(width, true, 6), (1, width));
+        }
+        for (width, count, expected_cols) in [(600.0, 4, 2), (1160.0, 4, 4), (1160.0, 10, 5)] {
+            let (cols, w) = card_columns(width, false, count);
+            assert_eq!(cols, expected_cols);
+            assert!((style::PEDAL_CARD_WIDTH..=256.0).contains(&w));
+            assert!(cols as f32 * w + (cols - 1) as f32 * style::space::M <= width + 0.1);
+        }
     }
 
     #[test]

@@ -69,17 +69,21 @@ pub fn pedal_card(
 
     let frame = style::card_frame(&palette)
         .inner_margin(egui::Margin { left: 10, right: 10, top: 12, bottom: 8 })
-        .fill(if instance.enabled { palette.card } else { palette.card.gamma_multiply(0.75) });
+        .fill(if instance.enabled { palette.card } else { palette.panel });
     let inner = frame.show(ui, |ui| {
         ui.set_width(width - 22.0);
         ui.set_max_width(width - 22.0);
         ui.vertical(|ui| {
         let top = ui.cursor().top();
         ui.horizontal(|ui| {
+            let touch = ui.ctx().screen_rect().width() < style::NARROW_WIDTH;
+            let hit = if touch { style::TOUCH_TARGET } else { 32.0 };
+            let order = RichText::new(format!("☰ {:02}", index + 1)).small().color(palette.text_dim);
             let h = ui
-                .add(egui::Label::new(RichText::new("☰").color(palette.text_dim)).sense(Sense::drag()))
+                .add_sized(vec2(hit, ui.spacing().interact_size.y), egui::Label::new(order).sense(Sense::drag()))
                 .on_hover_cursor(egui::CursorIcon::Grab)
-                .on_hover_text(tr("Drag to reorder", "Arraste para reordenar"));
+                .on_hover_text(trf!("Pedal {} of {count}. Drag to reorder or use Move in the pedal menu.",
+                    "Pedal {} de {count}. Arraste para reordenar ou use Mover no menu do pedal.", index + 1));
             handle = Some(h);
             if led(ui, instance.enabled, 13.0, palette.led_on)
                 .on_hover_text(if instance.enabled {
