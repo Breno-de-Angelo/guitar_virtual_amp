@@ -73,7 +73,11 @@ impl MetronomePanel {
     }
 
     pub fn tap(&mut self, prefs: &mut UiPrefs) {
-        self.metronome.tap();
+        self.tap_at(prefs, std::time::Instant::now());
+    }
+
+    pub(crate) fn tap_at(&mut self, prefs: &mut UiPrefs, received_at: std::time::Instant) {
+        self.metronome.tap_at(received_at);
         prefs.metronome_bpm = self.metronome.bpm;
         self.sync_audio();
     }

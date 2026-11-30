@@ -639,7 +639,7 @@ impl AudioApp {
     }
 
     /// Runs one controller/shortcut action. Returns whether the chain changed.
-    fn perform(&mut self, action: MidiAction, value: u8) -> bool {
+    fn perform(&mut self, action: MidiAction, value: u8, received_at: Instant) -> bool {
         match action {
             MidiAction::TogglePedal(i) => return self.toggle_pedal(i),
             MidiAction::NextPreset => self.step_preset(1),
@@ -651,7 +651,7 @@ impl AudioApp {
                 }
             }
             MidiAction::ToggleMute => self.set_muted(!self.user_muted),
-            MidiAction::TapTempo => self.metronome_panel.tap(&mut self.settings.ui),
+            MidiAction::TapTempo => self.metronome_panel.tap_at(&mut self.settings.ui, received_at),
             MidiAction::ToggleMetronome => self.metronome_panel.toggle(),
             MidiAction::OutputVolume => {
                 // Squared taper: an expression pedal feels even across its travel.
@@ -664,7 +664,7 @@ impl AudioApp {
         false
     }
 
-    fn handle_midi(&mut self, trigger: MidiTrigger, value: u8) -> bool {
+    fn handle_midi(&mut self, trigger: MidiTrigger, value: u8, received_at: Instant) -> bool {
         if let Some(action) = self.settings_page.learning.take() {
             self.settings.ui.midi.bind(trigger, action);
             save_settings(&self.settings);
@@ -673,7 +673,15 @@ impl AudioApp {
         }
         let mut changed = false;
         for action in self.settings.ui.midi.actions_for(trigger, value) {
-            changed |= self.perform(action, value);
+            changed |= self.perform(action, value, received_at);
+        }
+        changed
+    }
+
+    fn poll_midi(&mut self) -> bool {
+        let mut changed = false;
+        for (trigger, value, received_at) in self.midi.poll_timed() {
+            changed |= self.handle_midi(trigger, value, received_at);
         }
         changed
     }
@@ -1227,10 +1235,7 @@ impl eframe::App for AudioApp {
             self.toggle_recording();
         }
 
-        let mut chain_changed = false;
-        for (trigger, value) in self.midi.poll() {
-            chain_changed |= self.handle_midi(trigger, value);
-        }
+        let mut chain_changed = self.poll_midi();
         chain_changed |= self.handle_shortcuts(ctx);
         chain_changed |= self.handle_dropped_files(ctx);
 
@@ -1511,19 +1516,36 @@ mod tests {
     }
 
     #[test]
+    fn queued_midi_taps_use_the_callback_clock_not_the_frame_clock() {
+        let mut app = app();
+        let switch = MidiTrigger::ControlChange { channel: 0, controller: 80 };
+        app.settings.ui.midi.bind(switch, MidiAction::TapTempo);
+        let start = Instant::now() - Duration::from_secs(16);
+        for (i, (interval_ms, expected)) in [(500, 120.0), (1000, 60.0), (2000, 30.0)].into_iter().enumerate() {
+            let first = start + Duration::from_secs(i as u64 * 5);
+            app.midi.inject_at(switch, 127, first);
+            app.midi.inject_at(switch, 0, first + Duration::from_millis(80)); // release, not a tap
+            app.midi.inject_at(switch, 127, first + Duration::from_millis(interval_ms));
+            app.poll_midi(); // all three messages in a single frame
+            assert_eq!(app.settings.ui.metronome_bpm, expected);
+            assert!(app.midi.poll().is_empty());
+        }
+    }
+
+    #[test]
     fn midi_learn_binds_and_then_dispatches() {
         let mut app = app();
         app.pedal_chain = vec![PedalInstance::new(PedalDescription::Reverb(Default::default()))];
         app.settings_page.learning = Some(MidiAction::TogglePedal(0));
         let switch = MidiTrigger::ControlChange { channel: 0, controller: 80 };
-        assert!(!app.handle_midi(switch, 127), "learning doesn't act");
+        assert!(!app.handle_midi(switch, 127, Instant::now()), "learning doesn't act");
         assert!(app.pedal_chain[0].enabled);
-        assert!(app.handle_midi(switch, 127));
+        assert!(app.handle_midi(switch, 127, Instant::now()));
         assert!(!app.pedal_chain[0].enabled);
-        assert!(!app.handle_midi(switch, 0), "release is ignored");
+        assert!(!app.handle_midi(switch, 0, Instant::now()), "release is ignored");
         let expression = MidiTrigger::ControlChange { channel: 0, controller: 7 };
         app.settings.ui.midi.bind(expression, MidiAction::OutputVolume);
-        app.handle_midi(expression, 0);
+        app.handle_midi(expression, 0, Instant::now());
         assert_eq!(app.settings.ui.output_volume_db, -60.0);
         assert!(app.controls.output_volume() < 0.01);
     }
