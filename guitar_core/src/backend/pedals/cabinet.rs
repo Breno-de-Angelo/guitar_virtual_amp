@@ -120,6 +120,11 @@ fn publish(path: &str, decoded: DecodedIr) {
     UI_FILES.with_borrow_mut(|files| files.insert(path.to_owned(), file));
 }
 
+/// Check a staged download without publishing a snapshot under its temporary name.
+pub(crate) fn validate_ir(path: &Path) -> Result<(), IrError> {
+    load_ir_mono(path).map(drop)
+}
+
 /// A picker/drop/re-download is an explicit retry, even at the same path.
 /// Publish only success: a failed replacement must not displace a good IR.
 pub(crate) fn select_ir(path: &Path) -> Result<&str, IrError> {
