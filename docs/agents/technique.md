@@ -111,8 +111,44 @@ for lang in en pt; do
 done
 ```
 
+## Follow-up: actionable vibrato feedback (19:59 BRT)
+
+Previously a tab's vibrato was marked right or wrong with the same generic playing hint in both cases. The practice line now shows measured rate in **Hz** and depth in **±cents from the local pitch center**, not peak-to-peak. A steady miss can prompt “speed up”, “slow down”, “widen the vibrato” or “center on the written pitch”. Without reliable repeated pitch motion it says **no steady vibrato**, not a spurious rate. Notes too short to observe the gesture remain ungraded. Both UI languages are supported.
+
+`f2c2451` carries the rate/depth already fitted in the judge into the display. For a miss the judge also considers shallow/wrong-center contours, but only reports a diagnostic fit if the voiced coverage, periodicity, fit quality and cycles support it. These diagnostic candidates **cannot** pass the existing hit rule. During compound bends it can report modulation on the held plateau. No new settings, dependencies, audio callback, history of guitar samples, or changes to the timing agent's `practice.rs`.
+
+**Measurement:** independent synthetic readout grid (not the original hit/miss panel), 48 kHz mono, 70 bpm, zero calibrated latency, 50 ms tolerance, 600-sample UI batches: rate 3.15 / 4.65 / 6.35 / 7.40 / 9.35 Hz (all deliberately off the 0.25 Hz fitting grid), depth 12 / 34 cents, four registers (MIDI 45, 52, 59, 66) and two timbre/phase combinations. Each clip goes through the real `PracticeSession::for_track` and note-marking path; compare the reported result with the known waveform. Before: **0/80** numeric readouts/specific corrections by design. Now:
+
+| Readout metric | Result |
+|---|---:|
+| Numeric readouts / periodic performances | 80/80 |
+| Correct playing cue / performances | 80/80 |
+| Correct hit/miss / performances | 80/80 |
+| Rate error, mean absolute / maximum | 0.100 / 0.100 Hz |
+| Depth error, mean absolute / maximum | 0.942 / 3.035 cents |
+| Spurious numbers on silence, steady pitch, amplitude tremolo or linear pitch drift | 0/16 |
+
+A separate regression also covers oscillation centered one fret sharp. The original frozen 240-take test was rerun: all 30 per-family/per-signal rows, including every old/new acceptance, rejection, plain-note false positive and abstention count, matched the prior results. Full workspace release tests: **445 passed, 0 failed, 18 ignored** (25.10 s core suite). Readout grid: 0.77 s. These are stable synthetic oscillations, not measured accuracy on human players; irregular hand vibrato or phrase fragments may have no numeric diagnostic.
+
+```sh
+cargo test --release --locked --offline --workspace --exclude guitar_android measure_practice_vibrato_readout -- --ignored --nocapture --test-threads=1
+cargo test --release --locked --offline --workspace --exclude guitar_android measure_practice_techniques -- --ignored --nocapture --test-threads=1
+```
+
+Logs: `~/gva_agents/technique-out/vibrato-{panel,original-panel,full,visual}.log`. Snapshot filter `technique_vibrato`: generates its own two-note GP5 and phase-continuous 5.5 Hz / 9.5 Hz performance at ±32 cents, monitors Blues Crunch, checks the real 1/2 score and looks for the measured 9.5 Hz plus the slow-down cue in each locale.
+
+All **eight** `~/gva_agents/technique-out/shots-vibrato/vibrato_{wide,phone}_{dark,light}_{en,pt}.png` renders were inspected. On the phone the line wraps with the measured **9.5 Hz, ±29 cents** and **slow down / vá mais devagar** visible above the two fret verdicts. The harness checks visible, not merely present, labels. To reproduce:
+
+```sh
+export CARGO_TARGET_DIR="$PWD/target"
+cargo build --release --locked --offline --manifest-path tools/ui_snapshots/Cargo.toml
+for lang in en pt; do
+  GVA_SNAPSHOT_LANG="$lang" "$CARGO_TARGET_DIR/release/ui_snapshots" "$HOME/gva_agents/technique-out/shots-vibrato" technique_vibrato
+done
+```
+
 ## Release / next steps
 
-- Suggested CHANGELOG: *Tabs practice can optionally check bends and releases, slides, vibrato, harmonics, dead and ghost notes, and legato. Hear and record the pedalboard while the coach grades the clean guitar. See fret badges, a technique score, and how high and how quickly your bend landed.*
+- Suggested CHANGELOG: *Tabs practice can optionally check bends and releases, slides, vibrato, harmonics, dead and ghost notes, and legato. Hear and record the pedalboard while the coach grades the clean guitar. See fret badges, a technique score, bend timing/height and vibrato rate/depth with a playing cue.*
 - ROADMAP: single-note articulation practice implemented; human DI/player validation, more effects/noise conditions and polyphonic technique attribution remain open. Keep this panel frozen across revisions and use a different development set for future tuning.
 - Promo scene: use the generated **Two Bends** study; show the first full bend reaching the target, play the second fret without bending, then pause on the green check/red cross, 1/2 score and measured shortfall. Repeat in PT with `Avaliar técnicas`.
