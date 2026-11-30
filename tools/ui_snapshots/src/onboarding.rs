@@ -59,6 +59,7 @@ fn plan(lang: &str, needle: &str) -> Vec<Capture> {
 }
 
 pub(super) fn render(dir: &Path, needle: &str) -> Result<(), String> {
+    if needle == "device_access" { return device_access(); }
     if needle == "walkthrough" {
         return walkthrough();
     }
@@ -151,6 +152,45 @@ pub(super) fn render(dir: &Path, needle: &str) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// Inspect the widget tree, not screenshot pixels: role, localized name,
+/// complete current value and activation all matter to nonvisual users.
+fn device_access() -> Result<(), String> {
+    use egui_kittest::kittest::Queryable;
+    use eframe::egui::{Key, accesskit::Role};
+    use guitar_core::shared::i18n::tr;
+    let mut named = 0;
+    let mut valued = 0;
+    let mut opened = 0;
+    for theme in [ThemePref::Dark, ThemePref::Light] {
+        for size in [PHONE, WIDE] {
+            for disconnected in [false, true] {
+                let mut settings = AppSettings::default();
+                settings.ui.theme = theme;
+                let (mut h, _) = offline_harness(settings, size, 1.0, |app| app.show_onboarding_snapshot(1, disconnected));
+                h.run_steps(4);
+                for (label, expected) in [
+                    (tr("Input", "Entrada"), tr("USB interface · instrument", "Interface USB · instrumento")),
+                    (tr("Output", "Saída"), tr("USB interface · headphones", "Interface USB · fones")),
+                ] {
+                    let expected = if disconnected { tr("(none)", "(nenhum)") } else { expected };
+                    let Some(node) = h.query_by_role_and_label(Role::ComboBox, label) else { continue };
+                    named += 1;
+                    if node.value().as_deref() != Some(expected) { continue; }
+                    valued += 1;
+                    node.click();
+                    h.run_steps(3);
+                    // In the fixed fixture, opening the list paints its single value as a label.
+                    if h.query_by_role_and_label(Role::Label, expected).is_some() { opened += 1; }
+                    h.key_press(Key::Escape);
+                    h.run_steps(3);
+                }
+            }
+        }
+    }
+    println!("Device controls: {named}/16 named, {valued}/16 report expected value, {opened}/16 menus opened.");
+    if (named, valued, opened) == (16, 16, 16) { Ok(()) } else { Err("unidentified, valueless or unreachable device control".into()) }
 }
 
 /// Drive the actual first-run UI (no preview hook) through both reopen paths. The

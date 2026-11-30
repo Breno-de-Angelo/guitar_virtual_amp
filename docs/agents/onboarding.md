@@ -2,6 +2,12 @@
 
 Branch `agent/onboarding`, based on `319ac4c`. No remotes were pushed. No dependencies added; no recordings, models or preset files bundled. Evidence is outside git in `../onboarding-out/`.
 
+## Continuation · 20:28 BRT: identify audio devices without sight
+
+The Devices step's Input and Output combos were visually captioned, but egui 0.32's id-only combos explicitly publish an empty name and do not publish the displayed choice as their accessible value. The wizard now exposes each localized control name and the full current choice through its widget metadata, including the disconnected value, without changing the screen layout or audio routing. This helps distinguish the guitar interface from the speaker device even when a long device name is visually truncated.
+
+Reproduce the before/after measurement using the snapshot binary's `onboarding_device_access` filter. It queries the AccessKit tree by combo role and localized name, checks the full selected value, then opens and closes each menu: 2 pickers × connected/disconnected × dark/light × phone/desktop × EN/PT = 32 device controls. This is an accessibility-tree interaction test, not a physical device or spoken screen-reader test. Baseline on `c5c748b`: **0/32** resolvable by role and name (`0/16` in each language), so a user relying on those names could not identify which picker to open. After the fix **32/32** had the expected localized name and full current value, and **32/32** menus opened by name. All **56/56** independently rendered PNGs were byte-identical to the previous checkpoint. Logs: `../onboarding-out/accessible-devices-{before,after}.log`.
+
 ## Continuation · 20:01–20:35 BRT: find the guitar on input 2
 
 A multi-input interface could open successfully while the guitar stayed silent: both normal input constructors took `frame.first()`. Sound check now offers the physical input channel and, if the selected jack is quiet and exactly one surveyed alternative is clearly stronger, an explicit **Use input N**. Selection takes effect on the next capture block without renegotiating streams or disturbing the pedal chain/Looper. Only the selected jack is forwarded to the guitar, pedals, tuner, recorder and practice path. Settings > Audio has the same manual choice, and Finish names the channel. `AppSettings::input_channels` remembers choices per input device name; missing settings and devices with fewer channels safely start on jack 1.

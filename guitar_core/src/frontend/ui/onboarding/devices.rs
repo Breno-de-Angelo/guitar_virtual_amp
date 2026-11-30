@@ -113,7 +113,7 @@ impl Onboarding {
             let heading = ui.label(RichText::new(label).strong());
             let mut picked = None;
             ui.add_enabled_ui(!busy && (!protected || (input && !io.recording)), |ui| {
-                egui::ComboBox::from_id_salt(("setup_device", input))
+                let response = egui::ComboBox::from_id_salt(("setup_device", input))
                     .width(ui.available_width().min(320.0))
                     .selected_text(&selected)
                     .truncate()
@@ -128,12 +128,18 @@ impl Onboarding {
                                 }
                             }
                         } else {
-                            ui.label(selected);
+                            ui.label(selected.as_str());
                         }
                     })
-                    .response
-                    .labelled_by(heading.id)
-                    .on_hover_text(label);
+                    .response;
+                // An id-only egui combo reports an empty name and omits the value.
+                // Keep the stacked, truncated visual layout but expose the full choice.
+                response.widget_info(|| {
+                    let mut info = egui::WidgetInfo::labeled(egui::WidgetType::ComboBox, response.enabled(), label);
+                    info.current_text_value = Some(selected.clone());
+                    info
+                });
+                response.labelled_by(heading.id).on_hover_text(&selected);
             });
             if let Some(name) = picked {
                 if input {
