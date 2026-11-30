@@ -219,6 +219,10 @@ pub struct AppSettings {
     /// Last setup step (1–5), including when paused. Zero starts a fresh guide.
     #[serde(default)]
     pub onboarding_step: u8,
+    /// Non-first input jacks by host device name, stored zero-based. The default
+    /// empty map keeps the historical first-channel behavior for every device.
+    #[serde(default)]
+    pub input_channels: BTreeMap<String, u16>,
 }
 
 const SETTINGS_SUBPATH: &str = "guitar_virtual_amp/settings.json";
@@ -301,6 +305,7 @@ mod tests {
             transcription_tone: true,
             onboarding_done: true,
             onboarding_step: 4,
+            input_channels: BTreeMap::from([("Mic".into(), 1)]),
             tone_guitar: Some(crate::tone::GuitarCalibration {
                 colour: crate::tone::GuitarColour { db: vec![1.5, -2.0], hz: vec![500.0, 2000.0] },
                 seconds: 62.0,
@@ -340,6 +345,7 @@ mod tests {
         let settings: AppSettings = serde_json::from_str(old).unwrap();
         assert!(!settings.onboarding_done);
         assert_eq!(settings.onboarding_step, 0);
+        assert!(settings.input_channels.is_empty());
         assert_eq!(settings.input_device.as_deref(), Some("Interface"));
         assert_eq!(settings.buffer_frames, Some(128));
         assert_eq!(settings.last_preset, Some(PresetRef::Factory("Blues Crunch".into())));

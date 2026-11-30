@@ -61,6 +61,8 @@
 //!   eating into the realtime budget. It's cheap (one atomic store per callback, no
 //!   allocation) and safe to read from any thread.
 
+mod input_route;
+pub(crate) use input_route::{InputRoute, SURVEY_CHANNELS};
 mod output_probe;
 mod stream_issues;
 pub(crate) use stream_issues::StreamIssues;
@@ -397,61 +399,57 @@ impl MetronomeClick {
     }
 }
 
-/// Mono capture for a sample type without a hand-written path: takes the
-/// first channel of each frame and converts it to `i16` through `f32`.
-fn build_typed_input_stream<T>(
+/// Convert and route the chosen hardware channel before the input gain, pedal
+/// chain and analysis taps. I16 is forwarded exactly, including full negative scale.
+fn build_typed_input_stream<T: Copy + cpal::SizedSample + Send + 'static>(
     device: &cpal::Device,
     config: cpal::StreamConfig,
     channels: u16,
     input_tx: Sender<i16>,
+    route: Arc<InputRoute>,
+    convert: impl Fn(T) -> i16 + Send + 'static,
     report: impl FnMut(cpal::Error) + Send + 'static,
-) -> Result<cpal::Stream, cpal::Error>
-where
-    T: cpal::SizedSample + Send + 'static,
-    f32: cpal::FromSample<T>,
-{
+) -> Result<cpal::Stream, cpal::Error> {
     device.build_input_stream(
         config,
         move |data: &[T], _| {
-            for frame in data.chunks(channels.max(1) as usize) {
-                if let Some(&sample) = frame.first() {
-                    let value = <f32 as cpal::FromSample<T>>::from_sample_(sample);
-                    let sample_i16 = (value.clamp(-1.0, 1.0) * i16::MAX as f32) as i16;
-                    // Non-blocking, like the I16/F32 paths (see module docs).
-                    let _ = input_tx.try_send(sample_i16);
-                }
-            }
+            route.capture(data, channels, &convert, |sample| { let _ = input_tx.try_send(sample); });
         },
         report,
         None,
     )
 }
 
-/// Builds a mono input stream for sample formats other than I16/F32 (which
-/// have their own paths), e.g. the 24-bit integer default of many ALSA
-/// hardware devices.
+fn sample_pcm<T>(sample: T) -> i16 where f32: cpal::FromSample<T> {
+    let value = <f32 as cpal::FromSample<T>>::from_sample_(sample);
+    (value.clamp(-1.0, 1.0) * i16::MAX as f32) as i16
+}
+
+/// All negotiated formats use the same channel selector and raw peak survey.
 fn build_converted_input_stream(
     device: &cpal::Device,
     config: cpal::StreamConfig,
     format: cpal::SampleFormat,
     channels: u16,
     input_tx: Sender<i16>,
+    route: Arc<InputRoute>,
     report: impl FnMut(cpal::Error) + Send + 'static,
 ) -> Result<cpal::Stream, Box<dyn std::error::Error>> {
     use cpal::SampleFormat as F;
+    route.configure(channels);
     let stream = match format {
-        F::I8 => build_typed_input_stream::<i8>(device, config, channels, input_tx, report)?,
-        F::I16 => build_typed_input_stream::<i16>(device, config, channels, input_tx, report)?,
-        F::I24 => build_typed_input_stream::<cpal::I24>(device, config, channels, input_tx, report)?,
-        F::I32 => build_typed_input_stream::<i32>(device, config, channels, input_tx, report)?,
-        F::I64 => build_typed_input_stream::<i64>(device, config, channels, input_tx, report)?,
-        F::U8 => build_typed_input_stream::<u8>(device, config, channels, input_tx, report)?,
-        F::U16 => build_typed_input_stream::<u16>(device, config, channels, input_tx, report)?,
-        F::U24 => build_typed_input_stream::<cpal::U24>(device, config, channels, input_tx, report)?,
-        F::U32 => build_typed_input_stream::<u32>(device, config, channels, input_tx, report)?,
-        F::U64 => build_typed_input_stream::<u64>(device, config, channels, input_tx, report)?,
-        F::F32 => build_typed_input_stream::<f32>(device, config, channels, input_tx, report)?,
-        F::F64 => build_typed_input_stream::<f64>(device, config, channels, input_tx, report)?,
+        F::I8 => build_typed_input_stream::<i8>(device, config, channels, input_tx, route, sample_pcm, report)?,
+        F::I16 => build_typed_input_stream::<i16>(device, config, channels, input_tx, route, std::convert::identity, report)?,
+        F::I24 => build_typed_input_stream::<cpal::I24>(device, config, channels, input_tx, route, sample_pcm, report)?,
+        F::I32 => build_typed_input_stream::<i32>(device, config, channels, input_tx, route, sample_pcm, report)?,
+        F::I64 => build_typed_input_stream::<i64>(device, config, channels, input_tx, route, sample_pcm, report)?,
+        F::U8 => build_typed_input_stream::<u8>(device, config, channels, input_tx, route, sample_pcm, report)?,
+        F::U16 => build_typed_input_stream::<u16>(device, config, channels, input_tx, route, sample_pcm, report)?,
+        F::U24 => build_typed_input_stream::<cpal::U24>(device, config, channels, input_tx, route, sample_pcm, report)?,
+        F::U32 => build_typed_input_stream::<u32>(device, config, channels, input_tx, route, sample_pcm, report)?,
+        F::U64 => build_typed_input_stream::<u64>(device, config, channels, input_tx, route, sample_pcm, report)?,
+        F::F32 => build_typed_input_stream::<f32>(device, config, channels, input_tx, route, sample_pcm, report)?,
+        F::F64 => build_typed_input_stream::<f64>(device, config, channels, input_tx, route, sample_pcm, report)?,
         other => {
             return Err(crate::trf!("Unsupported input sample format: {other:?}", "Formato de amostra de entrada não suportado: {other:?}").into());
         }
@@ -532,6 +530,7 @@ impl OutputStream {
 
 pub struct AudioSetup {
     /// `None` when the app runs without audio (see [`AudioSetup::without_audio`]).
+    pub(crate) input_route: Arc<InputRoute>,
     pub input_stream: Option<cpal::Stream>,
     pub output_stream: Option<OutputStream>,
     pub input_tx: Sender<i16>,
@@ -574,6 +573,7 @@ impl AudioSetup {
         let (record_tx, record_rx) = record_channel();
         Self {
             input_stream: None,
+            input_route: Arc::default(),
             output_stream: None,
             input_tx,
             pedal_tx,
@@ -665,47 +665,9 @@ pub fn start_audio_processing_with_devices(
     let (input_stream_config, input_effective_frames) =
         resolve_stream_config(&input_config, buffer_frames);
     let input_channels = input_stream_config.channels;
-    let input_tx_clone = input_tx.clone();
-
-    let input_stream = match input_sample_format {
-        cpal::SampleFormat::I16 => input_device.build_input_stream(
-            input_stream_config,
-            move |data: &[i16], _| {
-                for frame in data.chunks(input_channels as usize) {
-                    if let Some(&sample) = frame.first() {
-                        // Non-blocking: the capture callback must never park waiting for the
-                        // output side to drain (see module docs). Drop the sample instead.
-                        let _ = input_tx_clone.try_send(sample);
-                    }
-                }
-            },
-            |err| eprintln!("Erro no input stream (I16): {}", err),
-            None
-        )?,
-        cpal::SampleFormat::F32 => input_device.build_input_stream(
-            input_stream_config,
-            move |data: &[f32], _| {
-                for frame in data.chunks(input_channels as usize) {
-                    if let Some(&sample) = frame.first() {
-                        let sample_i16 = (sample.clamp(-1.0, 1.0) * i16::MAX as f32) as i16;
-                        // Non-blocking: see module docs — dropping is preferable to blocking
-                        // the realtime capture callback.
-                        let _ = input_tx_clone.try_send(sample_i16);
-                    }
-                }
-            },
-            |err| eprintln!("Erro no input stream (F32): {}", err),
-            None
-        )?,
-        other => build_converted_input_stream(
-            &input_device,
-            input_stream_config,
-            other,
-            input_channels,
-            input_tx_clone,
-            |err| eprintln!("Erro no input stream: {err}"),
-        )?,
-    };
+    let input_route = Arc::new(InputRoute::default());
+    let input_stream = build_converted_input_stream(&input_device, input_stream_config, input_sample_format,
+        input_channels, input_tx.clone(), input_route.clone(), |err| eprintln!("Erro no input stream: {err}"))?;
 
     input_stream.play()?;
 
@@ -745,6 +707,7 @@ pub fn start_audio_processing_with_devices(
 
     Ok(AudioSetup {
         input_stream: Some(input_stream),
+        input_route,
         output_stream: Some(output_stream),
         input_tx,
         pedal_tx,
@@ -945,7 +908,7 @@ pub fn switch_input_device(
     buffer_frames: u32,
     input_tx: Sender<i16>,
 ) -> Result<cpal::Stream, String> {
-    open_input_with_period(device_name, buffer_frames, input_tx, |err| eprintln!("Erro no input stream: {err}"))
+    open_input_with_period(device_name, buffer_frames, input_tx, Arc::default(), |err| eprintln!("Erro no input stream: {err}"))
         .map(|(stream, _)| stream)
 }
 
@@ -955,6 +918,7 @@ pub(crate) fn open_input_with_period(
     device_name: &str,
     buffer_frames: u32,
     input_tx: Sender<i16>,
+    route: Arc<InputRoute>,
     report: impl FnMut(cpal::Error) + Send + 'static,
 ) -> Result<(cpal::Stream, f32), String> {
     let host = cpal::default_host();
@@ -971,39 +935,8 @@ pub(crate) fn open_input_with_period(
     let period = effective_frames.unwrap_or(buffer_frames) as f32 / stream_config.sample_rate.max(1) as f32;
     let channels = stream_config.channels;
 
-    let stream = match sample_format {
-        cpal::SampleFormat::I16 => device
-            .build_input_stream(
-                stream_config,
-                move |data: &[i16], _| {
-                    for frame in data.chunks(channels as usize) {
-                        if let Some(&sample) = frame.first() {
-                            let _ = input_tx.try_send(sample);
-                        }
-                    }
-                },
-                report,
-                None,
-            )
-            .map_err(|e| e.to_string())?,
-        cpal::SampleFormat::F32 => device
-            .build_input_stream(
-                stream_config,
-                move |data: &[f32], _| {
-                    for frame in data.chunks(channels as usize) {
-                        if let Some(&sample) = frame.first() {
-                            let sample_i16 = (sample.clamp(-1.0, 1.0) * i16::MAX as f32) as i16;
-                            let _ = input_tx.try_send(sample_i16);
-                        }
-                    }
-                },
-                report,
-                None,
-            )
-            .map_err(|e| e.to_string())?,
-        other => build_converted_input_stream(&device, stream_config, other, channels, input_tx, report)
-            .map_err(|e| e.to_string())?,
-    };
+    let stream = build_converted_input_stream(&device, stream_config, sample_format, channels, input_tx, route, report)
+        .map_err(|e| e.to_string())?;
 
     stream.play().map_err(|e| e.to_string())?;
     Ok((stream, period))

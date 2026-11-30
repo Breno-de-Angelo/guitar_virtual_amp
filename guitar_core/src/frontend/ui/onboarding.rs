@@ -2,6 +2,7 @@
 //! without hardware can leave, finish, or resume without inventing test results.
 
 mod buffer;
+mod channels;
 mod devices;
 mod latency;
 #[cfg(test)]
@@ -138,6 +139,7 @@ pub(crate) struct Onboarding {
     step: Step,
     view: View,
     buffer: buffer::BufferTrial,
+    channels: channels::ChannelGuide,
     tone: tone::StarterTone,
     tone_sent: Option<Instant>,
 }
@@ -151,6 +153,7 @@ impl Onboarding {
             step: Step::saved(settings.onboarding_step),
             view: View::Live,
             buffer: Default::default(),
+            channels: Default::default(),
             tone: Default::default(),
             tone_sent: None,
         }
@@ -159,6 +162,7 @@ impl Onboarding {
     pub fn reopen(&mut self, settings: &mut AppSettings) {
         self.open = true;
         self.view = View::Live;
+        self.channels = Default::default();
         self.step = Step::saved(settings.onboarding_step);
         self.tone_sent = None;
         settings.onboarding_done = false;
@@ -171,6 +175,7 @@ impl Onboarding {
     }
 
     pub fn snapshot(&mut self, step: u8, no_audio: bool) {
+        self.channels = Default::default();
         self.open = true;
         self.step = Step::saved(step);
         self.view = if no_audio { View::WithoutAudio } else { View::Example };
@@ -180,6 +185,9 @@ impl Onboarding {
     }
 
     pub fn tick(&mut self, devices: &mut DeviceManager, chain: &[PedalInstance], settings: &mut AppSettings) {
+        let diagnostic = self.open && self.step == Step::Devices && self.view == View::Live
+            && matches!(devices.status(), AudioStatus::Running | AudioStatus::NoOutput);
+        devices.input_route.survey(diagnostic && devices.input_route.count() > 1);
         if self.buffer.in_flight() || (self.open && self.step == Step::Buffer) {
             self.buffer.tick(devices, chain, settings);
         }
@@ -224,6 +232,10 @@ impl Onboarding {
     fn navigate(&mut self, nav: Nav, io: &mut SetupFrame<'_>, out: &mut SetupOutput) {
         if matches!(nav, Nav::Go(s) if s == self.step) {
             return;
+        }
+        if self.step == Step::Devices {
+            self.channels = Default::default();
+            io.devices.input_route.survey(false);
         }
         if self.step == Step::Buffer {
             self.buffer.cancel(io.devices, io.chain);
@@ -455,6 +467,10 @@ impl Onboarding {
         ui.label(trf!("Input: {input}", "Entrada: {input}"));
         ui.label(trf!("Output: {output}", "Saída: {output}"));
         let example = self.view == View::Example;
+        if example || (io.devices.input_route.count() > 1 && matches!(status, AudioStatus::Running | AudioStatus::NoOutput)) {
+            let jack = if example { 2 } else { io.devices.input_route.selected() + 1 };
+            ui.label(trf!("Interface channel: {jack}", "Canal da interface: {jack}"));
+        }
         let buffer = if example { 128 } else { io.devices.buffer_frames };
         let extra = if example {
             9.0

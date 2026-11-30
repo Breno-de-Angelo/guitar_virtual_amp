@@ -10,7 +10,7 @@ use eframe::egui::{self, RichText, Ui};
 
 use crate::backend::capture::{
     AudioSetup, INPUT_BACKLOG_SAMPLES, OutputShared, OutputStream, OutputTelemetrySnapshot,
-    StreamIssues, open_input_with_period, switch_output_device,
+    InputRoute, StreamIssues, open_input_with_period, switch_output_device,
 };
 use crate::frontend::style::{self, Palette};
 use crate::shared::i18n::tr;
@@ -220,6 +220,8 @@ pub struct DeviceManager {
     pub available_outputs: Vec<String>,
     pub selected_output: String,
     input_stream: Option<cpal::Stream>,
+    pub(super) input_route: Arc<InputRoute>,
+    channel_preferences: std::collections::BTreeMap<String, u16>,
     input_issues: Arc<StreamIssues>,
     output_stream: Option<OutputStream>,
     input_tx: Sender<i16>,
@@ -260,6 +262,8 @@ impl DeviceManager {
             available_outputs: Vec::new(),
             selected_output,
             input_stream: setup.input_stream.take(),
+            input_route: setup.input_route.clone(),
+            channel_preferences: settings.input_channels.clone(),
             input_issues: Arc::default(),
             output_stream: setup.output_stream.take(),
             input_tx: setup.input_tx.clone(),
@@ -357,6 +361,7 @@ impl DeviceManager {
                 Ok([input, output]) => {
                     (self.available_inputs, self.selected_input) = input;
                     (self.available_outputs, self.selected_output) = output;
+                    self.input_route.restore(self.channel_preferences.get(&self.selected_input).copied().unwrap_or(0));
                     if let Some(chain) = self.initial_connection.take() {
                         self.rebuild_both(self.buffer_frames, &chain, false);
                     }
@@ -432,12 +437,29 @@ impl DeviceManager {
         }
     }
 
+    fn fresh_input_route(&mut self) -> Arc<InputRoute> {
+        self.input_route = Arc::default();
+        self.input_route.restore(self.channel_preferences.get(&self.selected_input).copied().unwrap_or(0));
+        self.input_route.clone()
+    }
+
+    /// Changes just the mono tap on the next input callback. No device negotiation,
+    /// pedal-chain rebuild or gain change. Don't apply one interface's jack to another.
+    pub(super) fn choose_input_channel(&mut self, index: u16, settings: &mut AppSettings) {
+        if self.busy() || self.selected_input.is_empty() || !self.input_route.select(index) { return; }
+        if index == 0 { self.channel_preferences.remove(&self.selected_input); }
+        else { self.channel_preferences.insert(self.selected_input.clone(), index); }
+        settings.input_channels.clone_from(&self.channel_preferences);
+        save_settings(settings);
+    }
+
     fn new_input_issues(&mut self) -> Arc<StreamIssues> {
         self.input_issues = Arc::default();
         self.input_issues.clone()
     }
 
     fn spawn_input(&mut self) {
+        let route = self.fresh_input_route();
         let issues = self.new_input_issues();
         self.joined_buffer_estimate = None;
         let old = self.input_stream.take();
@@ -445,7 +467,7 @@ impl DeviceManager {
         let (name, frames, input_tx) = (self.selected_input.clone(), self.buffer_frames, self.input_tx.clone());
         std::thread::spawn(move || {
             drop(old);
-            let result = open_input_with_period(&name, frames, input_tx, move |e| issues.report(e));
+            let result = open_input_with_period(&name, frames, input_tx, route, move |e| issues.report(e));
             let _ = tx.send(result.map(|(stream, _)| stream));
         });
         self.switching_input = Some(rx);
@@ -529,6 +551,8 @@ impl DeviceManager {
         let issues = self.new_input_issues();
         let (tx, rx) = bounded(1);
         let (mut input, mut output) = (self.selected_input.clone(), self.selected_output.clone());
+        let route = self.fresh_input_route();
+        let preferences = refresh.then(|| self.channel_preferences.clone());
         let (input_tx, shared, chain) = (self.input_tx.clone(), self.shared.clone(), chain.to_vec());
         std::thread::spawn(move || {
             drop(old);
@@ -537,7 +561,8 @@ impl DeviceManager {
                 input.clone_from(&i.1);
                 output.clone_from(&o.1);
             }
-            let input = open_input_with_period(&input, frames, input_tx, move |e| issues.report(e));
+            if let Some(saved) = preferences { route.restore(saved.get(&input).copied().unwrap_or(0)); }
+            let input = open_input_with_period(&input, frames, input_tx, route, move |e| issues.report(e));
             let output = switch_output_device(&output, frames, shared, chain);
             let buffer_estimate = input.as_ref().ok().zip(output.as_ref().ok())
                 .map(|((_, input_period), output)| (frames, input_period + output.nominal_period_secs));
@@ -670,6 +695,17 @@ impl DeviceManager {
             }
             ui.end_row();
 
+            if matches!(status, AudioStatus::Running | AudioStatus::NoOutput) && self.input_route.count() > 1 {
+                let label = ui.label(tr("Input channel", "Canal de entrada"));
+                let mut index = usize::from(self.input_route.selected());
+                if egui::ComboBox::from_id_salt("settings_input_channel").width(combo_width)
+                    .show_index(ui, &mut index, usize::from(self.input_route.count()), |i| trf!("Input {}", "Entrada {}", i + 1))
+                    .labelled_by(label.id).changed() {
+                    self.choose_input_channel(index as u16, settings);
+                }
+                ui.label("");
+                ui.end_row();
+            }
             ui.label("Buffer");
             if self.switching_buffer.is_some() {
                 ui.horizontal(|ui| {
@@ -729,6 +765,33 @@ mod tests {
         assert!(finished(&mut job).is_none() && job.is_some());
         drop(tx);
         assert!(finished(&mut job).unwrap().is_err() && job.is_none());
+    }
+
+    #[test]
+    fn onboarding_input_jack_is_per_device_and_does_not_rebuild_the_stream() {
+        let (tx, _rx) = bounded(16);
+        let mut setup = AudioSetup::without_audio(tx);
+        let mut prefs = AppSettings::default();
+        let mut devices = DeviceManager::new(&mut setup, &prefs);
+        devices.initial_menus = None;
+        devices.selected_input = "Interface A".into();
+        let first = devices.fresh_input_route();
+        first.configure(4);
+        devices.choose_input_channel(2, &mut prefs);
+        assert!(Arc::ptr_eq(&first, &devices.input_route) && !devices.busy());
+        assert_eq!(first.selected(), 2);
+        let restored: AppSettings = serde_json::from_str(&serde_json::to_string(&prefs).unwrap()).unwrap();
+        assert_eq!(restored.input_channels["Interface A"], 2);
+        devices.selected_input = "Interface B".into();
+        let other = devices.fresh_input_route(); other.configure(2);
+        assert_eq!(other.selected(), 0);
+        devices.choose_input_channel(99, &mut prefs);
+        assert!(!prefs.input_channels.contains_key("Interface B"));
+        devices.selected_input = "Interface A".into();
+        let back = devices.fresh_input_route(); back.configure(4);
+        assert_eq!(back.selected(), 2);
+        devices.choose_input_channel(0, &mut prefs);
+        assert!(prefs.input_channels.is_empty());
     }
 
     #[test]

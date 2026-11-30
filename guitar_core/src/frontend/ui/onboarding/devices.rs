@@ -172,10 +172,13 @@ impl Onboarding {
                 io.devices.refresh(false);
             }
         }
+        let jack_hint = matches!(status, AudioStatus::Running | AudioStatus::NoOutput)
+            && self.view != View::WithoutAudio && self.channels.ui(ui, io, self.view == View::Example, busy);
         ui.add_space(space::S);
         let mut meter = io.meter;
         if self.view == View::Example {
-            meter.update(0.25, 0.0);
+            meter = MeterState::default();
+            if self.channels.example_has_signal() { meter.update(0.25, 0.0); }
         }
         let signal = Signal::read(status, &meter);
         ui.horizontal_wrapped(|ui| {
@@ -193,7 +196,7 @@ impl Onboarding {
             Signal::Weak => palette.warn,
             _ => palette.text,
         };
-        ui.colored_label(color, signal.hint());
+        if !jack_hint { ui.colored_label(color, signal.hint()); }
         if ui
             .add(
                 egui::Slider::new(&mut io.settings.ui.input_gain_db, -24.0..=24.0)

@@ -105,6 +105,31 @@ pub(super) fn render(dir: &Path, needle: &str) -> Result<(), String> {
             }
         }
         save(&mut harness, dir, &capture.name);
+        if capture.step == 1 && !capture.no_audio {
+            // Exercise the same picker as a live stream, with the fixed stereo
+            // example: the player, not the recommendation, makes the routing choice.
+            let action = tr("Use input 2", "Usar entrada 2");
+            harness
+                .query_by_label(action)
+                .ok_or_else(|| format!("{}: missing jack suggestion", capture.name))?
+                .click();
+            harness.run_steps(4);
+            if harness.query_by_label(action).is_some()
+                || harness
+                    .query_by_label_contains(tr("Signal detected. Strum", "Sinal detectado. Toque"))
+                    .is_none()
+            {
+                return Err(format!(
+                    "{}: choosing the suggested jack did not recover the signal",
+                    capture.name
+                ));
+            }
+            save(
+                &mut harness,
+                dir,
+                &capture.name.replacen("01_devices_", "01_routed_", 1),
+            );
+        }
     }
     Ok(())
 }
