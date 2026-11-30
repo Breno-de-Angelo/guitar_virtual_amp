@@ -200,8 +200,8 @@ impl MetronomePanel {
                 if ui
                     .button(trf!("Sync delays to {label}", "Sincronizar delays a {label}"))
                     .on_hover_text(trf!(
-                        "Delay time {:.0} ms, tremolo rate in the same note value",
-                        "Tempo do delay {:.0} ms, velocidade do tremolo na mesma figura",
+                        "Target: {:.0} ms. Delay time and tremolo rate stay within each pedal's range.",
+                        "Alvo: {:.0} ms. O tempo do delay e a velocidade do tremolo respeitam a faixa de cada pedal.",
                         quarter_ms * factor
                     ))
                     .clicked()

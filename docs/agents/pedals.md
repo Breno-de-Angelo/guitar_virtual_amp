@@ -15,7 +15,7 @@ Factory boards: **Velvet Fuzz** (High gain: Fuzz → Tape Echo), **Touch Funk** 
 
 ## Sound and real-time behavior
 
-All four are mono at the app's 48 kHz. Deserialization fills omitted new controls from their defaults. At construction controls start at their setting; subsequent edits ramp for 480 samples, keeping tails, filter history and LFO phase. Tape's head has an additional slew limit. Near-zero feedback/filter states are flushed. “Reset to defaults” restores knobs; remove and re-add for a fresh DSP state. Bypass retains but does not advance state, like other pedals.
+All four are mono and use `GLOBAL_CONFIG.sample_rate` (48 kHz). The existing device chooser can use a different native stream rate; the stated times and frequencies are verified at 48 kHz, not an actual non-48 kHz device. Deserialization fills omitted new controls from their defaults. At construction controls start at their setting; subsequent edits ramp for 480 samples, keeping tails, filter history and LFO phase. Tape's head has an additional slew limit. Near-zero feedback/filter states are flushed. “Reset to defaults” restores knobs; remove and re-add for a fresh DSP state. Bypass retains but does not advance state, like other pedals.
 
 A new tape line is 128 KiB. The normal mono device stream now has a bounded board-builder worker (`backend/pedals/pedal/live.rs`); the callback never constructs those boxes. A single supported knob edit and bypass are still immediate at the next block. A change requiring fresh boxes leaves the current board sounding while the worker prepares replacements; subsequent updates stay in order. Unchanged pedals keep their state (including legacy delay tails); at equal lengths the looper/NAM in-place rules are preserved. As before, a change of chain length starts a fresh board. `OfflineOutput` uses the same rules synchronously. This is not a claim that unrelated parts of a device callback or the separate opt-in multichannel API are allocation-free.
 
@@ -36,7 +36,7 @@ cargo test --release --locked --offline --workspace --exclude guitar_android bac
 - Harmonic Tremolo, 100 Hz vs 4 kHz tones at 0.2 FS, 650 Hz split, full depth: correlation of the two output RMS envelopes in 10 ms windows **−0.987**; measured **4.00 Hz** at Rate 4. At zero depth the entire i16 range passes bit-exactly.
 - Tape Echo, short 375 Hz / 9 kHz bursts at 50 ms, Feedback 0.7, Wow and Drive 0, wet only: second/first repeat RMS **0.697 / 0.314**. With Wow 0 a click train had no arrival drift; at Wow 1 the peak-to-peak span was **250 samples (5.21 ms)**. First unmodulated repeat landed on frames **1680 / 14400 / 31200** at 35 / 300 / 650 ms. A 35→650 ms live edit preserved a queued repeat and moved it from 128 to **257 frames** after the edit.
 
-Additional tests cover raw float output at extreme/nonfinite controls, silence, DC and alternating full scale; partial preset JSON/bypass round-trip; the actual card reset and factory recipes; a live layout swap preserving a recorded loop; and reinstallation reproducing a fresh board bit-for-bit. An input impulse of 12000 still echoed at exactly 12000 on frame 480 of a legacy 10 ms Delay after a Tape Echo knob edit on frame 240. A thread-local allocator test observes **zero heap allocations** across 1,500 blocks of 128 samples and four individual live knob edits, with all four new pedals and an unchanged legacy Delay in the chain. It excludes UI-side preparation of the incoming settings vectors.
+Additional tests cover raw float output at extreme/nonfinite controls, silence, DC and alternating full scale; partial preset JSON/bypass round-trip; the actual card reset and factory recipes; a live layout swap preserving a recorded loop; and reinstallation reproducing a fresh board bit-for-bit. An input impulse of 12000 still echoed at exactly 12000 on frame 480 of a legacy 10 ms Delay after a Tape Echo knob edit on frame 240. A thread-local allocator counted **28 allocations for four fresh boards vs 0 in place** across the same four edits and 1,500 blocks of 128 samples (192,000 frames). The chain contained all four new pedals and an unchanged legacy Delay; the count excludes UI-side preparation of the incoming settings vectors. Reproduce with `cargo test --release --locked --offline -p guitar_desktop --test pedal_palette -- --nocapture` (`$OUT/allocation-reset.log`).
 
 ### Real-time budget
 
@@ -61,7 +61,19 @@ The four-pedal chain used about **0.60%** of either period on this host. Raw mea
 
 ## Evidence / resume
 
-The release DSP tests, generator parity, reset/allocation checks and 24 filtered audio/UI integration tests passed. The offscreen build and visual inspection are complete; WAVs and the full workspace suite are next. No Android APK or physical interface has been tested.
+The **full Linux release workspace suite passed: 456 passed, 0 failed, 15 ignored** (`$OUT/full-tests.log`; 452 core, one factory-generator parity, two desktop integration, one dry-fixture test). Tests ran with `RUST_TEST_THREADS=4` and disposable directories for `XDG_CONFIG_HOME` and `XDG_DATA_HOME`. The focused run of audio/UI integration checks also passed (`$OUT/integration-hooks.log`). No physical audio interface or Android device was tested.
+
+Listening files: `$OUT/plucks/` contains mono 48 kHz, 16-bit WAVs, 240,000 frames (5 s) each. The fixture is a fixed-seed plucked E3 at velocities 0.30 and 0.90 followed by E4 at 0.80. The first three seconds of DI were scaled to 0.5 FS peak, then two seconds of exact silence were appended. Each fresh board processed an identical copy in 128-frame blocks; no wet file was normalized. A second render into a temporary directory was byte-identical for all five files; a rerun into the existing directory exited nonzero without changing any hashes (`$OUT/wav-validation.log`).
+
+| WAV | RMS, whole file (FS) | Peak (FS) | RMS over final 2 s (FS) |
+| --- | ---: | ---: | ---: |
+| `dry.wav` | 0.056829 | 0.500000 | 0 |
+| `fuzz.wav` | 0.115161 | 0.340881 | 0 |
+| `envelope_filter.wav` | 0.019037 | 0.143707 | 0 |
+| `harmonic_tremolo.wav` | 0.037002 | 0.388947 | 0 |
+| `tape_echo.wav` | 0.044256 | 0.330933 | 0.001900 |
+
+The filter is intentionally a bandpass, so its wet signal can be substantially quieter than dry; reduce Mix to keep more guitar body. Tape Echo's tail peaked at 0.011841 FS during the silent-input section. Raw levels: `$OUT/plucks.log`.
 
 Visual proof: `$OUT/boards/{en,pt}/{Velvet Fuzz,Touch Funk,Tidal Tremolo}/{wide,phone}_{dark,light}.png`, 24 original PNGs. The three boards were restored through the app's normal factory-preset loading path, at 1280 × 820 and 390 × 844. In the four inspected overview sheets (`$OUT/board-overviews/`), the desktop cards show their knobs in rows, phone cards stack, all pedal and knob names fit, and both footswitches are visible on every board. The family stripe/knob colors follow the chosen theme; the surrounding UI switches language and gear labels remain English.
 
