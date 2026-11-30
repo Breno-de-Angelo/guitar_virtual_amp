@@ -224,13 +224,38 @@ pub(super) fn shots(dir: &Path, scratch: &Path) {
             output.render(128);
             h.run_steps(3);
             h.get_by_label(tr("Armed · next bar", "Pronto · próximo compasso"));
-            h.get_by_label(tr("Cancel arm", "Cancelar espera"));
+            let cancel = h.get_by_label(tr("Cancel arm", "Cancelar espera")).rect();
+            assert!(
+                cancel.left() >= 0.0
+                    && cancel.right() <= size.x
+                    && cancel.top() >= 0.0
+                    && cancel.bottom() <= size.y,
+                "cannot cancel the queued punch in this viewport: {cancel:?}"
+            );
             save(
                 &mut h,
                 dir,
                 &format!("looper_armed_{theme_slug}_{size_slug}"),
             );
-            output.render(96_000 - 12_345 - 128);
+            if theme_slug == "dark" {
+                // Both input routes cancel: footswitch/keyboard on desktop,
+                // the visible touch button on the phone. A cancelled arm
+                // must not start on the still-upcoming downbeat.
+                if size_slug == "wide" {
+                    h.key_press(egui::Key::L);
+                } else {
+                    h.get_by_label(tr("Cancel arm", "Cancelar espera")).click();
+                }
+                h.run_steps(2);
+                output.render(1);
+                h.run_steps(2);
+                h.get_by_label(tr("Empty", "Vazio"));
+                h.get_by_label(tr("Arm loop", "Armar loop")).click();
+                h.run_steps(2);
+                output.render(96_000 - 12_345 - 129);
+            } else {
+                output.render(96_000 - 12_345 - 128);
+            }
             play(&mut output, &input, 96_000, 110.0);
             h.run_steps(2);
             h.get_by_label(tr("Playing", "Tocando"));
