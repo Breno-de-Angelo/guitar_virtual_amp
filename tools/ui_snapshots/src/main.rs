@@ -483,6 +483,26 @@ fn main() {
         std::env::set_var("XDG_DATA_HOME", scratch.join("data"));
     }
 
+    if filter == "matrix" {
+        // The everyday QA set: identical page states across both themes,
+        // at both supported layouts. Language still comes from GVA_SNAPSHOT_LANG.
+        for page in Page::ALL {
+            for (theme, color) in [(ThemePref::Dark, "dark"), (ThemePref::Light, "light")] {
+                for (size, layout) in [(WIDE, "desktop"), (PHONE, "phone")] {
+                    let mut settings = AppSettings::default();
+                    settings.ui.theme = theme;
+                    if page == Page::Pedalboard {
+                        settings.last_preset = Some(PresetRef::Factory("Blues Crunch".into()));
+                    }
+                    let (mut harness, _tx) = harness(settings, size, Some(page));
+                    harness.run_steps(6);
+                    save(&mut harness, &dir, &format!("{}_{}_{}", page.key().to_lowercase(), color, layout));
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&scratch);
+        return;
+    }
     if filter == "site" {
         site_shots(&dir, &scratch);
         let _ = std::fs::remove_dir_all(&scratch);
