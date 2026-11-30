@@ -12,6 +12,14 @@ Read-only inventory: the nine original modern tabs under `~/gva_real/tabs` are G
 
 Implemented in-memory ZIP/BCFS/BCFZ extraction, GP6 opening rail and GP7/8 `Path;Name;Role` resolution, per-track mapped slots with bounded/defaulted knobs, and an audit record for bypass and unsupported effects. The importer now unpacks once, feeding both the existing note reader and the RSE reader; the selected sound's MIDI program is available to the fallback. The new direct `quick-xml` 0.42.0 and `zip` 9.8.2 references use existing locked versions. Synthetic fixture, mapping, embedded asset, truncation and offline-render tests are in place. Workspace verification is queued, not yet claimed.
 
+## Tabs integration (18:28 BRT)
+
+The Tabs tone row now keeps matching song/artist presets first, offers the file board as an explicit alternative, and only offers the GM guess when neither is usable. “Rig details” is tappable: it reports the sound, original slot names, mapped pedals, bypass and skips, also when the whole rig falls back. Applying affects the live guitar only. It uses normal pedalboard undo, detaches the previous preset, and prefills Save As with song, artist and track; nothing is automatically written as a user preset. Added an original one-bar GPIF fixture and a `file_tone` interaction in `tools/ui_snapshots` for both themes/sizes and languages.
+
+Independent XML census of the GP6 originals (first rail of first variation only) found 115 named slots, 114 enabled; expect 44 nonempty boards. With mappings fixed, also identified a separate GP8.1.1 set (`~/.cache/gva_test/egset12`, 12 files) for validation; do not use its unseen IDs to improve reported coverage. Runtime counts/results still pending.
+
+Environment: the stable rustup proxy updated from 1.100.0 to 1.100.1 during an isolated parser check. No project data was uploaded. To reuse 1.100.0 artifacts without changing the shared default, the matching toolchain was installed under `~/gva_agents/rse-out/rustup`; Cargo dependency resolution is offline and all heavy commands use the supplied wrapper.
+
 ## Planned verification
 
 Generated GP6/7/8 fixtures, normalized knob and bypass tests, actual board application and fallback, real-file coverage counted through the Rust importer, offline synthetic audio, and bilingual offscreen UI checks. Final results, commands, limits and proposed release copy below when verified.

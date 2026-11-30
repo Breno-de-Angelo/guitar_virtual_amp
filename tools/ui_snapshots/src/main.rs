@@ -11,6 +11,8 @@
 //! `XDG_CONFIG_HOME`/`XDG_DATA_HOME` point at a scratch folder so it never
 //! reads or writes your real settings and presets.
 
+mod file_tone;
+
 use std::path::{Path, PathBuf};
 
 use eframe::egui;
@@ -483,6 +485,11 @@ fn main() {
         std::env::set_var("XDG_DATA_HOME", scratch.join("data"));
     }
 
+    if filter == "file_tone" {
+        file_tone::shots(&dir, &scratch);
+        let _ = std::fs::remove_dir_all(&scratch);
+        return;
+    }
     if filter == "site" {
         site_shots(&dir, &scratch);
         let _ = std::fs::remove_dir_all(&scratch);

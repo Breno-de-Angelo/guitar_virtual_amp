@@ -1,10 +1,8 @@
 //! Tone suggestions for a tab track.
 //!
-//! There's no data source for "the guitar settings used on this recording":
-//! Spotify gives no audio to analyse (and its policy forbids analysing it),
-//! and Guitar Pro files only say which instrument sound a track uses. So the
-//! suggestion is a starting point, from two sources:
+//! A starting point for the player's live rig, not the recording's exact tone:
 //! - user presets whose `song`/`artist` metadata names the song;
+//! - the track's opening amp/effects from a GPIF file (`super::rse`);
 //! - a factory preset picked from the track's instrument (General MIDI
 //!   program), name ("Lead", "Clean", "Distortion"...), tuning and how much
 //!   of it is palm-muted.
@@ -46,7 +44,7 @@ fn palm_mute_ratio(track: &ScoreTrack) -> f64 {
 /// guitar (drums, bass, keys...).
 pub fn guess_tone(track: &ScoreTrack) -> Option<ToneGuess> {
     let guitar_program = (24..=31).contains(&track.program);
-    if track.percussion || !guitar_program {
+    if track.percussion || !guitar_program || track.file_tone.as_ref().is_some_and(|rig| rig.has_active_pedals()) {
         return None;
     }
     let name = track.name.to_lowercase();

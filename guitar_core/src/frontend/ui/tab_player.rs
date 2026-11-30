@@ -12,6 +12,9 @@
 //! The "Timbre" row suggests a pedal chain for the selected track (see
 //! `shared::tab::tone`); applying it is returned to the app from [`TabPlayerPanel::ui`].
 
+mod file_tone;
+pub use file_tone::TabToneChoice;
+
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -34,8 +37,6 @@ use crate::frontend::ui::transcribe::TranscribePanel;
 use crate::shared::config::GLOBAL_CONFIG;
 use crate::shared::i18n::tr;
 use crate::trf;
-use crate::shared::factory_presets::factory_presets;
-use crate::shared::pedals::PedalInstance;
 use crate::shared::preset::{self, Preset};
 use crate::shared::settings::{save_settings, AppSettings, PracticePrefs, PresetRef, StaffView, TabSyncSettings};
 use crate::shared::tab::tone::{guess_tone, preset_fits_song, preset_fits_track};
@@ -1083,8 +1084,8 @@ impl TabPlayerPanel {
     }
 
     /// Draws the page. Returns a pedal chain to load when the user applies
-    /// a tone suggestion.
-    pub fn ui(&mut self, ui: &mut Ui, settings: &mut AppSettings) -> Option<(Vec<PedalInstance>, PresetRef)> {
+    /// a tone suggestion. A file rig is applied directly, not looked up as a preset.
+    pub fn ui(&mut self, ui: &mut Ui, settings: &mut AppSettings) -> Option<TabToneChoice> {
         self.poll_background(settings);
         self.handle_dropped_files(ui.ctx());
         self.keep_looking_for_soundfont(ui.ctx());
@@ -1199,7 +1200,7 @@ impl TabPlayerPanel {
 
     /// One wrapped row of small items under the header: the last message,
     /// tone suggestions and the track's tuning. Returns a tone to apply.
-    fn info_row(&mut self, ui: &mut Ui) -> Option<(Vec<PedalInstance>, PresetRef)> {
+    fn info_row(&mut self, ui: &mut Ui) -> Option<TabToneChoice> {
         if self.message.is_none() && self.tab.is_none() {
             return None;
         }
@@ -1232,21 +1233,21 @@ impl TabPlayerPanel {
     }
 
     /// Tone suggestions for the selected track, as chips in the info row.
-    fn tone_chips(&mut self, ui: &mut Ui, items: &mut usize) -> Option<(Vec<PedalInstance>, PresetRef)> {
+    fn tone_chips(&mut self, ui: &mut Ui, items: &mut usize) -> Option<TabToneChoice> {
         // `guess_tone` reads every note of the track: once per track.
         if self.tone_guess.as_ref().is_none_or(|(t, _)| *t != self.selected_track) {
             let guess = self.tab.as_ref().and_then(|tab| tab.score.tracks.get(self.selected_track)).and_then(guess_tone);
             self.tone_guess = Some((self.selected_track, guess));
         }
-        let guess = self.tone_guess.as_ref().and_then(|(_, g)| g.clone());
+        let guess = self.tone_guess.as_ref().and_then(|(_, g)| g.as_ref());
         let tab = self.tab.as_ref()?;
-        let track = tab.score.tracks.get(self.selected_track);
-        let track_name = track.map(|t| t.name.as_str()).unwrap_or_default();
+        let track = tab.score.tracks.get(self.selected_track)?;
+        let track_name = track.name.as_str();
         // The user's own presets first, then the estimated tones.
         let mut presets: Vec<&(Preset, PathBuf)> =
             self.song_presets.iter().filter(|(p, _)| preset_fits_track(p, track_name)).collect();
         presets.sort_by_key(|(p, _)| p.is_estimated());
-        if guess.is_none() && presets.is_empty() {
+        if guess.is_none() && presets.is_empty() && track.file_tone.is_none() {
             return None;
         }
         if *items > 0 {
@@ -1261,6 +1262,9 @@ impl TabPlayerPanel {
             "A starting point for the tone. There's no way to copy the recording's exact tone.",
             "Ponto de partida para o timbre. Não há como copiar o timbre exato da gravação.",
         ));
+        // The file's rig is an explicit alternative to a saved song preset.
+        // Don't offer a GM guess over either source.
+        let show_gm = presets.is_empty();
         for (preset, path) in presets {
             let estimated = preset.is_estimated();
             let (label, hover) = if estimated {
@@ -1275,19 +1279,17 @@ impl TabPlayerPanel {
                 (format!("⭐ {}", preset.name), tr("Your preset saved for this song/artist", "Seu preset salvo para esta música/artista"))
             };
             if chip(ui, label).on_hover_text(hover).clicked() {
-                chosen = Some((preset.pedals.clone(), PresetRef::User(path.clone())));
+                chosen = Some(TabToneChoice::Preset(PresetRef::User(path.clone())));
             }
         }
-        if let Some(guess) = &guess {
+        if let Some(guess) = guess.filter(|_| show_gm) {
             let response = chip(ui, trf!("Apply \"{}\" (factory)", "Aplicar \"{}\" (fábrica)", guess.factory_preset))
                 .on_hover_text(trf!("{}. A factory preset: save your edits as a preset of yours.", "{}. Um preset de fábrica: salve suas mudanças como um preset seu.", guess.reason));
-            if response.clicked()
-                && let Some(preset) = factory_presets().into_iter().find(|p| p.name == guess.factory_preset)
-            {
-                chosen = Some((preset.pedals, PresetRef::Factory(preset.name)));
+            if response.clicked() {
+                chosen = Some(TabToneChoice::Preset(PresetRef::Factory(guess.factory_preset.into())));
             }
         }
-        chosen
+        file_tone::chips(ui, &tab.score, track).or(chosen)
     }
 
     /// The selected track's tuning, with a shortcut to the tuner.

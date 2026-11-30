@@ -42,6 +42,10 @@ fn rse_gp8_score_keeps_sound_notes_and_backing_on_their_tracks() {
         [0, 3, 5, 7]
     );
     assert_eq!(t.program, 29);
+    assert!(
+        crate::shared::tab::tone::guess_tone(t).is_none(),
+        "active file rig wins over GM"
+    );
     let tone = t.file_tone.as_ref().unwrap();
     assert_eq!(tone.sound, "Stage amp");
     assert_eq!(tone.slots.len(), 5);
@@ -68,6 +72,12 @@ fn rse_gp8_score_keeps_sound_notes_and_backing_on_their_tracks() {
         })
     ));
     assert_eq!(score.tracks[1].program, 27);
+    assert_eq!(
+        crate::shared::tab::tone::guess_tone(&score.tracks[1])
+            .unwrap()
+            .factory_preset,
+        "Pop Clean"
+    );
     assert!(
         score.tracks[1]
             .file_tone

@@ -4973,6 +4973,7 @@ dependencies = [
  "eframe",
  "egui_kittest",
  "guitar_core",
+ "zip",
 ]
 
 [[package]]
