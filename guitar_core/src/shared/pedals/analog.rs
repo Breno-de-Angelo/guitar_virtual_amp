@@ -1,5 +1,43 @@
 use serde::{Deserialize, Serialize};
 
+#[derive(Copy, Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FuzzParams {
+    pub sustain: f32,
+    pub bias: f32,
+    pub tone: f32,
+    pub level: f32,
+}
+
+impl Default for FuzzParams {
+    fn default() -> Self {
+        Self {
+            sustain: 0.62,
+            bias: 0.0,
+            tone: 0.45,
+            level: 0.52,
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HarmonicTremoloParams {
+    pub rate_hz: f32,
+    pub depth: f32,
+    pub crossover_hz: f32,
+}
+
+impl Default for HarmonicTremoloParams {
+    fn default() -> Self {
+        Self {
+            rate_hz: 3.2,
+            depth: 0.72,
+            crossover_hz: 650.0,
+        }
+    }
+}
+
 /// Touch sensitivity and center frequency of the wah when no note is sounding.
 #[derive(Copy, Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -43,5 +81,40 @@ impl Default for TapeEchoParams {
             drive: 0.4,
             mix: 0.32,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::shared::pedals::{PedalDescription as D, PedalInstance};
+
+    #[test]
+    fn partial_palette_presets_load_defaults_and_round_trip_bypass() {
+        let json = r#"[{"Fuzz":{"bias":-0.3},"enabled":false},{"EnvelopeFilter":{}},{"HarmonicTremolo":{"depth":0.1}},{"TapeEcho":{"time_ms":432.0}}]"#;
+        let loaded: Vec<PedalInstance> = serde_json::from_str(json).unwrap();
+        let mut expected = [
+            D::Fuzz(FuzzParams {
+                bias: -0.3,
+                ..Default::default()
+            }),
+            D::EnvelopeFilter(Default::default()),
+            D::HarmonicTremolo(HarmonicTremoloParams {
+                depth: 0.1,
+                ..Default::default()
+            }),
+            D::TapeEcho(TapeEchoParams {
+                time_ms: 432.0,
+                ..Default::default()
+            }),
+        ]
+        .map(PedalInstance::new);
+        expected[0].enabled = false;
+        assert_eq!(loaded, expected);
+        let saved = serde_json::to_string(&loaded).unwrap();
+        assert_eq!(
+            serde_json::from_str::<Vec<PedalInstance>>(&saved).unwrap(),
+            loaded
+        );
     }
 }

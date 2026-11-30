@@ -1,5 +1,37 @@
 use super::{Color32, K, Ui, knobs};
-use crate::shared::pedals::{EnvelopeFilterParams, TapeEchoParams};
+use crate::shared::pedals::{
+    EnvelopeFilterParams, FuzzParams, HarmonicTremoloParams, TapeEchoParams,
+};
+
+pub(super) fn fuzz(ui: &mut Ui, p: &mut FuzzParams, color: Color32) -> bool {
+    let d = FuzzParams::default();
+    let k = K { color };
+    knobs(ui, |ui| {
+        let mut c = k.unit(ui, &mut p.sustain, "Sustain", d.sustain);
+        c |= k.lin(ui, &mut p.bias, -1.0..=1.0, "Bias", d.bias);
+        c |= k.unit(ui, &mut p.tone, "Tone", d.tone);
+        c |= k.unit(ui, &mut p.level, "Level", d.level);
+        c
+    })
+}
+
+pub(super) fn harmonic_tremolo(ui: &mut Ui, p: &mut HarmonicTremoloParams, color: Color32) -> bool {
+    let d = HarmonicTremoloParams::default();
+    let k = K { color };
+    knobs(ui, |ui| {
+        let mut c = k.log(ui, &mut p.rate_hz, 0.2..=12.0, "Rate", " Hz", d.rate_hz);
+        c |= k.unit(ui, &mut p.depth, "Depth", d.depth);
+        c |= k.log(
+            ui,
+            &mut p.crossover_hz,
+            150.0..=2400.0,
+            "Split",
+            " Hz",
+            d.crossover_hz,
+        );
+        c
+    })
+}
 
 pub(super) fn envelope_filter(ui: &mut Ui, p: &mut EnvelopeFilterParams, color: Color32) -> bool {
     let d = EnvelopeFilterParams::default();

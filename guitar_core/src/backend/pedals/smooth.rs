@@ -48,7 +48,7 @@ impl<const N: usize> Smooth<N> {
 
 pub(super) fn bounded(value: f32, lo: f32, hi: f32, default: f32) -> f32 {
     if value.is_finite() {
-        value.clamp(lo, hi)
+        zap(value).clamp(lo, hi)
     } else {
         default
     }

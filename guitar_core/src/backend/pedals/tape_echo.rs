@@ -107,10 +107,8 @@ impl TapeEcho {
 
 impl Pedal for TapeEcho {
     fn apply_effect(&mut self, input: i16) -> i16 {
-        let dry = f32::from(input) / 32768.0;
-        let output = self.process(dry);
-        // Keep recording when dry, without requantizing an unchanged sample.
-        if output == dry { input } else { pcm(output) }
+        // Keep recording even when the mix is dry.
+        pcm(self.process(f32::from(input) / 32768.0))
     }
 
     fn update_in_place(&mut self, description: &PedalDescription) -> bool {

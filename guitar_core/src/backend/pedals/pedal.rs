@@ -4,7 +4,7 @@ use crate::{
         distortion::Distortion, eq::EqPedal, flanger::Flanger, looper::Looper, low_pass::LowPass,
         nam::NamPedal, noise_gate::NoiseGate, octaver::Octaver, phaser::Phaser, pitch_shifter::PitchShifter,
         reverb::Reverb, tremolo::Tremolo, wah_wah::WahWah,
-        envelope_filter::EnvelopeFilter, tape_echo::TapeEcho,
+        envelope_filter::EnvelopeFilter, fuzz::Fuzz, harmonic_tremolo::HarmonicTremolo, tape_echo::TapeEcho,
     },
     shared::pedals::{PedalDescription, PedalInstance},
 };
@@ -26,8 +26,7 @@ pub trait Pedal: Send {
     /// preserving internal DSP state (delay lines, loop buffers, LFO phase,
     /// etc.) instead of the caller reconstructing the pedal from scratch.
     /// Returns `true` if applied, `false` to tell the caller to fall back to
-    /// full reconstruction (the default, and today's behavior for every
-    /// pedal except `Looper`).
+    /// full reconstruction (the default).
     ///
     /// This exists because `PedalChain` used to be rebuilt wholesale from
     /// `Vec<PedalInstance>` on *every* chain edit -- including edits to a
@@ -160,6 +159,8 @@ impl PedalChain {
             PedalDescription::Nam(params) => Box::new(NamPedal::new(params)) as Box<dyn Pedal>,
             PedalDescription::EnvelopeFilter(params) => Box::new(EnvelopeFilter::new(params)),
             PedalDescription::TapeEcho(params) => Box::new(TapeEcho::new(params)),
+            PedalDescription::Fuzz(params) => Box::new(Fuzz::new(params)),
+            PedalDescription::HarmonicTremolo(params) => Box::new(HarmonicTremolo::new(params)),
         }
     }
 

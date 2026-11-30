@@ -20,3 +20,5 @@ mod wah_wah;
 mod envelope_filter;
 mod smooth;
 mod tape_echo;
+mod fuzz;
+mod harmonic_tremolo;

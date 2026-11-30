@@ -66,10 +66,8 @@ impl EnvelopeFilter {
 
 impl Pedal for EnvelopeFilter {
     fn apply_effect(&mut self, input: i16) -> i16 {
-        let dry = f32::from(input) / 32768.0;
-        let out = self.process_f32(dry);
-        // Keep tracking while dry, but don't requantize an unchanged sample.
-        if out == dry { input } else { pcm(out) }
+        // Division and rescaling by 32768 are exact for every dry i16.
+        pcm(self.process_f32(f32::from(input) / 32768.0))
     }
 
     fn update_in_place(&mut self, description: &PedalDescription) -> bool {
