@@ -200,9 +200,18 @@ pub(super) fn drum_feedback(ui: &mut Ui, session: &mut PracticeSession, player: 
     }
     ui.small(tr("Recent hits in ms: − early, + late. One tap plays all kit lanes at that instant.",
                 "Últimas batidas em ms: − antes, + depois. Uma batida vale para todas as peças naquele instante."));
+    // The light theme's green is suitable for indicators, not small text on
+    // the near-white card. Signed numbers and an explicit Miss carry meaning.
+    let hit_ink = if palette.dark {
+        palette.ok
+    } else {
+        palette.text
+    };
     let columns = if ui.available_width() < 460.0 { 4 } else { 8 };
     let hits: Vec<_> = session.drum_results().rev().take(columns).collect();
     egui::Grid::new("practice_kit_lanes")
+        // These are labels, not touch targets. Keep the real tap button large.
+        .min_row_height(ui.text_style_height(&egui::TextStyle::Body) + 2.0)
         .spacing([6.0, 1.0])
         .min_col_width(20.0)
         .show(ui, |ui| {
@@ -217,7 +226,7 @@ pub(super) fn drum_feedback(ui: &mut Ui, session: &mut PracticeSession, player: 
                         continue;
                     }
                     let (label, color) = match hit.delta_ms {
-                        Some(ms) => (format!("{:+}", ms.round() as i32), palette.ok),
+                        Some(ms) => (format!("{:+}", ms.round() as i32), hit_ink),
                         None => (tr("Miss", "Erro").into(), palette.danger),
                     };
                     ui.label(RichText::new(label).monospace().color(color))

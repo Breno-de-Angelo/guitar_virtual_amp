@@ -1659,7 +1659,7 @@ impl TabPlayerPanel {
             if session.beat_count() == 0 {
                 let drums_off = !self.practice_prefs.input.drum_hits && self.tab.as_ref()
                     .and_then(|t| t.score.tracks.get(self.selected_track)).is_some_and(|t| t.percussion);
-                ui.colored_label(palette.warn, if drums_off {
+                ui.colored_label(if palette.dark { palette.warn } else { palette.accent }, if drums_off {
                     tr("Turn on drum judging to practice this part.", "Ative a avaliação de batidas para praticar esta faixa.")
                 } else {
                     tr("This track has no attacks to check.", "Esta faixa não tem ataques para conferir.")

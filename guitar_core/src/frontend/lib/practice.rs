@@ -370,10 +370,12 @@ impl PracticeSession {
         self.stats
     }
 
-    /// `bar -> (notes hit, notes judged)` from the latest marks.
+    /// `bar -> (targets hit, targets judged)` from the latest marks. Drum
+    /// chords are one target, though every score note has its own mark.
     pub fn bar_results(&self) -> std::collections::BTreeMap<usize, (u32, u32)> {
         let mut results = std::collections::BTreeMap::new();
         for (key, &hit) in &self.marks {
+            if self.drums.as_ref().is_some_and(|d| !d.group_keys.contains(key)) { continue; }
             let entry = results.entry(key.bar).or_insert((0, 0));
             entry.0 += u32::from(hit);
             entry.1 += 1;

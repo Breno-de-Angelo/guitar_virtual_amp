@@ -114,6 +114,12 @@ impl PracticeSession {
                 state.lanes.push(lane);
             }
         }
+        state.group_keys.extend(
+            session
+                .beats
+                .iter()
+                .filter_map(|b| b.notes.first().map(|n| n.0)),
+        );
         state.lanes.sort_unstable();
         session.drums = Some(Box::new(state));
         session
@@ -251,6 +257,8 @@ struct Target {
 }
 
 pub(super) struct DrumState {
+    /// One representative mark per onset, also across voices and repeats.
+    pub(super) group_keys: std::collections::HashSet<NoteKey>,
     lanes: Vec<DrumLane>,
     detector: Detector,
     speed: f64,
@@ -272,6 +280,7 @@ pub(super) struct DrumState {
 impl DrumState {
     fn new(rate: f64) -> Self {
         Self {
+            group_keys: Default::default(),
             lanes: Vec::new(),
             detector: Detector::new(rate),
             speed: 1.0,
@@ -601,7 +610,14 @@ mod tests {
         assert_eq!(r[1].lanes, [Snare]);
         assert_eq!(r[1].delta_ms, None);
         assert!(first.iter().all(|(key, _)| s.marks()[key]));
-        assert_eq!(s.bar_results()[&0], (5, 6));
+        assert_eq!((s.stats().notes_hit, s.stats().notes_judged), (5, 6));
+        assert_eq!(
+            s.bar_results()[&0],
+            (1, 2),
+            "loop/trainer accuracy uses one vote per attack"
+        );
+        s.clear_marks_in(0..=0);
+        assert!(s.bar_results().is_empty());
         track.percussion = false;
         assert!(expected_hits(&track, &timeline).is_empty());
     }
