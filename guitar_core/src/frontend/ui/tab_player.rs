@@ -90,9 +90,20 @@ pub(crate) fn spawn<T: Send + 'static>(job: impl FnOnce() -> Result<T, String> +
 }
 
 pub(crate) fn poll<T>(pending: &mut Pending<T>) -> Option<Result<T, String>> {
-    let result = pending.as_ref()?.try_recv().ok()?;
+    let result = received(pending.as_ref()?)?;
     *pending = None;
     Some(result)
+}
+
+fn received<T>(rx: &Receiver<Result<T, String>>) -> Option<Result<T, String>> {
+    match rx.try_recv() {
+        Ok(result) => Some(result),
+        Err(crossbeam::channel::TryRecvError::Empty) => None,
+        Err(crossbeam::channel::TryRecvError::Disconnected) => Some(Err(tr(
+            "File loading stopped unexpectedly. Try opening it again.",
+            "O carregamento do arquivo parou inesperadamente. Tente abri-lo de novo.",
+        ).into())),
+    }
 }
 
 fn format_time(secs: f64) -> String {
@@ -803,13 +814,13 @@ impl TabPlayerPanel {
 
     fn poll_track_jobs(&mut self) {
         let mut finished = Vec::new();
-        self.loading_track_audio.retain(|(i, rx)| match rx.try_recv() {
-            Ok(result) => {
+        self.loading_track_audio.retain(|(i, rx)| {
+            if let Some(result) = received(rx) {
                 finished.push((*i, result));
                 false
+            } else {
+                true
             }
-            Err(crossbeam::channel::TryRecvError::Empty) => true,
-            Err(_) => false,
         });
         for (i, result) in finished {
             match result {
@@ -974,11 +985,7 @@ impl TabPlayerPanel {
             self.song_presets = found;
         }
         let Some((source, rx)) = &self.loading_backing else { return };
-        let result = match rx.try_recv() {
-            Ok(result) => result,
-            Err(crossbeam::channel::TryRecvError::Empty) => return,
-            Err(_) => Err(tr("Audio decoding stopped.", "A decodificação do áudio parou.").into()),
-        };
+        let Some(result) = received(rx) else { return };
         let source = source.clone();
         self.loading_backing = None;
         match result {
@@ -2356,6 +2363,24 @@ mod tests {
     fn loaded_tab(path: &str, score: Score) -> LoadedTab {
         let timeline = Arc::new(Timeline::build(&score));
         LoadedTab { path: path.into(), score: Arc::new(score), timeline }
+    }
+
+    #[test]
+    fn disconnected_loaders_release_the_spinner_and_failed_stems_revert_to_synth() {
+        let (tx, rx) = bounded::<Result<u8, String>>(1);
+        let mut pending = Some(rx);
+        assert!(poll(&mut pending).is_none() && pending.is_some());
+        drop(tx);
+        assert!(matches!(poll(&mut pending), Some(Err(_))) && pending.is_none());
+
+        let mut panel = TabPlayerPanel::new(SongPlayer::new(), &AppSettings::default());
+        let (tx, rx) = bounded(1);
+        panel.use_track_audio = vec![true];
+        panel.loading_track_audio.push((0, rx));
+        drop(tx);
+        panel.poll_track_jobs();
+        assert!(panel.loading_track_audio.is_empty() && !panel.use_track_audio[0]);
+        assert!(panel.message.is_some_and(|(_, error, _)| error));
     }
 
     #[test]
