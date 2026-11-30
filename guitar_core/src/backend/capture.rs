@@ -753,7 +753,10 @@ fn build_output_stream(
             |err| eprintln!("Erro no output stream (F32): {}", err),
             None,
         )?,
-        _ => return Err(crate::shared::i18n::tr("Output sample format not supported by CPAL", "Formato de amostra de saída não suportado pelo CPAL").into()),
+        other => return Err(crate::trf!(
+            "Unsupported output format {other:?}: playback requires I16 or F32.",
+            "Formato de saída não suportado: {other:?}. A reprodução requer I16 ou F32."
+        ).into()),
     };
 
     Ok((stream, effective_frames))
@@ -920,17 +923,121 @@ pub fn switch_input_device(
     Ok(stream)
 }
 
+/// Selects a configuration at exactly `target_sample_rate` for the mono engine.
+/// The DSP consumes one input frame per output frame; it does not resample.
 pub fn find_best_config(
     device: &cpal::Device,
-    _target_sample_rate: u32,
+    target_sample_rate: u32,
     is_input: bool,
 ) -> Result<cpal::SupportedStreamConfig, Box<dyn std::error::Error>> {
-    let default_config = if is_input {
-        device.default_input_config()?
-    } else {
-        device.default_output_config()?
-    };
-    Ok(default_config)
+    let path = if is_input { StreamPath::MonoInput } else { StreamPath::Output(1) };
+    path.find_config(device, target_sample_rate)
+}
+
+#[derive(Clone, Copy)]
+enum StreamPath {
+    MonoInput,
+    MultiInput(usize),
+    Output(usize),
+}
+
+impl StreamPath {
+    fn min_channels(self) -> usize {
+        match self {
+            Self::MonoInput => 1,
+            Self::MultiInput(n) | Self::Output(n) => n,
+        }
+    }
+
+    fn supports(self, config: &cpal::SupportedStreamConfig) -> bool {
+        use cpal::SampleFormat as F;
+        if usize::from(config.channels()) < self.min_channels() {
+            return false;
+        }
+        match config.sample_format() {
+            F::F32 | F::I16 => true,
+            // Only mono capture has build_converted_input_stream's PCM converters.
+            F::I8 | F::I24 | F::I32 | F::I64 | F::U8 | F::U16 | F::U24 | F::U32 | F::U64 | F::F64 => {
+                matches!(self, Self::MonoInput)
+            }
+            _ => false,
+        }
+    }
+
+    fn find_config(
+        self,
+        device: &cpal::Device,
+        rate: u32,
+    ) -> Result<cpal::SupportedStreamConfig, Box<dyn std::error::Error>> {
+        // A host may supply a usable default without enumerating ranges, or vice versa.
+        match self {
+            Self::Output(_) => {
+                let default = device.default_output_config().ok();
+                self.select_config(device, rate, default, || device.supported_output_configs())
+            }
+            Self::MonoInput | Self::MultiInput(_) => {
+                let default = device.default_input_config().ok();
+                self.select_config(device, rate, default, || device.supported_input_configs())
+            }
+        }
+    }
+
+    fn select_config<R>(
+        self,
+        device: impl std::fmt::Display,
+        rate: u32,
+        default: Option<cpal::SupportedStreamConfig>,
+        supported_ranges: impl FnOnce() -> Result<R, cpal::Error>,
+    ) -> Result<cpal::SupportedStreamConfig, Box<dyn std::error::Error>>
+    where
+        R: IntoIterator<Item = cpal::SupportedStreamConfigRange>,
+    {
+        use crate::shared::i18n::tr;
+        let default_channels = default.as_ref().map(|c| c.channels());
+        let default_format = default.as_ref().map(|c| c.sample_format());
+        if let Some(config) = default.filter(|c| c.sample_rate() == rate && self.supports(c)) {
+            return Ok(config);
+        }
+
+        let direction = match self {
+            Self::Output(_) => tr("output", "saída"),
+            _ => tr("input", "entrada"),
+        };
+        let ranges = supported_ranges().map_err(|err| crate::trf!(
+            "Could not query {direction} configurations for '{device}' at the required {rate} Hz: {err}",
+            "Não foi possível consultar as configurações de {direction} de '{device}' para a taxa necessária de {rate} Hz: {err}"
+        ))?;
+        ranges.into_iter()
+            .filter_map(|range| range.try_with_sample_rate(rate))
+            .filter(|config| self.supports(config))
+            // Prefer the default channel layout, then its format. Break ties by direct
+            // callback format, fewer channels, then the host's enumeration order.
+            .min_by_key(|config| {
+                let format = config.sample_format();
+                let format_rank = match format {
+                    cpal::SampleFormat::F32 => 0,
+                    cpal::SampleFormat::I16 => 1,
+                    _ => 2,
+                };
+                (
+                    Some(config.channels()) != default_channels,
+                    Some(format) != default_format,
+                    format_rank,
+                    config.channels(),
+                )
+            })
+            .ok_or_else(|| {
+                let channels = self.min_channels();
+                let formats = match self {
+                    Self::MonoInput => tr("integer PCM or F32/F64", "PCM inteiro ou F32/F64"),
+                    _ => "I16/F32",
+                };
+                crate::trf!(
+                    "No compatible {direction} configuration for '{device}'. Required: {rate} Hz, {formats}, minimum channels: {channels}.",
+                    "Nenhuma configuração de {direction} compatível para '{device}'. Requisitos: {rate} Hz, {formats}, mínimo de canais: {channels}."
+                ).into()
+            })
+    }
 }
 
 /// Additive, opt-in multi-channel variant of [`AudioSetup`]. `start_audio_processing`
@@ -954,8 +1061,8 @@ pub struct MultiChannelAudioSetup {
 /// independent channels instead of always downmixing to a single mono channel.
 /// Each channel is routed through its own `PedalChain` instance (via
 /// `MultiChannelPedalChain`), so channels never share pedal state (delay lines,
-/// filter memory, etc.). Passing `channel_count == 1` reproduces the exact
-/// behavior of the legacy mono path.
+/// filter memory, etc.). Both devices must provide at least the requested number
+/// of channels (minimum one) in I16 or F32 at the engine rate.
 pub fn start_audio_processing_multi(
     audio_tx: Sender<i16>,
     channel_count: usize,
@@ -970,8 +1077,8 @@ pub fn start_audio_processing_multi(
 
     let target_sample_rate = GLOBAL_CONFIG.sample_rate as u32;
 
-    let input_config = find_best_config(&input_device, target_sample_rate, true)?;
-    let output_config = find_best_config(&output_device, target_sample_rate, false)?;
+    let input_config = StreamPath::MultiInput(channel_count).find_config(&input_device, target_sample_rate)?;
+    let output_config = StreamPath::Output(channel_count).find_config(&output_device, target_sample_rate)?;
 
     // Canal para transferir os frames (um i16 por canal capturado) da captura para a reprodução
     let (input_tx, input_rx) = bounded::<Vec<i16>>(4096);
@@ -1011,7 +1118,10 @@ pub fn start_audio_processing_multi(
             |err| eprintln!("Erro no input stream (F32): {}", err),
             None
         )?,
-        _ => return Err(crate::shared::i18n::tr("Input sample format not supported by CPAL", "Formato de amostra de entrada não suportado pelo CPAL").into()),
+        other => return Err(crate::trf!(
+            "Unsupported input format {other:?}: multi-channel capture requires I16 or F32.",
+            "Formato de entrada não suportado: {other:?}. A captura multicanal requer I16 ou F32."
+        ).into()),
     };
 
     input_stream.play()?;
@@ -1118,7 +1228,10 @@ fn build_multi_channel_output_stream(
             |err| eprintln!("Erro no output stream (F32): {}", err),
             None
         )?,
-        _ => return Err(crate::shared::i18n::tr("Output sample format not supported by CPAL", "Formato de amostra de saída não suportado pelo CPAL").into()),
+        other => return Err(crate::trf!(
+            "Unsupported output format {other:?}: playback requires I16 or F32.",
+            "Formato de saída não suportado: {other:?}. A reprodução requer I16 ou F32."
+        ).into()),
     };
 
     Ok(stream)
@@ -1281,6 +1394,88 @@ mod tests {
         assert!((recorded - 0.75).abs() < 1e-3);
         let (_, guitar_only) = mix_frame(half, half, 0.25, 0.0, Some(RecordSource::Guitar));
         assert!((guitar_only - 0.5).abs() < 1e-3);
+    }
+
+    fn config_range(channels: u16, format: cpal::SampleFormat, min: u32, max: u32) -> cpal::SupportedStreamConfigRange {
+        cpal::SupportedStreamConfigRange::new(channels, min, max, cpal::SupportedBufferSize::Range { min: 64, max: 256 }, format)
+    }
+
+    #[test]
+    fn config_keeps_playable_default_without_querying_ranges() {
+        use cpal::SampleFormat as F;
+        for (path, format) in [(StreamPath::MonoInput, F::I24), (StreamPath::MultiInput(2), F::I16), (StreamPath::Output(1), F::I16)] {
+            let default = cpal::SupportedStreamConfig::new(4, 48_000, cpal::SupportedBufferSize::Unknown, format);
+            let config = path.select_config::<Vec<_>>("interface", 48_000, Some(default), || panic!("unexpected range query")).unwrap();
+            assert_eq!((config.channels(), config.sample_rate(), config.sample_format()), (4, 48_000, format));
+            assert_eq!(resolve_stream_config(&config, 512).1, None);
+        }
+    }
+
+    #[test]
+    fn config_preserves_the_default_channel_format_pair_at_the_target_rate() {
+        use cpal::SampleFormat as F;
+        let default = cpal::SupportedStreamConfig::new(2, 44_100, cpal::SupportedBufferSize::Unknown, F::I16);
+        let config = StreamPath::Output(1).select_config("interface", 48_000, Some(default), || Ok([
+            config_range(2, F::F32, 44_100, 96_000),
+            config_range(6, F::I16, 48_000, 96_000),
+            config_range(2, F::I16, 44_100, 48_000), // Target is the inclusive upper bound.
+        ])).unwrap();
+        assert_eq!((config.channels(), config.sample_rate(), config.sample_format()), (2, 48_000, F::I16));
+        assert_eq!(resolve_stream_config(&config, 512).1, Some(256)); // The range's buffer limits, not the default's.
+    }
+
+    #[test]
+    fn config_skips_unplayable_formats_and_insufficient_channels() {
+        use cpal::SampleFormat as F;
+        for (path, channels, format) in [
+            (StreamPath::Output(1), 2, F::I24), // Mono output has no I24 callback.
+            (StreamPath::MultiInput(4), 4, F::I24), // Nor does multi capture.
+            (StreamPath::Output(4), 2, F::F32), // Playable format but too few channels.
+        ] {
+            let default = cpal::SupportedStreamConfig::new(channels, 48_000, cpal::SupportedBufferSize::Unknown, format);
+            let config = path.select_config("interface", 48_000, Some(default), || Ok([
+                config_range(4, F::I24, 48_000, 48_000),
+                config_range(4, F::F32, 44_100, 44_100),
+                config_range(6, F::I16, 48_000, 96_000), // The only playable target-rate pair.
+            ])).unwrap();
+            assert_eq!((config.channels(), config.sample_rate(), config.sample_format()), (6, 48_000, F::I16));
+        }
+    }
+
+    #[test]
+    fn config_without_a_default_uses_the_requested_rate_and_mono_converter() {
+        use cpal::SampleFormat as F;
+        let config = StreamPath::MonoInput.select_config("interface", 96_000, None, || Ok([
+            config_range(2, F::F32, 48_000, 48_000),
+            config_range(0, F::F32, 96_000, 96_000), // Can't deliver even a first channel.
+            config_range(2, F::U24, 48_000, 192_000),
+        ])).unwrap();
+        assert_eq!((config.channels(), config.sample_rate(), config.sample_format()), (2, 96_000, F::U24));
+    }
+
+    #[test]
+    fn config_rejects_a_wrong_rate_instead_of_using_the_nearest_one() {
+        use cpal::SampleFormat as F;
+        for path in [StreamPath::MonoInput, StreamPath::Output(1), StreamPath::MultiInput(2)] {
+            let default = cpal::SupportedStreamConfig::new(2, 44_100, cpal::SupportedBufferSize::Unknown, F::F32);
+            let error = path.select_config("interface", 48_000, Some(default), || Ok([
+                config_range(2, F::F32, 44_100, 44_100),
+                config_range(2, F::I16, 88_200, 96_000),
+            ])).unwrap_err().to_string();
+            assert!(error.contains("interface") && error.contains("48000 Hz"), "{error}");
+        }
+    }
+
+    #[test]
+    fn config_rejects_channels_and_format_that_only_work_in_separate_ranges() {
+        use cpal::SampleFormat as F;
+        for (path, en, pt) in [(StreamPath::MultiInput(4), "input", "entrada"), (StreamPath::Output(4), "output", "saída")] {
+            let ranges = [config_range(4, F::I24, 48_000, 48_000), config_range(2, F::F32, 48_000, 48_000)];
+            let error = path.select_config("fixture", 48_000, None, || Ok(ranges)).unwrap_err().to_string();
+            assert!(error.contains(en) || error.contains(pt), "{error}");
+            assert!(error.contains("fixture") && error.contains("48000 Hz") && error.contains("I16/F32"), "{error}");
+            assert!(error.contains("channels: 4") || error.contains("canais: 4"), "{error}");
+        }
     }
 
     #[test]
