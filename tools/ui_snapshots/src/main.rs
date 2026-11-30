@@ -130,6 +130,15 @@ fn spotify_extras_shots(dir: &Path, scratch: &Path) {
                     harness.query_all_by_label_contains(title).any(|node| viewport.contains(node.rect().center())),
                     "{name}: expected {title:?} in the viewport",
                 );
+                if size == WIDE && matches!(scene, "liked" | "search") {
+                    let xs: Vec<_> = harness.get_all_by_role_and_label(egui::accesskit::Role::Button, tr("Play", "Tocar")).map(|n| n.rect().left()).collect();
+                    assert!(xs.len() >= 2 && xs.iter().all(|x| (x - xs[0]).abs() <= 1.0), "{name}: misaligned Play controls: {xs:?}");
+                }
+                if size == PHONE && matches!(scene, "search" | "lookup") {
+                    let input = if scene == "search" { tr("Find:", "Buscar:") } else { tr("Filter local filenames", "Filtrar nomes de arquivos locais") };
+                    let rect = harness.get_by_label(input).rect();
+                    assert!(rect.height() >= guitar_core::frontend::style::TOUCH_TARGET && viewport.contains_rect(rect), "{name}: input touch bounds {rect:?}");
+                }
                 save(&mut harness, dir, &name);
                 if scene == "lookup" && size == WIDE && theme == ThemePref::Dark {
                     // Persist a manual link in scratch, then explicitly open the playing

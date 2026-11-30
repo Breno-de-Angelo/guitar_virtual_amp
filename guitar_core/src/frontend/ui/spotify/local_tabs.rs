@@ -35,9 +35,9 @@ impl TabLookup {
 }
 
 impl SpotifyPanel {
-    pub(super) fn save_links(&mut self, settings: &AppSettings) {
+    pub(super) fn save_tab_settings(&mut self, settings: &AppSettings) {
         if let Err(e) = crate::shared::settings::try_save_settings(settings) {
-            self.set_message(trf!("Tab link changed for this session, but settings could not be saved: {e}", "A associação mudou nesta sessão, mas não foi possível salvar as configurações: {e}"), true);
+            self.set_message(trf!("Your change applies for this session, but the tab settings could not be saved: {e}", "A alteração vale nesta sessão, mas não foi possível salvar as configurações de tabs: {e}"), true);
         }
     }
 
@@ -179,10 +179,14 @@ impl SpotifyPanel {
             .open(&mut open).collapsible(false).resizable(false)
             .default_width((size.x - 48.0).clamp(120.0, 440.0))
             .show(ctx, |ui| {
+                ui.visuals_mut().weak_text_color = Some(secondary_ink(ui));
                 ui.strong(&lookup.song);
                 ui.label(tr("Choose a Guitar Pro file to remember for this song.", "Escolha um arquivo Guitar Pro para associar a esta música."));
                 let label = ui.label(tr("Filter local filenames", "Filtrar nomes de arquivos locais"));
-                if ui.text_edit_singleline(&mut lookup.filter).labelled_by(label.id).changed() { lookup.refresh(&self.library); }
+                let input = egui::TextEdit::singleline(&mut lookup.filter)
+                    .min_size(egui::vec2(0.0, ui.spacing().interact_size.y))
+                    .vertical_align(egui::Align::Center);
+                if ui.add(input).labelled_by(label.id).changed() { lookup.refresh(&self.library); }
                 egui::ScrollArea::vertical().id_salt("spotify_local_choices").auto_shrink([false, true]).max_height((size.y * 0.35).max(60.0)).show(ui, |ui| {
                     for path in lookup.choices.iter().take(PICKER_LIMIT) {
                         let name = path.file_name().unwrap_or_default().to_string_lossy();
@@ -213,10 +217,10 @@ impl SpotifyPanel {
             });
         if let Some(path) = selected {
             lookup.remember(settings, path);
-            self.save_links(settings);
+            self.save_tab_settings(settings);
         } else if unlink {
             settings.spotify_tab_links.remove(&lookup.track_id);
-            self.save_links(settings);
+            self.save_tab_settings(settings);
         } else if open {
             self.tab_lookup = Some(lookup);
         }

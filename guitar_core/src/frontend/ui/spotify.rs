@@ -39,7 +39,7 @@ use crate::frontend::ui::tone3000::{clear_remote_images, remote_image_in};
 use crate::frontend::ui::transcribe::repository_dir;
 use crate::frontend::ui::transcribe_batch::BatchItem;
 use crate::shared::i18n::tr;
-use crate::shared::settings::{AppSettings, save_settings};
+use crate::shared::settings::AppSettings;
 use crate::shared::tab::library::{LibraryIndex, clean_title, library_cache_path, read_tab_info, scan_library};
 use crate::spotify::types::{User, pick_image};
 use crate::frontend::style::{self, Palette};
@@ -206,6 +206,13 @@ fn link(ui: &mut Ui, text: impl Into<egui::WidgetText>, url: &str) {
             }
         });
     }
+}
+
+fn secondary_ink(ui: &Ui) -> Color32 {
+    // Small antialiased glyphs don't always reach the full ink color;
+    // leave contrast headroom on both the card and the page background.
+    let p = Palette::of(ui.ctx());
+    p.text_dim.lerp_to_gamma(p.text, 0.2)
 }
 
 fn spotify_ink(ui: &Ui) -> Color32 {
@@ -750,6 +757,9 @@ impl SpotifyPanel {
         let viewport_height = ui.available_height();
         let action = egui::ScrollArea::vertical().id_salt("spotify_page").auto_shrink([false, false]).show(ui, |ui| {
             ui.set_width(ui.available_width());
+            // egui's default weak-text alpha makes small provider metadata
+            // hard to read on either theme. Use the app's secondary ink.
+            ui.visuals_mut().weak_text_color = Some(secondary_ink(ui));
             self.page_contents(ui, settings, viewport_height)
         }).inner;
         self.tab_lookup_window(ui.ctx(), settings);
@@ -809,7 +819,7 @@ impl SpotifyPanel {
         if ui.available_width() < style::NARROW_WIDTH {
             self.source_picker(ui);
             ui.allocate_ui(egui::vec2(ui.available_width(), available), |ui| {
-                if let Some(a) = self.tracks_ui(ui, settings) { action = Some(a); }
+                if let Some(a) = self.tracks_ui(ui, settings, true) { action = Some(a); }
             });
         } else {
             ui.horizontal_top(|ui| {
@@ -817,7 +827,7 @@ impl SpotifyPanel {
                 ui.allocate_ui_with_layout(egui::vec2(list_width, available), egui::Layout::top_down(egui::Align::Min), |ui| self.playlists_ui(ui));
                 ui.separator();
                 ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), available), egui::Layout::top_down(egui::Align::Min), |ui| {
-                    if let Some(a) = self.tracks_ui(ui, settings) { action = Some(a); }
+                    if let Some(a) = self.tracks_ui(ui, settings, false) { action = Some(a); }
                 });
             });
         }
@@ -959,7 +969,7 @@ impl SpotifyPanel {
         self.set_message(tr("Disconnected from Spotify.", "Desconectado do Spotify."), false);
         if !settings.spotify_tab_links.is_empty() {
             settings.spotify_tab_links.clear();
-            self.save_links(settings);
+            self.save_tab_settings(settings);
         }
     }
 
@@ -991,7 +1001,7 @@ impl SpotifyPanel {
                 && let Some(dir) = rfd::FileDialog::new().pick_folder()
             {
                 settings.tab_library_dir = Some(dir);
-                save_settings(settings);
+                self.save_tab_settings(settings);
             }
             if !self.scanning && ui.button(tr("Rescan", "Reescanear"))
                 .on_hover_text(tr("Includes the tabs transcribed by the app", "Inclui as tabs transcritas pelo app")).clicked() {
@@ -1020,7 +1030,7 @@ impl SpotifyPanel {
             ui.horizontal(|ui| {
                 cover(ui, pick_image(&track.album.images, 64), 52.0);
                 ui.vertical(|ui| {
-                    ui.add(egui::Label::new(RichText::new(&track.name).heading()).truncate()).on_hover_text(&track.name);
+                    ui.add(egui::Label::new(RichText::new(&track.name).heading().strong()).truncate()).on_hover_text(&track.name);
                     let artist = track.artists_label();
                     let details = if track.album.name.is_empty() { artist } else { format!("{artist} · {}", track.album.name) };
                     ui.add(egui::Label::new(details.as_str()).truncate()).on_hover_text(details);
@@ -1277,6 +1287,7 @@ impl SpotifyPanel {
         &mut self,
         ui: &mut Ui,
         settings: &mut AppSettings,
+        compact_page: bool,
     ) -> Option<SpotifyAction> {
         let mut action = None;
         let Some(view) = self.view.clone() else {
@@ -1288,7 +1299,7 @@ impl SpotifyPanel {
             return None;
         }
         if view == View::Liked || view == View::Search {
-            return self.browse_ui(ui, settings, &view);
+            return self.browse_ui(ui, settings, &view, compact_page);
         }
         let entries: Vec<Entry> = self
             .tracks
@@ -1417,7 +1428,7 @@ impl SpotifyPanel {
                 }
                 if let Some(path) = dialog.pick_file() {
                     settings.spotify_tab_links.insert(id.clone(), path);
-                    self.save_links(settings);
+                    self.save_tab_settings(settings);
                 }
             }
         }
@@ -1430,7 +1441,7 @@ impl SpotifyPanel {
                         .clicked()
                 {
                     settings.spotify_tab_links.remove(&id);
-                    self.save_links(settings);
+                    self.save_tab_settings(settings);
                 }
                 let name = path
                     .file_name()

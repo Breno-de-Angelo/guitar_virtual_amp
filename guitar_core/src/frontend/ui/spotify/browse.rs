@@ -196,8 +196,11 @@ impl SpotifyPanel {
                 let name = if d.name.is_empty() { tr("Unnamed device", "Aparelho sem nome") } else { &d.name };
                 let state = if d.is_active { tr("Active", "Ativo") } else if !d.transferable() { tr("Unavailable", "Indisponível") } else { tr("Transfer here", "Transferir para cá") };
                 let text = format!("{name} · {state}");
-                let button = egui::Button::selectable(d.is_active, text);
-                if ui.add_enabled(ready && d.transferable() && !d.is_active, button).clicked() {
+                if d.is_active {
+                    ui.strong(text);
+                } else if !d.transferable() {
+                    ui.weak(text);
+                } else if ui.add_enabled(ready, egui::Button::new(text)).clicked() {
                     target = d.id.clone().map(|id| (id, name.to_string()));
                 }
             }
@@ -213,11 +216,15 @@ impl SpotifyPanel {
         ui: &mut Ui,
         settings: &AppSettings,
         view: &View,
+        compact_page: bool,
     ) -> Option<SpotifyAction> {
         let liked = *view == View::Liked;
         let ready = self.cooldown().is_none();
         if liked {
-            ui.heading(tr("Liked Songs", "Músicas Curtidas"));
+            // On a phone the source picker just above this row already names the view.
+            if !compact_page {
+                ui.heading(tr("Liked Songs", "Músicas Curtidas"));
+            }
             ui.horizontal_wrapped(|ui| {
                 if let Some(songs) = &self.browse.liked {
                     let n = songs.len();
@@ -250,7 +257,9 @@ impl SpotifyPanel {
                 }
             });
         } else {
-            ui.heading(tr("Search Spotify", "Buscar no Spotify"));
+            if !compact_page {
+                ui.heading(tr("Search Spotify", "Buscar no Spotify"));
+            }
             ui.horizontal_wrapped(|ui| {
                 let before = self.browse.kind;
                 ui.selectable_value(
@@ -273,13 +282,18 @@ impl SpotifyPanel {
                     SearchKind::Tracks => tr("Track title or artist", "Nome da música ou artista"),
                     SearchKind::Artists => tr("Artist name", "Nome do artista"),
                 };
+                let label = ui.label(tr("Find:", "Buscar:"));
                 let width = (ui.available_width() - 90.0).clamp(50.0, 360.0);
-                let input = ui.add(
-                    egui::TextEdit::singleline(&mut self.browse.query)
-                        .hint_text(hint)
-                        .char_limit(250)
-                        .desired_width(width),
-                );
+                let input = ui
+                    .add(
+                        egui::TextEdit::singleline(&mut self.browse.query)
+                            .hint_text(hint)
+                            .char_limit(250)
+                            .min_size(egui::vec2(0.0, ui.spacing().interact_size.y))
+                            .vertical_align(egui::Align::Center)
+                            .desired_width(width),
+                    )
+                    .labelled_by(label.id);
                 let enter = input.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 let enabled = ready && !self.browse.query.trim().is_empty();
                 if ui
@@ -381,7 +395,10 @@ impl SpotifyPanel {
         let mut action = None;
         let buttons = |ui: &mut Ui| {
             if ui
-                .add_enabled(ready && !self.browse.transferring, egui::Button::new(tr("Play", "Tocar")))
+                .add_enabled(
+                    ready && !self.browse.transferring,
+                    egui::Button::new(tr("Play", "Tocar")),
+                )
                 .on_hover_text(tr("Play on Spotify", "Tocar no Spotify"))
                 .clicked()
             {
@@ -419,7 +436,10 @@ impl SpotifyPanel {
             pick_image(&artist.images, 48),
             |ui| {
                 if ui
-                    .add_enabled(ready && !self.browse.transferring, egui::Button::new(tr("Play", "Tocar")))
+                    .add_enabled(
+                        ready && !self.browse.transferring,
+                        egui::Button::new(tr("Play", "Tocar")),
+                    )
                     .on_hover_text(tr(
                         "Play this artist on Spotify",
                         "Tocar este artista no Spotify",
@@ -485,7 +505,7 @@ fn catalog_row(
             };
             ui.add(egui::Label::new(RichText::new(title).strong()).truncate())
                 .on_hover_text(title);
-            ui.add(egui::Label::new(RichText::new(detail).small().weak()).truncate())
+            ui.add(egui::Label::new(RichText::new(detail).weak()).truncate())
                 .on_hover_text(detail);
         });
     };
@@ -494,11 +514,16 @@ fn catalog_row(
         ui.horizontal_wrapped(buttons);
     } else {
         ui.horizontal(|ui| {
-            let width = (ui.available_width() - 300.0).max(100.0);
+            let width = (ui.available_width() - 330.0).clamp(150.0, 440.0);
             ui.allocate_ui_with_layout(
                 egui::vec2(width, 46.0),
                 egui::Layout::left_to_right(egui::Align::Center),
-                meta,
+                |ui| {
+                    // allocate_ui alone is shrink-to-fit: a short track name
+                    // would move every button left compared to the next row.
+                    ui.set_min_width(width);
+                    meta(ui);
+                },
             );
             buttons(ui);
         });

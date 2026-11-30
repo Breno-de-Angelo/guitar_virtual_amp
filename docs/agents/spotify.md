@@ -10,7 +10,59 @@ Scope: remote control of Spotify Connect and opt-in lookup of a player's own Gui
 - Library performance: same exact matches for 20 queries over 20,000 synthetic paths. Pinned Rust 1.100.0, one warm-up, median of five optimized passes, baseline `319ac4c` vs this branch: **363.350 ms → 10.805 ms per 20 queries** (18.17 → 0.54 ms/query, 33.6×). Under heavier laptop contention an earlier repeat with Rust 1.100.1 was 1,378.464 → 25.839 ms. The change moves title/artist tokenization out of the per-file scoring loop; it does not change scores. See `spotify_library_lookup_latency` for the exact corpus and timed region.
 - Recovery/privacy: the live Retry-After countdown suppresses poll workers; re-consent gates only the missing view. A suggestion hidden for one song stays hidden across polls and returns for the next track. Explicit Disconnect clears the account's links, cached artwork, metadata and tokens but leaves all tab files alone. Refresh/expiry cannot resurrect an old login. Settings/session I/O failures are visible.
 - Snapshot harness ready: `spotify_extras` seeds fictional Liked Songs, artist search, devices, a local-only picker and a scope-upgrade view. It runs with no client/HTTP and generates an original valid GP5 in scratch for the manual-link/reopen exercise.
-- Verification in progress: new local loopback HTTP tests use synthetic, temporary sessions. UI tests exercise real egui buttons with synthetic state (paging, stale searches, upgrade prompts, transfer, track changes, opt-in opens and manual links). No real account, credentials, audio or catalog material required. Full workspace and offline render results will be recorded below.
+- Verified with synthetic temporary sessions: 48 targeted tests passed, including real HTTP framing on loopback and real egui hit-testing. One opt-in lookup benchmark was ignored by that run and passed separately. No real account, credentials, audio or catalog material was used.
+
+## Verification and measurements
+
+From the worktree, with Rust 1.100.0 and ALSA development files on Linux:
+
+```sh
+CARGO_BUILD_JOBS=6 cargo check --release --locked --workspace --exclude guitar_android
+CARGO_BUILD_JOBS=6 cargo test --release --locked --workspace --exclude guitar_android spotify
+cargo test --release --workspace --exclude guitar_android spotify_library_lookup_latency -- --ignored --nocapture --test-threads=1
+```
+
+- Check passed. The filtered suite ran 48 passed / 0 failed / 1 ignored (1.06 s, excluding compilation). The 50-slot saved-tracks request at offset 50 receives eight raw entries, shows one playable track, and next asks for offset 58, not 51. A wholly unavailable page can still advance. The overfull synthetic search responses return exactly 10 tracks or 10 artists, never both; tests assert encoded query, method, path and JSON body on the wire.
+- Two concurrent rejected tokens cause one refresh. After a second rejection the saved mock session is gone; disconnect while a refresh is held cannot recreate it. A 429 with an 8 s wait causes zero subsequent HTTP calls from two other operations; an omitted/invalid wait defaults to 30 s. Five egui frames complete while the mock holds a search response open; releasing a 429 produces the visible countdown and suppresses further poll workers.
+- The committed performance test was also run directly from the just-built test executable with `--exact shared::tab::library::tests::spotify_library_lookup_latency --ignored --nocapture --test-threads=1`: 20/20 exact matches in **14.596 ms** median (20k cached file paths, index construction excluded). This test measures our local file matching, not Spotify or a user's listening activity.
+- Android dependency resolution: `cargo metadata --locked --offline --format-version 1 --filter-platform aarch64-linux-android`; a traversal from `guitar_android` reached 376 packages, including core and neither `rfd` nor `midir`. The native file dialog is desktop-gated; the in-app indexed-file selector isn't. No Android SDK/NDK or `cargo-apk` on this host; no APK/device run claimed.
+- Workspace release build passed. Full suite: `RUST_TEST_THREADS=4 cargo test --release --locked --workspace --exclude guitar_android`: 447 passed / 0 failed / 16 ignored, with all desktop targets and doc tests completing. The targeted benchmark above is one of the 16.
+- Both locale runs of the offscreen harness passed, including a scratch settings reload after linking a file and opening the generated original GP5 in the real Tabs page. Rendered 40 PNGs outside git: five scenes (`liked`, `search`, `devices`, `lookup`, `permission`) × 2 locales × 2 themes × 2 sizes (1280×820 and 390×844). The harness checks each scene's action is in the viewport, wide Play buttons share a column, and phone search/lookup inputs have at least a 44-point touch height. In the first English dark desktop Liked shot the four Play buttons drifted across 20 px; the aligned version has 0 px spread. Final palette recheck in progress.
+
+```sh
+export CARGO_TARGET_DIR="$PWD/target" CARGO_BUILD_JOBS=6
+cargo build --release --locked --workspace --exclude guitar_android
+cargo build --release --locked --manifest-path tools/ui_snapshots/Cargo.toml \
+  --config 'profile.release.package.ash.opt-level=0' --config 'profile.release.package.naga.opt-level=1'
+# On this Linux machine: offscreen Mesa lavapipe, not the shared research GPU.
+export VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json WGPU_BACKEND=vulkan LP_NUM_THREADS=2
+for lang in en pt; do
+  GVA_SNAPSHOT_LANG="$lang" ./target/release/ui_snapshots "../spotify-out/shots/$lang" spotify_extras
+done
+```
+
+Build environment: the laptop's preseeded release artifacts use Rust 1.100.0 and the installed runtime lacked `alsa.pc`. Verification used a private 1.100.0 minimal toolchain and `libasound2-dev:amd64=1.2.15.3-1ubuntu1.2` extracted in scratch, with `PKG_CONFIG_PATH`, `CPATH` and `LIBRARY_PATH` pointed there. No system package, global toolchain selection, git config, credentials or app settings were changed.
+
+To repeat the paired baseline without touching another checkout or needing a live account, this compiles the unchanged lookup code from each revision with the body of the same committed benchmark. On this host with Rust 1.100.0 this exact replay gave 573.375 vs 15.447 ms (37.1×); wall time varies with the other agents' CPU load. No settings were tuned on these items.
+
+```sh
+python3 - <<'PY'
+import pathlib, subprocess, tempfile
+f = 'guitar_core/src/shared/tab/library.rs'
+def source(rev): return subprocess.check_output(['git','show',f'{rev}:{f}'],text=True)
+bench = source('1a98515').split('fn spotify_library_lookup_latency() {',1)[1].split('\n    }\n',1)[0]
+for rev in ['319ac4c','1a98515']:
+    s = source(rev)
+    code = ('use std::path::PathBuf; #[derive(Clone)] pub struct TabInfo { pub title:String, pub artist:String }\n'
+            + s[s.index('fn fold_char'):s.index('/// Song title and artist stored')]
+            + s[s.index('/// Library files with their names'):s.index('/// Tab files that fit the song')]
+            + 'fn main() {' + bench + '\n}')
+    with tempfile.TemporaryDirectory() as d:
+        rs = pathlib.Path(d)/'bench.rs'; exe = rs.with_suffix(''); rs.write_text(code)
+        subprocess.run(['rustc','-O','--edition=2024',rs,'-o',exe],check=True)
+        print(rev,subprocess.check_output([exe],text=True).strip())
+PY
+```
 
 ## Release / merge notes
 
