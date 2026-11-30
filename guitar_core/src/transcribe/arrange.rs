@@ -39,9 +39,26 @@ fn low_pitch(notes: &[NoteEstimate]) -> Option<u8> {
     Some(pitches[(pitches.len() as f64 * 0.02) as usize])
 }
 
-/// A guitar tuning that reaches the transcription's lowest notes.
+/// Even a separated standard guitar can have repeated spurious D2 onsets.
+/// Only override a proposed Drop D when E2 is a common pedal note
+/// (at least a tenth of the attacks), the sub-E tail is smaller than that,
+/// and E2 is struck at least twice as often as that entire tail.
+fn guitar_low_pitch(notes: &[NoteEstimate]) -> u8 {
+    let pitch = low_pitch(notes).unwrap_or(40);
+    if pitch == 38 {
+        let below_e = notes.iter().filter(|n| n.pitch < 40).count();
+        let low_e = notes.iter().filter(|n| n.pitch == 40).count();
+        let tenth = notes.len().div_ceil(10);
+        if below_e < tenth && low_e >= tenth && low_e >= 2 * below_e {
+            return 40;
+        }
+    }
+    pitch
+}
+
+/// A guitar tuning inferred from the lower end of a noisy transcription.
 pub fn guitar_spec(notes: &[NoteEstimate]) -> InstrumentSpec {
-    let (tuning_name, tuning): (&str, Vec<u8>) = match low_pitch(notes).unwrap_or(40) {
+    let (tuning_name, tuning): (&str, Vec<u8>) = match guitar_low_pitch(notes) {
         40.. => ("E padrão", vec![64, 59, 55, 50, 45, 40]),
         39 => ("Eb (meio tom abaixo)", vec![63, 58, 54, 49, 44, 39]),
         38 => ("Drop D", vec![64, 59, 55, 50, 45, 38]),
@@ -1259,6 +1276,26 @@ mod tests {
         assert_eq!(guitar_spec(&drop_d).tuning, vec![64, 59, 55, 50, 45, 38]);
         assert_eq!(bass_spec(&[note(23, 0.0, 1.0)]).tuning.len(), 5);
         assert_eq!(guitar_spec(&[note(31, 0.0, 1.0)]).tuning.len(), 8);
+    }
+
+    #[test]
+    fn drop_d_requires_more_evidence_on_an_e_pedal() {
+        let low_string = |d: usize, eb: usize, e: usize| {
+            let pitches = std::iter::repeat_n(38, d)
+                .chain(std::iter::repeat_n(39, eb))
+                .chain(std::iter::repeat_n(40, e))
+                .chain(std::iter::repeat_n(52, 100 - d - eb - e));
+            let notes: Vec<_> = pitches
+                .enumerate()
+                .map(|(i, p)| note(p, i as f64, i as f64 + 0.25))
+                .collect();
+            *guitar_spec(&notes).tuning.last().unwrap()
+        };
+        assert_eq!(low_string(6, 0, 20), 40); // small D tail under a strong E pedal
+        assert_eq!(low_string(4, 0, 9), 38); // E is too rare to be a pedal
+        assert_eq!(low_string(10, 0, 40), 38); // frequent D matters even with more E
+        assert_eq!(low_string(4, 4, 12), 38); // count all evidence below E, not just D
+        assert_eq!(low_string(0, 6, 20), 39); // no change to a proposed Eb tuning
     }
 
     #[test]
