@@ -1756,7 +1756,7 @@ impl TabPlayerPanel {
             }
         });
         if let Some(record) = record {
-            loop_bar = timing::history(ui, &tab.path, self.selected_track, &track_name, &record.timing, tab.score.bars.len()).or(loop_bar);
+            loop_bar = timing::history(ui, &tab.path, self.selected_track, &track_name, &record.timing, tab.score.bars.len(), !self.player.status().playing()).or(loop_bar);
         }
         if let Some(bar) = loop_bar {
             self.loop_bars(bar, bar);

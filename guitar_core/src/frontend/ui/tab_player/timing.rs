@@ -5,7 +5,7 @@ use std::path::Path;
 use eframe::egui::{self, RichText, Ui};
 
 use crate::shared::i18n::{language, tr, Language};
-use crate::shared::practice_timing::{NoteAttempt, TimingHistory, TimingRun, TimingSummary, TimingTake};
+use crate::shared::practice_timing::{NoteAttempt, TimingFocus, TimingHistory, TimingRun, TimingSummary, TimingTake};
 use crate::shared::settings::{save_settings_checked, AppSettings};
 use crate::trf;
 
@@ -49,7 +49,7 @@ pub(super) fn store_run(settings: &mut AppSettings, path: &Path, track: usize, n
         let best = record.best_accuracy.entry(name.to_owned()).or_default();
         *best = best.max(s.matched as f32 / s.judged as f32);
     }
-    let focus = crate::shared::practice_timing::TimingFocus::from_attempts(&take.attempts);
+    let focus = TimingFocus::from_attempts(&take.attempts);
     record.timing.push(TimingRun { number: record.runs, track, track_name: name.to_owned(), focus, take });
     trim_history(settings, Some(&key));
     save_settings_checked(settings)
@@ -145,10 +145,28 @@ fn attempt_text(a: &NoteAttempt) -> String {
          "Compasso {bar} · voz {voice} · tempo {beat} · nota {note} ({mode}): {result}")
 }
 
-pub(super) fn history(ui: &mut Ui, path: &Path, track: usize, name: &str, history: &TimingHistory, bar_count: usize) -> Option<usize> {
+fn focus_row(ui: &mut Ui, f: TimingFocus, run_number: u32) -> Option<usize> {
+    let (bar, ms, n) = (f.bar + 1, f.mean_abs_ms, f.attacks);
+    // A vertical grouping keeps the action with its reason even on phones.
+    ui.label(RichText::new(trf!("Timing focus · run {run_number}", "Foco no tempo · sessão {run_number}")).strong());
+    ui.horizontal_wrapped(|ui| {
+        ui.label(trf!("Bar {bar}: {ms} ms off the beat on average ({n} attacks).",
+                      "Compasso {bar}: desvio médio de {ms} ms em {n} ataques."))
+            .on_hover_text(tr("Mean distance from the beat, regardless of direction. At least three measured attacks; silence is not a timing measurement.",
+                              "Distância média ao tempo, tanto adiantado como atrasado. Pelo menos três ataques medidos; silêncio não mede tempo."));
+        ui.button(trf!("Loop bar {bar}", "Repetir compasso {bar}")).clicked().then_some(f.bar)
+    }).inner
+}
+
+pub(super) fn history(ui: &mut Ui, path: &Path, track: usize, name: &str, history: &TimingHistory, bar_count: usize, stopped: bool) -> Option<usize> {
     let mut runs = history.for_track(track, name).peekable();
-    runs.peek()?;
+    let latest = *runs.peek()?;
     let mut retry = None;
+    // Only the latest take can prompt a retry without opening history: if
+    // it was steady, don't keep nagging about an older, less steady run.
+    if stopped && let Some(f) = latest.focus.filter(|f| f.bar < bar_count) {
+        retry = focus_row(ui, f, latest.number);
+    }
     egui::CollapsingHeader::new(tr("Recent runs for this track", "Sessões recentes desta faixa"))
         .id_salt(("timing_history", path, track))
         .show(ui, |ui| {
@@ -158,16 +176,8 @@ pub(super) fn history(ui: &mut Ui, path: &Path, track: usize, name: &str, histor
                     .id_salt(run.number)
                     .show(ui, |ui| {
                         summary_row(ui, tr("Run timing", "Tempo da sessão"), s);
-                        if let Some(f) = run.focus.filter(|f| f.bar < bar_count) {
-                            let (bar, ms, n) = (f.bar + 1, f.mean_abs_ms, f.attacks);
-                            ui.horizontal_wrapped(|ui| {
-                                ui.label(egui::RichText::new(tr("Timing focus", "Foco no tempo")).strong());
-                                ui.label(trf!("Bar {bar}: {ms} ms off the beat on average ({n} attacks).",
-                                              "Compasso {bar}: desvio médio de {ms} ms em {n} ataques."))
-                                    .on_hover_text(tr("Mean distance from the beat, regardless of direction. At least three measured attacks; silence is not a timing measurement.",
-                                                      "Distância média ao tempo, tanto adiantado como atrasado. Pelo menos três ataques medidos; silêncio não mede tempo."));
-                                if ui.button(trf!("Loop bar {bar}", "Repetir compasso {bar}")).clicked() { retry = Some(f.bar); }
-                            });
+                        if (!stopped || run.number != latest.number) && let Some(f) = run.focus.filter(|f| f.bar < bar_count) {
+                            retry = focus_row(ui, f, run.number).or(retry);
                         }
                         attempt_pages(ui, &run.take);
                     });

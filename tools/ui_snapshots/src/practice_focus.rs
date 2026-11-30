@@ -142,12 +142,8 @@ fn shot(dir: &Path, tab: &Path, name: &str, size: Vec2, theme: ThemePref) {
             .is_none(),
         "hit-rate baseline can't distinguish these bars"
     );
-    h.get_by_label(tr("Recent runs for this track", "Sessões recentes desta faixa"))
-        .click_accesskit();
-    h.run_steps(3);
-    h.get_by_label(tr("Run 1 · 12/12 hits", "Sessão 1 · 12/12 acertos"))
-        .click_accesskit();
-    h.run_steps(3);
+    // The action must already be accessible with the run history collapsed.
+    assert!(h.query_by_label(tr("Run 1 · 12/12 hits", "Sessão 1 · 12/12 acertos")).is_none());
     let label = tr("Loop bar 2", "Repetir compasso 2");
     h.get_by_label(label).scroll_to_me();
     h.run_steps(4);
@@ -169,8 +165,8 @@ fn shot(dir: &Path, tab: &Path, name: &str, size: Vec2, theme: ThemePref) {
     );
     println!("{name}: 12/12 credited; {reason}");
     super::save(&mut h, dir, name);
-    // Setting a loop does not start the audio. One click selects the exact
-    // bar. Two seconds of playback, not two bars, must complete one pass.
+    // One click with history still collapsed must select the exact bar
+    // without starting playback. Two seconds, not two bars, complete a pass.
     h.get_by_label(label).click_accesskit();
     h.run_steps(2);
     assert!(!player.status().playing());
@@ -182,7 +178,22 @@ fn shot(dir: &Path, tab: &Path, name: &str, size: Vec2, theme: ThemePref) {
         h.step();
     }
     assert_eq!(player.status().loop_passes(), passes + 1);
-    assert!((2.0..2.10).contains(&player.status().score_secs()));
+    let position = player.status().score_secs();
+    assert!((2.0..2.10).contains(&position));
+    println!("  one click from stopped: one wrap after 2.06 s, cursor {position:.3} s");
+    // These last two seconds were silent. A new run without measurable
+    // timing shouldn't keep suggesting the previous run's problem. The
+    // player can still revisit that original run explicitly.
+    if name == "practice_focus_dark" {
+        player.stop();
+        h.run_steps(3);
+        assert!(h.query_by_label(label).is_none());
+        h.get_by_label(tr("Recent runs for this track", "Sessões recentes desta faixa")).click_accesskit();
+        h.run_steps(3);
+        h.get_by_label(tr("Run 1 · 12/12 hits", "Sessão 1 · 12/12 acertos")).click_accesskit();
+        h.run_steps(3);
+        h.get_by_label(label);
+    }
 }
 
 pub(super) fn shots(dir: &Path, scratch: &Path, filter: &str) {
