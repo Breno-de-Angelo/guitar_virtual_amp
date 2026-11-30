@@ -23,6 +23,7 @@
 //! both sit in the middle of the mix; this model hears the difference.
 //! `GVA_LEAD_RHYTHM=0` turns it off.
 
+pub(super) mod karaoke;
 pub(super) mod vocal_isolation;
 
 use std::io::Read;

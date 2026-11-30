@@ -23,12 +23,43 @@ fn recorded(name: &str) -> bool {
     name.split(" + ").any(|stage| stage == RECIPE)
 }
 
+fn has_vocal_track(meta: &TabMetadata) -> bool {
+    meta.tracks.iter().any(|t| matches!(t.stem.as_str(), "vocals" | "vocals (lead)" | "vocals (backing)"))
+}
+
 pub(in crate::transcribe) fn requested_by(meta: &TabMetadata) -> bool {
-    recorded(&meta.separation)
-        && meta
-            .tracks
-            .iter()
-            .any(|t| matches!(t.stem.as_str(), "vocals" | "vocals (lead)" | "vocals (backing)"))
+    recorded(&meta.separation) && has_vocal_track(meta)
+}
+
+// Installing SW later must not change the input of an older Demucs → aufr33 tab.
+fn recorded_base(meta: &TabMetadata) -> Option<&'static str> {
+    if !has_vocal_track(meta) { return None; }
+    match meta.separation.split(" + ").next()? {
+        "bs-roformer sw (msst)" => Some(super::FORCE_ROFORMER),
+        stage if stage == format!("demucs {}", super::MODEL) => Some(super::FORCE_DEMUCS),
+        _ => None,
+    }
+}
+
+pub(in crate::transcribe) fn separator_for_rebuild(meta: &TabMetadata) -> Option<Separator> {
+    match recorded_base(meta) {
+        Some(base) => super::choose(Some(base), super::find_bs_roformer(), super::find_demucs()),
+        None => super::find_separator(),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn saved_demucs_vocal_source_precedes_new_sw_default() {
+    use crate::shared::tab::repository::TrackInfo;
+    let sw = super::Roformer { python: "py".into(), runner: "run".into(), msst: "src".into(), config: "cfg".into(), checkpoint: "ckpt".into() };
+    let demucs = PathBuf::from("demucs");
+    let mut meta = TabMetadata { separation: format!("{} + aufr33", Separator::Demucs(demucs.clone()).name()),
+        tracks: vec![TrackInfo { stem: "vocals (lead)".into(), ..Default::default() }], ..Default::default() };
+    assert_eq!(super::choose(recorded_base(&meta), Some(sw.clone()), Some(demucs.clone())), Some(Separator::Demucs(demucs)));
+    assert_eq!(super::choose(recorded_base(&meta), Some(sw.clone()), None), None);
+    meta.tracks[0].stem = "guitar".into();
+    assert_eq!(super::choose(recorded_base(&meta), Some(sw.clone()), None), Some(Separator::BsRoformer(sw)));
 }
 
 // Only an actual SW request is eligible. Inherit its exact venv, runner and
@@ -56,6 +87,20 @@ pub(in crate::transcribe) struct TrackStems {
 }
 
 impl TrackStems {
+    pub(super) fn refined(&self) -> bool {
+        self.blend.is_some()
+    }
+
+    /// Rebuild audio from the recorded vocal total, never relabel the transcription.
+    pub(in crate::transcribe) fn check_vocal_rebuild(&self, meta: &TabMetadata, separator: &Separator) -> Result<(), String> {
+        let engine = meta.separation.split(" + ").next().unwrap_or_default();
+        if has_vocal_track(meta) && ((!engine.is_empty() && engine != separator.name())
+            || recorded(&meta.separation) != self.refined()) {
+            return Err(crate::trf!("can't reproduce the vocal source: {}", "não foi possível reproduzir a fonte vocal: {}", meta.separation));
+        }
+        Ok(())
+    }
+
     pub(in crate::transcribe) fn path(&self, stem: &str) -> PathBuf {
         if stem == "vocals"
             && let Some(path) = &self.blend
@@ -122,7 +167,7 @@ const SPEC: WavSpec = WavSpec {
     sample_format: SampleFormat::Float,
 };
 
-fn float_wav(path: &Path) -> BlendResult<Reader> {
+pub(super) fn float_wav(path: &Path) -> BlendResult<Reader> {
     let r = WavReader::open(path)?;
     if r.spec() != SPEC || r.duration() == 0 {
         return Err(format!("{}: expected nonempty stereo 44.1 kHz float32 WAV", path.display()).into());
