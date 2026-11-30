@@ -1,6 +1,6 @@
 use crate::{
     backend::{dsp::all_pass::Allpass, pedals::pedal::Pedal},
-    shared::{config::GLOBAL_CONFIG, pedals::PhaserParams},
+    shared::{config::GLOBAL_CONFIG, pedals::{PedalDescription, PhaserParams}},
 };
 
 const NUM_STAGES: usize = 4;
@@ -62,6 +62,12 @@ impl Phaser {
 }
 
 impl Pedal for Phaser {
+    fn update_in_place(&mut self, description: &PedalDescription) -> bool {
+        let PedalDescription::Phaser(p) = description else { return false };
+        self.params = *p; // The stages read the new controls without restarting their sweep.
+        true
+    }
+
     fn apply_effect(&mut self, input: i16) -> i16 {
         let output = self.process_f32(input as f32);
         output.clamp(-32768.0, 32767.0) as i16

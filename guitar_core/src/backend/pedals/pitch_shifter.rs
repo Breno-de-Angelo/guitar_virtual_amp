@@ -2,7 +2,7 @@ use std::f32::consts::PI;
 
 use crate::{
     backend::{pedals::pedal::Pedal, ring_buffer::RingBuffer},
-    shared::{config::GLOBAL_CONFIG, pedals::PitchShifterParams},
+    shared::{config::GLOBAL_CONFIG, pedals::{PedalDescription, PitchShifterParams}},
 };
 
 /// Capacity of the history buffer, in samples. Must comfortably exceed the
@@ -35,13 +35,13 @@ pub struct PitchShifter {
 }
 
 impl PitchShifter {
+    fn grain_samples(ms: f32) -> f32 {
+        ((ms / 1000.0) * GLOBAL_CONFIG.sample_rate).clamp(2.0, (HISTORY_CAPACITY - 8) as f32)
+    }
+
     pub fn new(params: PitchShifterParams) -> Self {
         let pitch_ratio = 2.0_f32.powf(params.semitones / 12.0);
-
-        // Convert the requested grain size to samples, clamped to something
-        // that comfortably fits inside the history buffer.
-        let grain_size = ((params.grain_size_ms / 1000.0) * GLOBAL_CONFIG.sample_rate)
-            .clamp(2.0, (HISTORY_CAPACITY - 8) as f32);
+        let grain_size = Self::grain_samples(params.grain_size_ms);
 
         Self {
             buffer: RingBuffer::new(HISTORY_CAPACITY),
@@ -92,6 +92,20 @@ impl PitchShifter {
 }
 
 impl Pedal for PitchShifter {
+    fn update_in_place(&mut self, description: &PedalDescription) -> bool {
+        let PedalDescription::PitchShift(p) = description else { return false };
+        let grain = Self::grain_samples(p.grain_size_ms);
+        // Keep the crossfade phases when changing grain length, and the recorded history
+        // when sweeping pitch: a fresh wet-only shifter would play silence while it fills.
+        let scale = grain / self.grain_size;
+        self.delay_a *= scale;
+        self.delay_b *= scale;
+        self.grain_size = grain;
+        self.pitch_ratio = 2.0_f32.powf(p.semitones / 12.0);
+        self.params = *p;
+        true
+    }
+
     fn apply_effect(&mut self, input: i16) -> i16 {
         let input_f = input as f32;
 

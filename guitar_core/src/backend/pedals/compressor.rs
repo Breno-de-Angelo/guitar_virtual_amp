@@ -1,6 +1,6 @@
 use crate::{
     backend::pedals::pedal::Pedal,
-    shared::{config::GLOBAL_CONFIG, pedals::CompressorParams},
+    shared::{config::GLOBAL_CONFIG, pedals::{CompressorParams, PedalDescription}},
 };
 
 pub struct Compressor {
@@ -65,6 +65,14 @@ impl Compressor {
 }
 
 impl Pedal for Compressor {
+    fn update_in_place(&mut self, description: &PedalDescription) -> bool {
+        let PedalDescription::Compressor(p) = description else { return false };
+        self.attack_coeff = Self::time_to_coeff(p.attack_ms);
+        self.release_coeff = Self::time_to_coeff(p.release_ms);
+        self.params = *p; // Preserve the envelope of the note already ringing.
+        true
+    }
+
     fn apply_effect(&mut self, input: i16) -> i16 {
         // Normalize input to [-1, 1]
         let input_f = input as f32 / 32768.0;

@@ -2,7 +2,7 @@ use std::f32::consts::PI;
 
 use crate::{
     backend::{pedals::pedal::Pedal, ring_buffer::RingBuffer},
-    shared::{config::GLOBAL_CONFIG, pedals::ChorusParams},
+    shared::{config::GLOBAL_CONFIG, pedals::{ChorusParams, PedalDescription}},
 };
 
 pub struct Chorus {
@@ -24,6 +24,13 @@ impl Chorus {
 }
 
 impl Pedal for Chorus {
+    fn update_in_place(&mut self, description: &PedalDescription) -> bool {
+        let PedalDescription::Chorus(p) = description else { return false };
+        self.params = *p;
+        self.omega = 2.0 * PI * p.rate_hz;
+        true
+    }
+
     fn apply_effect(&mut self, input: i16) -> i16 {
         self.buffer.push(input);
 

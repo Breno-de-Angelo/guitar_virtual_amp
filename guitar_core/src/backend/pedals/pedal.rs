@@ -312,8 +312,30 @@ mod tests {
         assert!(played_back.iter().any(|&s| s != 0));
     }
 
+    /// A loop of 59 real knob edits vs the fallback (constructing a new DSP object).
+    /// The latter would reallocate delay lines or erase the current note on every frame
+    /// of a smoothed pedal gesture. No rotary control should request that fallback.
     #[test]
-    fn expression_on_another_slot_preserves_the_entire_reverb_tail() {
+    fn midi_every_knob_updates_live_without_rebuilding_the_processor() {
+        use crate::shared::midi::knob::PedalKnob;
+        use strum::IntoEnumIterator;
+        let mut count = 0;
+        for mut desc in PedalDescription::iter() {
+            let mut live = PedalChain::build_pedal(desc.clone());
+            for &knob in PedalKnob::for_pedal(&desc) {
+                let (min, max) = knob.range();
+                let end = if knob.value(&desc) == Some(min) { max } else { min };
+                assert!(knob.set(&mut desc, end));
+                assert!(live.update_in_place(&desc), "{knob:?} resets its processor");
+                count += 1;
+            }
+        }
+        eprintln!("{count} MIDI rotary targets updated in place");
+        assert!(count >= 59);
+    }
+
+    #[test]
+    fn midi_expression_sweep_preserves_tail_against_legacy_rebuild() {
         let mut description = vec![
             PedalInstance::new(PedalDescription::Reverb(crate::shared::pedals::ReverbParams {
                 mix: 1.0,
@@ -328,18 +350,27 @@ mod tests {
         let mut audio = vec![0; 8192];
         audio[0] = 16_000;
         let mut expected = audio.clone();
+        let mut legacy_nonzero = 0;
         reference.process_block(&mut expected);
         for (n, block) in audio.chunks_mut(256).enumerate() {
             let PedalDescription::Amp(amp) = &mut description[1].description else {
                 unreachable!()
             };
             amp.gain = 1.0 + n as f32 / 8.0;
+            // Before live parameter updates, these two pedal types were reconstructed on
+            // the same snapshot. Replay that baseline on the identical dry block.
+            let mut baseline = block.to_vec();
+            PedalChain::from_description(description.clone()).process_block(&mut baseline);
+            legacy_nonzero += baseline.iter().filter(|&&s| s != 0).count();
             live.apply_description(description.clone());
             live.process_block(block);
         }
         // All comb delays exceed a block: rebuilding on every CC used to
         // silence this entire tail. It must now match the untouched chain.
-        assert!(expected[256..].iter().any(|&sample| sample != 0));
+        assert_eq!(legacy_nonzero, 0);
+        let tail = audio.iter().filter(|&&s| s != 0).count();
+        eprintln!("8192-sample impulse, 32 edits: legacy {legacy_nonzero} nonzero wet samples, live {tail}");
+        assert!(tail > 0);
         assert_eq!(audio, expected);
     }
 

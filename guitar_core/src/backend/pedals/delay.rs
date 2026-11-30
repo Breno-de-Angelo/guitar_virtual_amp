@@ -22,7 +22,9 @@ impl Delay {
 
     pub fn new(params: DelayParams) -> Self {
         Self {
-            buffer: RingBuffer::new(65536),
+            // The Time and Taps knobs can move during a sustained note. Reserve their
+            // full horizon once; even the eighth tap of a 30 BPM quarter must be audible.
+            buffer: RingBuffer::new(Self::samples_for(2000.0) * 8),
             delay_samples: Self::samples_for(params.delay_ms),
             params,
             last_feedback: 0.0,
@@ -75,6 +77,19 @@ impl Pedal for Delay {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn midi_slowest_clock_and_maximum_taps_are_audible() {
+        let mut delay = Delay::new(DelayParams { delay_ms: 2000.0, taps: 8, gain: 1.0, mix: 1.0, feedback: 0.0, damping: 0.0 });
+        let quarter = Delay::samples_for(2000.0);
+        assert_eq!(delay.apply_effect(16_000), 0);
+        let mut echoes = Vec::new();
+        for sample in 1..=8 * quarter {
+            let out = delay.apply_effect(0);
+            if out != 0 { echoes.push((sample, out)); }
+        }
+        assert_eq!(echoes, (1..=8).map(|tap| (tap * quarter, 2000)).collect::<Vec<_>>());
+    }
 
     #[test]
     fn retiming_a_pending_echo_keeps_the_audio_and_feedback_history() {

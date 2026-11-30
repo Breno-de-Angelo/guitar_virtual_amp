@@ -2,7 +2,7 @@ use crate::{
     backend::{dsp::biquad::Biquad, pedals::pedal::Pedal},
     shared::{
         config::GLOBAL_CONFIG,
-        pedals::{AmpParams, AmpVoicing},
+        pedals::{AmpParams, AmpVoicing, PedalDescription},
     },
 };
 
@@ -45,6 +45,16 @@ impl Amp {
 }
 
 impl Pedal for Amp {
+    fn update_in_place(&mut self, description: &PedalDescription) -> bool {
+        let PedalDescription::Amp(p) = description else { return false };
+        let next = Self::new(*p);
+        self.params = *p;
+        self.bass.retune(next.bass);
+        self.mid.retune(next.mid);
+        self.treble.retune(next.treble);
+        true
+    }
+
     fn apply_effect(&mut self, input: i16) -> i16 {
         let sample = (input as f32 / 32768.0) * self.params.gain;
         let sample = shape(sample, self.params.voicing);

@@ -3,7 +3,7 @@ use crate::{
         dsp::{all_pass::Allpass, comb_filter::CombFilter},
         pedals::pedal::Pedal,
     },
-    shared::{config::GLOBAL_CONFIG, pedals::ReverbParams},
+    shared::{config::GLOBAL_CONFIG, pedals::{PedalDescription, ReverbParams}},
 };
 
 pub struct Reverb {
@@ -48,6 +48,15 @@ impl Reverb {
 }
 
 impl Pedal for Reverb {
+    fn update_in_place(&mut self, description: &PedalDescription) -> bool {
+        let PedalDescription::Reverb(p) = description else { return false };
+        for comb in &mut self.combs {
+            comb.set_decay(p.room_size.clamp(0.0, 0.99), p.damping.clamp(0.0, 0.99));
+        }
+        self.params = *p;
+        true
+    }
+
     fn apply_effect(&mut self, input: i16) -> i16 {
         let input_f = input as f32;
 

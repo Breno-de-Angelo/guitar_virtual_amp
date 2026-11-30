@@ -1,6 +1,6 @@
 use crate::{
     backend::pedals::pedal::Pedal,
-    shared::{config::GLOBAL_CONFIG, pedals::NoiseGateParams},
+    shared::{config::GLOBAL_CONFIG, pedals::{NoiseGateParams, PedalDescription}},
 };
 
 /// Standard noise gate: tracks the envelope of the (rectified) input signal and
@@ -49,6 +49,13 @@ impl NoiseGate {
 }
 
 impl Pedal for NoiseGate {
+    fn update_in_place(&mut self, description: &PedalDescription) -> bool {
+        let PedalDescription::NoiseGate(p) = description else { return false };
+        let next = Self::new(*p);
+        *self = Self { gain: self.gain, hold_counter: self.hold_counter.min(next.hold_samples), ..next };
+        true
+    }
+
     fn apply_effect(&mut self, input: i16) -> i16 {
         let input_f = input as f32 / 32768.0;
         let level = input_f.abs();

@@ -1,6 +1,6 @@
 use crate::{
     backend::pedals::pedal::Pedal,
-    shared::{config::GLOBAL_CONFIG, pedals::DistortionParams},
+    shared::{config::GLOBAL_CONFIG, pedals::{DistortionParams, PedalDescription}},
 };
 
 pub struct Distortion {
@@ -54,6 +54,12 @@ impl Distortion {
 }
 
 impl Pedal for Distortion {
+    fn update_in_place(&mut self, description: &PedalDescription) -> bool {
+        let PedalDescription::Distortion(p) = description else { return false };
+        self.params = *p;
+        true
+    }
+
     fn apply_effect(&mut self, input: i16) -> i16 {
         // Normalize input to [-1,1]
         let input_f = input as f32 / 32768.0;

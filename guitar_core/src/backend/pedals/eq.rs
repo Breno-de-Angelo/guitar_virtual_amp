@@ -1,6 +1,6 @@
 use crate::{
     backend::{dsp::biquad::Biquad, pedals::pedal::Pedal},
-    shared::{config::GLOBAL_CONFIG, pedals::EqParams},
+    shared::{config::GLOBAL_CONFIG, pedals::{EqParams, PedalDescription}},
 };
 
 const LOW_SHELF_FREQ: f32 = 100.0;
@@ -29,6 +29,15 @@ impl EqPedal {
 }
 
 impl Pedal for EqPedal {
+    fn update_in_place(&mut self, description: &PedalDescription) -> bool {
+        let PedalDescription::Eq(p) = description else { return false };
+        let next = Self::new(*p);
+        self.low_shelf.retune(next.low_shelf);
+        self.mid_peak.retune(next.mid_peak);
+        self.high_shelf.retune(next.high_shelf);
+        true
+    }
+
     fn apply_effect(&mut self, input: i16) -> i16 {
         let sample = input as f32;
         let sample = self.low_shelf.process(sample);
