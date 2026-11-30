@@ -7,6 +7,7 @@ use guitar_core::shared::settings::TabSyncSettings;
 use guitar_core::shared::tab::{export::score_to_gp5, model::*};
 
 const RATE: usize = 48_000;
+const ACOUSTIC_LAG: usize = 4337; // 90.35 ms; driver alone underestimates this room.
 
 fn chart(scratch: &Path, drums: bool) -> PathBuf {
     let note = |string, fret| TabNote {
@@ -133,6 +134,7 @@ pub(super) fn shots(dir: &Path, scratch: &Path) {
             let setup = AudioSetup::without_audio(tx);
             let input = setup.input_tx.clone();
             let player = setup.song_player.clone();
+            let setup_latency_ms = setup.configured_latency_secs * 1000.0;
             let latency = (setup.configured_latency_secs * RATE as f32) as i32;
             let mut output = OfflineOutput::new(&setup, Vec::new());
             let mut h = egui_kittest::Harness::builder()
@@ -172,11 +174,9 @@ pub(super) fn shots(dir: &Path, scratch: &Path) {
             h.input_mut().events.push(egui::Event::PointerGone);
             player.play();
             let mut touch = None;
-            for frame in 0..126 {
+            for frame in 0..if drums { 126 } else { 135 } {
                 for sample in 0..800 {
-                    let i = frame * 800 + sample;
-                    let beat = i / (RATE / 4);
-                    let local = (i % (RATE / 4)) as i32;
+                    let i: usize = frame * 800 + sample;
                     let played = if drums {
                         // Generate on the absolute clock, so early hits can fall
                         // in the preceding beat without being lost at the seam.
@@ -190,11 +190,13 @@ pub(super) fn shots(dir: &Path, scratch: &Path) {
                             0.0
                         }
                     } else {
-                        let t = (local - latency) as f32 / RATE as f32;
-                        let pitch = [41.203, 48.999, 55.0, 61.735][beat % 4]
-                            * if beat % 7 == 5 { 2.0 } else { 1.0 };
-                        let echo = i.checked_sub(2111).map_or(0.0, |k| 0.50 * song[k]);
-                        if i >= RATE * 3 / 4 && (0.0..0.22).contains(&t) {
+                        let live = i.checked_sub(ACOUSTIC_LAG);
+                        let played_beat = live.unwrap_or(0) / (RATE / 4);
+                        let t = (live.unwrap_or(0) % (RATE / 4)) as f32 / RATE as f32;
+                        let pitch = [41.203, 48.999, 55.0, 61.735][played_beat % 4]
+                            * if played_beat % 7 == 5 { 2.0 } else { 1.0 };
+                        let echo = live.map_or(0.0, |k| 0.50 * song[k]);
+                        if played_beat >= 3 && t < 0.22 {
                             echo + 0.22
                                 * (-5.0 * t).exp()
                                 * (std::f32::consts::TAU * pitch * t).sin()
@@ -231,6 +233,47 @@ pub(super) fn shots(dir: &Path, scratch: &Path) {
                     h.input_mut().events.push(egui::Event::PointerGone);
                 }
                 h.step();
+                if !drums && frame == 38 {
+                    let delay =
+                        (ACOUSTIC_LAG as f32 / RATE as f32 * 1000.0 - setup_latency_ms).round();
+                    let use_timing = guitar_core::trf!(
+                        "Use {delay:+.0} ms extra",
+                        "Usar {delay:+.0} ms de latência extra"
+                    );
+                    assert_eq!(
+                        guitar_core::shared::settings::load_settings()
+                            .practice
+                            .extra_latency_ms,
+                        0.0
+                    );
+                    // Capture the actual invitation in both layouts before
+                    // accepting it. No output callbacks run while resizing.
+                    for (size, layout) in [(WIDE, "wide"), (PHONE, "phone")] {
+                        h.set_size(size);
+                        h.run_steps(3);
+                        if layout == "phone" {
+                            h.get_by_label(&use_timing).scroll_to_me();
+                            h.run_steps(12);
+                        }
+                        save(
+                            &mut h,
+                            dir,
+                            &format!("practice_calibration_{name}_{layout}"),
+                        );
+                    }
+                    h.set_size(WIDE);
+                    h.run_steps(3);
+                    h.get_by_label(&use_timing).click();
+                    h.run_steps(3);
+                    assert_eq!(
+                        guitar_core::shared::settings::load_settings()
+                            .practice
+                            .extra_latency_ms,
+                        delay,
+                        "storing the full round trip here would count the device buffers twice"
+                    );
+                    h.input_mut().events.push(egui::Event::PointerGone);
+                }
             }
             let evidence = if drums {
                 tr("hits 7/8", "batidas 7/8")
