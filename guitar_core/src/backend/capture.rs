@@ -65,9 +65,9 @@ use crossbeam::channel::{bounded, Receiver, Sender};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
-use crate::backend::controls::{AudioControls, RecordSource};
+use crate::backend::controls::{AudioControls, RecordBlock, RecordSource};
 use crate::backend::pedals::pedal::{MultiChannelPedalChain, PedalChain};
-use crate::backend::recorder::record_channel;
+use crate::backend::recorder::{RecordFrame, RecordQueue, record_channel};
 use crate::backend::song_player::SongPlayer;
 use crate::shared::pedals::PedalInstance;
 use crate::shared::config::GLOBAL_CONFIG;
@@ -128,7 +128,7 @@ struct OutputRenderer {
     metronome_click: MetronomeClick,
     trimmer: BacklogTrimmer,
     block: Vec<i16>,
-    /// The block before the chain (for the dry analysis tap).
+    /// The gained block before the chain (DI stem and optional dry analysis tap).
     dry: Vec<i16>,
     controls: Arc<AudioControls>,
     /// Samples of the latency-test pulse still to play.
@@ -170,18 +170,17 @@ fn next_pulse_sample(remaining: &mut u32) -> i16 {
 
 impl OutputRenderer {
 
-    /// Renders `frames` mono samples, calling `write(frame_index, guitar,
-    /// click)` for each. Pulls input from `input_rx` (silence if it runs
-    /// dry), applies the input gain, runs the chain on whole blocks, and
-    /// forwards the processed guitar (without the click, which would fool
-    /// the tuner and practice mode) to the visualizer.
+    /// For each output frame, call `write(index, gained_di, processed_guitar, click)`.
+    /// Pulls input from `input_rx` (silence on underflow), applies input gain, runs
+    /// the chain on whole blocks, and forwards the selected analysis tap without
+    /// mixing in the click or song.
     fn render(
         &mut self,
         frames: usize,
         pedal_rx: &Receiver<Vec<PedalInstance>>,
         input_rx: &Receiver<i16>,
         audio_tx: &Sender<i16>,
-        mut write: impl FnMut(usize, i16, i16),
+        mut write: impl FnMut(usize, i16, i16, i16),
     ) {
         for msg in pedal_rx.try_iter() {
             self.pedal_chain.apply_description(msg);
@@ -214,9 +213,8 @@ impl OutputRenderer {
             }
             self.controls.record_input_peak(peak as f32 / i16::MAX as f32);
             let dry_tap = self.controls.analysis_dry();
-            if dry_tap {
-                self.dry[..len].copy_from_slice(block);
-            }
+            // The recorder's DI is independent of the tuner/visualizer selector.
+            self.dry[..len].copy_from_slice(block);
             self.pedal_chain.process_block(block);
             if self.controls.take_pulse_request() {
                 self.pulse_remaining = PULSE_SAMPLES;
@@ -229,7 +227,7 @@ impl OutputRenderer {
                 // Only delivered samples count, so the UI's received count
                 // stays aligned with this one (latency probe).
                 delivered += u64::from(audio_tx.try_send(analysed).is_ok());
-                write(done + i, sample, click);
+                write(done + i, self.dry[i], sample, click);
             }
             self.controls.count_analysis_samples(delivered);
             done += len;
@@ -251,21 +249,36 @@ pub struct OutputShared {
     pub song_player: SongPlayer,
     pub controls: Arc<AudioControls>,
     /// Recorded samples, while `controls.record_source()` is set.
-    pub record_tx: Sender<f32>,
+    pub record_tx: RecordQueue,
 }
 
-/// Mixes one output frame: guitar + click + song, through the master
-/// volume. Returns `(speaker sample, sample to record)` in -1..1.
-#[inline]
-fn mix_frame(guitar: i16, click: i16, song: f32, volume: f32, source: Option<RecordSource>) -> (f32, f32) {
-    let guitar = guitar as f32 / i16::MAX as f32;
-    let full = guitar + click as f32 / i16::MAX as f32 + song;
-    let out = (full * volume).clamp(-1.0, 1.0);
-    let recorded = match source {
-        Some(RecordSource::Guitar) => guitar,
-        _ => full.clamp(-1.0, 1.0),
-    };
-    (out, recorded)
+/// The volume and recording gate are sampled once per output callback. CPAL
+/// and OfflineOutput use this same tap: guitar PCM never makes a float round
+/// trip, and only Mix includes the click and backing audio (before master).
+struct OutputMix<'a> {
+    volume: f32,
+    recording: Option<RecordBlock<'a>>,
+    queue: &'a RecordQueue,
+}
+
+impl<'a> OutputMix<'a> {
+    fn new(controls: &'a AudioControls, queue: &'a RecordQueue) -> Self {
+        Self { volume: controls.effective_volume(), recording: controls.record_block(), queue }
+    }
+
+    #[inline]
+    fn frame(&self, dry: i16, guitar: i16, click: i16, song: f32) -> f32 {
+        let full = guitar as f32 / i16::MAX as f32 + click as f32 / i16::MAX as f32 + song;
+        if let Some(block) = &self.recording {
+            let processed = match block.source {
+                RecordSource::Guitar => guitar,
+                // The float-to-i16 cast saturates at *both* PCM rails.
+                RecordSource::Mix => (full * i16::MAX as f32) as i16,
+            };
+            if self.queue.push(RecordFrame { dry, processed }).is_err() { block.mark_overflow(); }
+        }
+        (full * self.volume).clamp(-1.0, 1.0)
+    }
 }
 
 /// Length of the metronome's click sound, in samples at `GLOBAL_CONFIG.sample_rate`.
@@ -477,9 +490,9 @@ pub struct AudioSetup {
     pub song_player: SongPlayer,
     /// Master volume, mute, input gain, metronome accent and level meters.
     pub controls: Arc<AudioControls>,
-    pub record_tx: Sender<f32>,
+    pub record_tx: RecordQueue,
     /// Read by `backend::recorder::Recorder`.
-    pub record_rx: Receiver<f32>,
+    pub record_rx: RecordQueue,
 }
 
 impl AudioSetup {
@@ -709,7 +722,7 @@ fn build_output_stream(
     // only reallocates if the host hands over an unusually large buffer.
     let mut song_buffer: Vec<f32> = vec![0.0; 8192];
 
-    let pedal_chain = PedalChain::from_description(initial_pedals);
+    let pedal_chain = PedalChain::from_live_description(initial_pedals);
     let metronome_click = MetronomeClick::new(metronome_running, metronome_bpm, controls.clone());
     let mut renderer = OutputRenderer::new(pedal_chain, metronome_click, controls.clone());
     let channels_usize = (channels as usize).max(1);
@@ -722,15 +735,11 @@ fn build_output_stream(
                 let callback_start = Instant::now();
                 let frames = data.len() / channels_usize;
                 let song = render_song_block(&song_player, &mut song_buffer, frames);
-                let volume = controls.effective_volume();
-                let record = controls.record_source();
+                let mix = OutputMix::new(&controls, &record_tx);
                 let mut peak = 0.0f32;
-                renderer.render(frames, &pedal_rx, &input_rx, &audio_tx, |i, guitar, click| {
-                    let (out, recorded) = mix_frame(guitar, click, song[i], volume, record);
+                renderer.render(frames, &pedal_rx, &input_rx, &audio_tx, |i, dry, guitar, click| {
+                    let out = mix.frame(dry, guitar, click, song[i]);
                     peak = peak.max(out.abs());
-                    if record.is_some() {
-                        let _ = record_tx.try_send(recorded);
-                    }
                     let start = i * channels_usize;
                     data[start..start + channels_usize].fill($to_sample(out));
                 });
@@ -779,7 +788,7 @@ impl OfflineOutput {
         let metronome_click =
             MetronomeClick::new(shared.metronome_running.clone(), shared.metronome_bpm.clone(), shared.controls.clone());
         let renderer =
-            OutputRenderer::new(PedalChain::from_description(initial_pedals), metronome_click, shared.controls.clone());
+            OutputRenderer::new(PedalChain::from_live_description(initial_pedals), metronome_click, shared.controls.clone());
         Self { renderer, shared, song_buffer: Vec::new(), out: Vec::new() }
     }
 
@@ -788,18 +797,14 @@ impl OfflineOutput {
     pub fn render(&mut self, frames: usize) -> &[f32] {
         let OutputShared { input_rx, audio_tx, pedal_rx, song_player, controls, record_tx, .. } = &self.shared;
         let song = render_song_block(song_player, &mut self.song_buffer, frames);
-        let volume = controls.effective_volume();
-        let record = controls.record_source();
+        let mix = OutputMix::new(controls, record_tx);
         self.out.clear();
         self.out.resize(frames, 0.0);
         let out = &mut self.out;
         let mut peak = 0.0f32;
-        self.renderer.render(frames, pedal_rx, input_rx, audio_tx, |i, guitar, click| {
-            let (sample, recorded) = mix_frame(guitar, click, song[i], volume, record);
+        self.renderer.render(frames, pedal_rx, input_rx, audio_tx, |i, dry, guitar, click| {
+            let sample = mix.frame(dry, guitar, click, song[i]);
             peak = peak.max(sample.abs());
-            if record.is_some() {
-                let _ = record_tx.try_send(recorded);
-            }
             out[i] = sample;
         });
         controls.record_output_peak(peak);
@@ -1175,7 +1180,7 @@ mod tests {
             input_tx.send(s).unwrap();
         }
         let mut out = [99i16; 5];
-        renderer.render(5, &pedal_rx, &input_rx, &audio_tx, |i, s, click| {
+        renderer.render(5, &pedal_rx, &input_rx, &audio_tx, |i, _, s, click| {
             assert_eq!(click, 0);
             out[i] = s;
         });
@@ -1215,7 +1220,7 @@ mod tests {
             input_tx.send(s).unwrap();
         }
         let mut out = [0i16; 2];
-        renderer.render(2, &pedal_rx, &input_rx, &audio_tx, |i, s, _| out[i] = s);
+        renderer.render(2, &pedal_rx, &input_rx, &audio_tx, |i, _, s, _| out[i] = s);
         assert_eq!(out, [200, i16::MIN]);
         // The visualizer gets the same (gained) guitar signal.
         assert_eq!(audio_rx.try_iter().collect::<Vec<_>>(), vec![200, i16::MIN]);
@@ -1236,9 +1241,9 @@ mod tests {
             input_tx.send(s).unwrap();
         }
         let mut clicks = Vec::new();
-        renderer.render(2, &pedal_rx, &input_rx, &audio_tx, |_, _, _| {});
+        renderer.render(2, &pedal_rx, &input_rx, &audio_tx, |_, _, _, _| {});
         controls.request_pulse();
-        renderer.render(2, &pedal_rx, &input_rx, &audio_tx, |_, _, click| clicks.push(click));
+        renderer.render(2, &pedal_rx, &input_rx, &audio_tx, |_, _, _, click| clicks.push(click));
         assert_eq!(audio_rx.try_iter().collect::<Vec<_>>(), vec![1000, 2000, 3000, 4000], "dry by default");
         assert_eq!(controls.pulse_sent_at(), Some(2), "pulse starts at the third analysis sample");
         assert_eq!(controls.analysis_sent(), 4);
@@ -1276,11 +1281,17 @@ mod tests {
     #[test]
     fn mix_applies_volume_to_the_speakers_but_not_the_recording() {
         let half = i16::MAX / 2;
-        let (out, recorded) = mix_frame(half, 0, 0.25, 0.5, Some(RecordSource::Mix));
+        let controls = AudioControls::default();
+        let (tx, rx) = record_channel();
+        controls.set_output_volume(0.5);
+        controls.set_record_source(Some(RecordSource::Mix));
+        let out = OutputMix::new(&controls, &tx).frame(1, half, 0, 0.25);
         assert!((out - 0.375).abs() < 1e-3);
-        assert!((recorded - 0.75).abs() < 1e-3);
-        let (_, guitar_only) = mix_frame(half, half, 0.25, 0.0, Some(RecordSource::Guitar));
-        assert!((guitar_only - 0.5).abs() < 1e-3);
+        assert_eq!(rx.pop().unwrap().processed, half + 8191);
+        controls.set_record_source(Some(RecordSource::Guitar));
+        controls.set_muted(true);
+        assert_eq!(OutputMix::new(&controls, &tx).frame(i16::MIN, half, half, 0.25), 0.0);
+        assert_eq!(rx.pop().unwrap(), RecordFrame { dry: i16::MIN, processed: half });
     }
 
     #[test]

@@ -8,7 +8,7 @@
 //! bit patterns sort like the values, so `fetch_max` on the bits keeps the
 //! largest peak without a compare-and-swap loop.
 
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 /// Highest input gain, linear: +24 dB, the top of the Settings page's
 /// input gain control (some USB interfaces deliver a guitar at -44 dBFS).
@@ -17,9 +17,9 @@ pub const MAX_INPUT_GAIN: f32 = 15.85;
 /// What the output callback sends to the recorder (see `backend::recorder`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RecordSource {
-    /// The guitar after the pedal chain (no metronome, no tab-player song).
+    /// Both the gained DI and the guitar after the chain, without any backing or master volume.
     Guitar,
-    /// Everything that goes to the speakers: guitar, metronome and song.
+    /// Guitar, metronome and song mixed together, before the speaker volume/mute.
     Mix,
 }
 
@@ -38,8 +38,11 @@ pub struct AudioControls {
     metronome_clicks: AtomicU32,
     input_peak: AtomicU32,
     output_peak: AtomicU32,
-    /// 0 = not recording, 1 = guitar, 2 = mix.
-    record_mode: AtomicU8,
+    /// Generation in the high bits. Low two: off, guitar, mix, or owned but
+    /// disarmed (a worker is being prepared or its final drain is in progress).
+    record_state: AtomicU64,
+    record_callbacks: AtomicU32,
+    record_overflow: AtomicBool,
     /// Send the guitar *before* the pedal chain to the UI (tuner, practice,
     /// analyzer), so effects don't fool the pitch detection.
     analysis_dry: AtomicBool,
@@ -63,7 +66,9 @@ impl Default for AudioControls {
             metronome_clicks: AtomicU32::new(0),
             input_peak: AtomicU32::new(0),
             output_peak: AtomicU32::new(0),
-            record_mode: AtomicU8::new(0),
+            record_state: AtomicU64::new(0),
+            record_callbacks: AtomicU32::new(0),
+            record_overflow: AtomicBool::new(false),
             analysis_dry: AtomicBool::new(true),
             analysis_sent: AtomicU64::new(0),
             pulse_requested: AtomicBool::new(false),
@@ -184,19 +189,74 @@ impl AudioControls {
     }
 
     pub fn record_source(&self) -> Option<RecordSource> {
-        match self.record_mode.load(Ordering::Relaxed) {
-            1 => Some(RecordSource::Guitar),
-            2 => Some(RecordSource::Mix),
-            _ => None,
-        }
+        record_source(self.record_state.load(Ordering::Relaxed))
     }
+
+    pub(crate) fn claim_record_queue(&self) -> bool {
+        self.record_state.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |s| {
+            (s & 3 == 0).then_some(s | 3)
+        }).is_ok()
+    }
+
+    /// Disarm producers but keep ownership until the worker's final drain.
+    pub(crate) fn close_record_queue(&self) { self.record_state.fetch_or(3, Ordering::SeqCst); }
+
     pub fn set_record_source(&self, source: Option<RecordSource>) {
         let mode = match source {
             None => 0,
             Some(RecordSource::Guitar) => 1,
             Some(RecordSource::Mix) => 2,
         };
-        self.record_mode.store(mode, Ordering::Relaxed);
+        if source.is_some() {
+            self.record_overflow.store(false, Ordering::Relaxed);
+        }
+        let _ = self.record_state.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |s| {
+            Some((s & !3).wrapping_add(4) | mode)
+        });
+    }
+
+    /// Admit a whole callback or none of it. The generation rejects an old
+    /// callback which raced a complete stop/start, even into the same mode.
+    /// SeqCst orders registration against stop's check on a *different* atomic.
+    pub(crate) fn record_block(&self) -> Option<RecordBlock<'_>> {
+        let state = self.record_state.load(Ordering::SeqCst);
+        let source = record_source(state)?;
+        self.record_callbacks.fetch_add(1, Ordering::SeqCst);
+        let block = RecordBlock { controls: self, source };
+        (self.record_state.load(Ordering::SeqCst) == state).then_some(block)
+    }
+
+    pub(crate) fn record_callbacks_done(&self) -> bool {
+        self.record_callbacks.load(Ordering::SeqCst) == 0
+    }
+
+    pub(crate) fn record_overflowed(&self) -> bool {
+        self.record_overflow.load(Ordering::Acquire)
+    }
+}
+
+fn record_source(state: u64) -> Option<RecordSource> {
+    match state & 3 {
+        1 => Some(RecordSource::Guitar),
+        2 => Some(RecordSource::Mix),
+        _ => None,
+    }
+}
+
+pub(crate) struct RecordBlock<'a> {
+    controls: &'a AudioControls,
+    pub(crate) source: RecordSource,
+}
+
+impl RecordBlock<'_> {
+    pub(crate) fn mark_overflow(&self) {
+        self.controls.record_overflow.store(true, Ordering::Release);
+    }
+}
+
+impl Drop for RecordBlock<'_> {
+    fn drop(&mut self) {
+        self.controls.record_callbacks.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
