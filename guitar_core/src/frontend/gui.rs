@@ -1156,6 +1156,11 @@ impl eframe::App for AudioApp {
             );
         }
 
+        // Don't leave a red recording indicator running after a writer failure.
+        if self.recorder.worker_finished() {
+            self.toggle_recording();
+        }
+
         let mut chain_changed = false;
         for (trigger, value) in self.midi.poll() {
             chain_changed |= self.handle_midi(trigger, value);
@@ -1282,7 +1287,10 @@ impl eframe::App for AudioApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        let _ = self.recorder.stop();
+        if let Some(Err(error)) = self.recorder.stop() {
+            // The window is closing, so a toast would never be seen.
+            eprintln!("{}", trf!("Recording failed: {error}", "Falha na gravação: {error}"));
+        }
         save_settings(&self.settings);
     }
 }

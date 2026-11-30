@@ -67,7 +67,7 @@ use std::sync::Arc;
 use std::time::Instant;
 use crate::backend::controls::{AudioControls, RecordSource};
 use crate::backend::pedals::pedal::{MultiChannelPedalChain, PedalChain};
-use crate::backend::recorder::record_channel;
+use crate::backend::recorder::{RecordTap, record_channel};
 use crate::backend::song_player::SongPlayer;
 use crate::shared::pedals::PedalInstance;
 use crate::shared::config::GLOBAL_CONFIG;
@@ -723,13 +723,14 @@ fn build_output_stream(
                 let frames = data.len() / channels_usize;
                 let song = render_song_block(&song_player, &mut song_buffer, frames);
                 let volume = controls.effective_volume();
-                let record = controls.record_source();
+                let mut tap = RecordTap::begin(&controls, &record_tx);
+                let record = tap.as_ref().map(|tap| tap.source);
                 let mut peak = 0.0f32;
                 renderer.render(frames, &pedal_rx, &input_rx, &audio_tx, |i, guitar, click| {
                     let (out, recorded) = mix_frame(guitar, click, song[i], volume, record);
                     peak = peak.max(out.abs());
-                    if record.is_some() {
-                        let _ = record_tx.try_send(recorded);
+                    if let Some(tap) = &mut tap {
+                        tap.send(recorded);
                     }
                     let start = i * channels_usize;
                     data[start..start + channels_usize].fill($to_sample(out));
@@ -792,7 +793,8 @@ impl OfflineOutput {
         let OutputShared { input_rx, audio_tx, pedal_rx, song_player, controls, record_tx, .. } = &self.shared;
         let song = render_song_block(song_player, &mut self.song_buffer, frames);
         let volume = controls.effective_volume();
-        let record = controls.record_source();
+        let mut tap = RecordTap::begin(controls, record_tx);
+        let record = tap.as_ref().map(|tap| tap.source);
         self.out.clear();
         self.out.resize(frames, 0.0);
         let out = &mut self.out;
@@ -800,8 +802,8 @@ impl OfflineOutput {
         self.renderer.render(frames, pedal_rx, input_rx, audio_tx, |i, guitar, click| {
             let (sample, recorded) = mix_frame(guitar, click, song[i], volume, record);
             peak = peak.max(sample.abs());
-            if record.is_some() {
-                let _ = record_tx.try_send(recorded);
+            if let Some(tap) = &mut tap {
+                tap.send(recorded);
             }
             out[i] = sample;
         });
