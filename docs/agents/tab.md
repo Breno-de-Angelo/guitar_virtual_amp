@@ -118,6 +118,23 @@ Predeclared sensitivity, **F50 / Tab F1** per song:
 
 The two failures separately average .049/.024 → .052/.028 (GAPS) or .081/.018 (electric); these are not reliable accuracy estimates. The six low-confidence songs **remain** in the primary 43. On just the other 22 held-out songs: .397/.231 → .398/.235 or .431/.249, so the electric improvement is not entirely driven by suspect labels. Fan tabs still need manual alignment/part audits; more estimates are not automatically better tabs.
 
+### Follow-up: sensitivity to alternative fan tabs
+
+No new inference or tuning. On the same recording, compare the frozen primary chart against **every** other accepted, nonempty chart; exclude the primary source, identical source GP bytes and identical label unions. Keep the original alternative alignments and labels, average alternatives within song first, and compare each model on the **same eligible songs**. This measures combined chart/warp disagreement, not ground truth or a new independent holdout.
+
+| Eligible cohort | Charts compared | Primary vs alternate reference F50/Tab | Archive primary → alternate | GAPS primary → alternate | Electric primary → alternate |
+|---|---:|---|---|---|---|
+| Dev, 13/16 songs | 20 alternates | .647/.551 | .460/.305 → .433/.282 | .462/.303 → .435/.281 | .457/.297 → .424/.276 |
+| Held-out, 16/27 songs | 27 alternates | .675/.572 | .366/.208 → .346/.228 | .367/.214 → .350/.233 | .407/.213 → .384/.244 |
+
+Electric's held-out **note** advantage over the archive persists: +.041 on primary charts, +.038 with alternate charts. Its Tab F1 gain is more reference-sensitive: +.005 vs +.015. GAPS alternate gains are +.004/+ .005. Neither failed-alignment song has an eligible alternate. Dev does not show an electric gain on this particular subset: do not extrapolate to songs without alternate charts or select a preferred label after the fact. The primary benchmark above is unchanged. Reproduce with the variables below:
+
+```sh
+for k in dev test suspect; do
+  "$AL" -B scripts/train/score_alternate_tabs.py --manifest "$S/frozen-refs/corrected/$k.tsv" --pairs "$R/pairs" --names "$R/app_in" --repo "archive=$R/app_head" --repo "gaps=$S/gpu-94168a4/gaps" --repo "electric=$S/gpu-94168a4/electric" --out "$S/alternate-$k.json"
+done
+```
+
 ## Fidelity and controls
 
 - Full stereo, not the mono diagnostic: exact installed BS-RoFormer SW and listra92 outputs cached as FLOAT WAVs; source and second-stage input PCM verified by SHA-256. `eval_cached_real_exports` runs **`transcribe::run`**, same request as the batch CLI with `--no-others --fingering learned`. No human notes or timing enter inference. Track admission, stereo lead gate, bass, techniques, arrangement and GP5 export run in Rust. All 129 common GAPS track FLACs were byte-identical to the archive; electric added two parts and omitted one, with all 128 common FLACs identical.
