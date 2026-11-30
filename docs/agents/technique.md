@@ -202,6 +202,8 @@ cargo test --release --locked --offline --workspace --exclude guitar_android mea
 cargo test --release --locked --offline --workspace --exclude guitar_android measure_practice_techniques -- --ignored --nocapture --test-threads=1
 ```
 
+Desktop release and snapshot builds passed. `technique_release` generated 16 before/after PNGs (EN/PT, wide/phone, dark/light) under `~/gva_agents/technique-out/shots-release/`. In 8/8 runs the first pass showed the release correction (“release farther” / “solte mais”, target +0 cents). Correcting the second bend via Retry turned both frets green, removed the retry button and changed 1/2 to 2/3. Reproduce with the existing snapshot command above, replacing the filter with `technique_release`. Full log: `~/gva_agents/technique-out/bend-visual.log`.
+
 ## Release / next steps
 
 - Suggested CHANGELOG: *Tabs practice can optionally check bends and releases, slides, vibrato, harmonics, dead and ghost notes, and legato. Hear and record the pedalboard while the coach grades the clean guitar. See fret badges, a technique score, bend timing/height and vibrato rate/depth with a playing cue. Retry a missed gesture in one click without resetting your score.*
