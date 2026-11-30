@@ -32,7 +32,10 @@ pub(super) fn shots(dir: &Path, scratch: &Path) {
         song: Some("Soundcheck".into()),
         artist: None,
         author: None,
-        tags: vec![],
+        tags: vec![format!(
+            "{}Guitar",
+            guitar_core::shared::tab::tone::TRACK_TAG_PREFIX
+        )],
         pedals: vec![],
     };
     save_to_file(
@@ -88,7 +91,39 @@ pub(super) fn shots(dir: &Path, scratch: &Path) {
                 h.state_mut().set_page(Page::Pedalboard);
                 h.run_steps(3);
                 super::save(&mut h, dir, &format!("{basename}_board"));
+                h.state_mut().set_page(Page::Tabs);
+                h.run_steps(3);
             }
+            // Track two has no saved song preset and its only amp is bypassed.
+            // It must keep the GM suggestion; the dry draft takes a separate tap.
+            let guitar = h
+                .get_all_by_label("Guitar")
+                .min_by(|a, b| a.rect().top().total_cmp(&b.rect().top()))
+                .expect("track selector");
+            guitar.click();
+            h.run_steps(2);
+            h.get_all_by_label("Rhythm")
+                .min_by(|a, b| a.rect().top().total_cmp(&b.rect().top()))
+                .expect("Rhythm in the track selector")
+                .click();
+            h.run_steps(3);
+            h.get_by_label(tr(
+                "Apply \"Pop Clean\" (factory)",
+                "Aplicar \"Pop Clean\" (fábrica)",
+            ));
+            assert!(h.query_by_label(apply).is_none());
+            h.get_by_label(tr("Rig details", "Detalhes do timbre"))
+                .click();
+            h.run_steps(3);
+            let dry = tr("Use bypassed board", "Usar pedaleira com pedais desligados");
+            h.get_by_label(dry);
+            super::save(&mut h, dir, &format!("{basename}_bypassed"));
+            h.get_by_label(dry).click();
+            h.run_steps(3);
+            h.get_by_label(tr(
+                "Tone applied to the pedal chain.",
+                "Timbre aplicado à cadeia de pedais.",
+            ));
         }
     }
 }

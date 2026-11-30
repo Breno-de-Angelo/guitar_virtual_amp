@@ -110,6 +110,58 @@ fn rse_gp6_compressed_and_plain_keep_only_the_opening_rail() {
 }
 
 #[test]
+fn rse_bypassed_board_is_bit_identical_to_dry_until_its_footswitch_is_on() {
+    use crate::backend::pedals::pedal::PedalChain;
+    let xml = DEMO.replace("<Effect id=\"Fender Twin\"><Bypass/></Effect>",
+        "<Effect id='Mesa'><Bypass/><Parameters>0.7 0.5 0.5 0.5</Parameters></Effect><Effect id='E30_EqGEq'><Bypass/></Effect>");
+    let score = load_score_bytes(&zip_score(&xml), None).unwrap();
+    let track = &score.tracks[1];
+    let tone = track.file_tone.as_ref().unwrap();
+    assert!(tone.chain().is_none());
+    assert_eq!(
+        crate::shared::tab::tone::guess_tone(track)
+            .unwrap()
+            .factory_preset,
+        "Pop Clean"
+    );
+    let mut pedals = tone.bypassed_chain().unwrap();
+    assert_eq!(
+        pedals
+            .iter()
+            .map(|p| (p.description.name(), p.enabled))
+            .collect::<Vec<_>>(),
+        [("Amp", false), ("EQ", false)]
+    );
+    // Every possible i16 input, including both rails, across uneven callback blocks.
+    let input: Vec<i16> = (i16::MIN..=i16::MAX).collect();
+    let render = |pedals| {
+        let mut chain = PedalChain::from_description(pedals);
+        let mut out = input.clone();
+        for block in out.chunks_mut(127) {
+            chain.process_block(block);
+        }
+        out.iter().zip(&input).filter(|(a, b)| a != b).count()
+    };
+    let dry = render(pedals.clone());
+    pedals[0].enabled = true;
+    let on = render(pedals);
+    eprintln!(
+        "RSE changed samples out of {}: bypassed={dry}, amp enabled={on}",
+        input.len()
+    );
+    assert_eq!(dry, 0);
+    assert!(on > 60_000);
+    assert!(
+        score.tracks[0]
+            .file_tone
+            .as_ref()
+            .unwrap()
+            .bypassed_chain()
+            .is_none()
+    );
+}
+
+#[test]
 fn rse_maps_common_models_and_clamps_knobs_without_shifting_them() {
     let knobs = Knobs::parse("1.5 NaN -3 broken");
     let amp_of = |id| match map_gear(id, &knobs).unwrap() {
@@ -179,7 +231,15 @@ fn rse_unsupported_or_excessive_gear_never_applies_an_empty_or_partial_board() {
     };
     let tone = track_sounds(&make(slots), 1).pop().unwrap().tone.unwrap();
     assert!(tone.chain().is_none());
+    assert!(
+        tone.bypassed_chain().is_none(),
+        "an active unknown model is not dry"
+    );
     assert_eq!(tone.slots[0].name, "New Model");
+    for slots in ["<Effect/>", "<Effect id='Unknown'><Bypass/></Effect>"] {
+        let sound = track_sounds(&make(slots), 1).pop().unwrap();
+        assert!(sound.tone.and_then(|t| t.bypassed_chain()).is_none());
+    }
     let too_many = track_sounds(&make(&"<Effect id='Delay'/>".repeat(17)), 1)
         .pop()
         .unwrap()
@@ -257,6 +317,7 @@ fn rse_local_coverage() {
     files.sort();
     let (mut tracks, mut available, mut mapped, mut bypassed, mut slots, mut partial, mut errors) =
         (0, 0, 0, 0, 0, 0, 0);
+    let mut dry_templates = 0;
     let (mut guitar_bass, mut guitar_bass_available) = (0, 0);
     let mut names = BTreeMap::new();
     let mut unknown = BTreeMap::new();
@@ -316,6 +377,7 @@ fn rse_local_coverage() {
                 continue;
             };
             let active = tone.chain().is_some();
+            dry_templates += usize::from(tone.bypassed_chain().is_some());
             available += active as usize;
             guitar_bass_available += (active && strings) as usize;
             partial += (active && tone.slots.iter().any(|s| s.pedal.is_none())) as usize;
@@ -332,7 +394,7 @@ fn rse_local_coverage() {
         }
     }
     eprintln!(
-        "RSE files={} errors={errors} tracks={tracks} active_file_boards={available} partial={partial} guitar_bass={guitar_bass_available}/{guitar_bass} mapped_slots={mapped}/{slots} bypassed={bypassed} distinct_ids={} unknown_ids={}",
+        "RSE files={} errors={errors} tracks={tracks} active_file_boards={available} dry_templates={dry_templates} partial={partial} guitar_bass={guitar_bass_available}/{guitar_bass} mapped_slots={mapped}/{slots} bypassed={bypassed} distinct_ids={} unknown_ids={}",
         files.len(),
         names.len(),
         unknown.len()

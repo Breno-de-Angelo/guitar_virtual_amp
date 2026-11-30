@@ -36,20 +36,34 @@ impl FileTone {
         self.issue.is_none() && self.slots.iter().any(|s| s.enabled && s.pedal.is_some())
     }
 
-    /// Called on Apply, not while drawing the chip. Bypassed mapped slots keep
-    /// their footswitch state; unmapped slots never become invented pedals.
+    /// Offer a dry template only if the author bypassed *every* slot and
+    /// there's something to edit. An active unknown model isn't a dry rig.
+    pub fn is_bypassed_rig(&self) -> bool {
+        self.issue.is_none()
+            && self.slots.iter().all(|s| !s.enabled)
+            && self.slots.iter().any(|s| s.pedal.is_some())
+    }
+
+    /// The primary suggestion. A dry template must not displace the GM guess.
     pub fn chain(&self) -> Option<Vec<PedalInstance>> {
-        self.has_active_pedals().then(|| {
-            self.slots
-                .iter()
-                .filter_map(|s| {
-                    Some(PedalInstance {
-                        enabled: s.enabled,
-                        description: s.pedal.clone()?,
-                    })
+        self.has_active_pedals().then(|| self.mapped_slots())
+    }
+
+    /// Only for the explicit “Use bypassed board” action in rig details.
+    pub fn bypassed_chain(&self) -> Option<Vec<PedalInstance>> {
+        self.is_bypassed_rig().then(|| self.mapped_slots())
+    }
+
+    fn mapped_slots(&self) -> Vec<PedalInstance> {
+        self.slots
+            .iter()
+            .filter_map(|s| {
+                Some(PedalInstance {
+                    enabled: s.enabled,
+                    description: s.pedal.clone()?,
                 })
-                .collect()
-        })
+            })
+            .collect()
     }
 }
 
