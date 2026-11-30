@@ -880,7 +880,7 @@ fn paint_tab_bar(staff: &TabStaff, hover: Option<Pos2>) -> Option<NoteKey> {
                     if hover.is_some_and(|pos| rect.expand2(vec2(5.0, 1.0)).contains(pos)) { hovered_mark = Some(key); }
                     painter.rect_stroke(rect.expand(1.0), 2.0, Stroke::new(1.0_f32, color), egui::StrokeKind::Outside);
                 }
-                if let Some(ms) = staff.timing_marks.and_then(|m| m.get(&key)) {
+                if mark.is_some() && let Some(ms) = staff.timing_marks.and_then(|m| m.get(&key)) {
                     timing_marker(painter, rect, *ms, palette.text);
                 }
                 painter.galley(rect.min + vec2(1.0, -1.0), galley, color);

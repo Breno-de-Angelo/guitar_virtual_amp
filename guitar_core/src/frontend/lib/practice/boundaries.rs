@@ -76,6 +76,35 @@ fn practice_timing_one_pick_does_not_fill_overlapping_repeats() {
 }
 
 #[test]
+fn practice_timing_a_miss_is_scored_before_its_late_explanation() {
+    let settings = PracticeSettings {
+        tolerance_secs: 0.050,
+        ..Default::default()
+    };
+    let mut s = PracticeSession::new(vec![expected(0, 0.250, &[55])], SR, settings);
+    let mut audio = vec![0.0; (0.6 * SR) as usize];
+    add(&mut audio, 0.345, &[55], 0.16);
+    let cut = (0.37 * SR) as usize; // past goal + normal pitch look-ahead, before outer look-ahead
+    super::tests::play(&mut s, &audio[..cut], 0.0);
+    assert_eq!(s.marks().get(&key(0, 0)), Some(&false));
+    assert_eq!((s.stats().notes_judged, s.stats().notes_hit), (1, 0));
+    assert!(!s.timing_marks().contains_key(&key(0, 0)));
+    // Even an immediate knob change must not rescore the note or rewrite
+    // the historical goal. The late attack can annotate only this row.
+    s.settings.tolerance_secs = 0.200;
+    super::tests::play(&mut s, &audio[cut..], cut as f64 / SR);
+    check_time(&s, key(0, 0), 95);
+    assert_eq!((s.stats().notes_judged, s.stats().notes_hit), (1, 0));
+    let take = s.take_run_timing();
+    assert_eq!(
+        (take.summary.judged, take.summary.matched, take.summary.timing_misses),
+        (1, 0, 1)
+    );
+    assert_eq!(take.attempts.len(), 1);
+    assert_eq!(take.attempts[0].outside_tolerance_ms, Some(50));
+}
+
+#[test]
 fn practice_timing_miss_prefers_a_valid_pick_and_cannot_borrow_a_neighbor() {
     // A stronger 100 ms-late A must not hide the quite soft, on-time A.
     // One D attack is inside the next beat's window. A hit on that D
