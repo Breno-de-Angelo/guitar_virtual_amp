@@ -8,6 +8,8 @@ use crate::{
     shared::pedals::{PedalDescription, PedalInstance},
 };
 
+pub use super::looper::{LooperIssue, LooperSession, LooperStatus};
+
 pub trait Pedal: Send {
     fn apply_effect(&mut self, input: i16) -> i16;
 
@@ -44,6 +46,8 @@ pub trait Pedal: Send {
 
 pub struct PedalChain {
     pedals: Vec<PedalEntry>,
+    // Only the explicitly prepared mono renderer may check out live loop audio.
+    live_loopers: bool,
 }
 
 /// One live pedal in the chain: whether it's bypassed, the discriminant of
@@ -64,17 +68,30 @@ impl Default for PedalChain {
 
 impl PedalChain {
     pub fn new() -> Self {
-        PedalChain { pedals: Vec::new() }
+        PedalChain { pedals: Vec::new(), live_loopers: false }
     }
 
+    /// Independent instances for reamping, analysis and multichannel processing;
+    /// a cloned UI description never grants these renderers a live writer.
     pub fn from_description(description: Vec<PedalInstance>) -> Self {
+        Self::build(description, false)
+    }
+
+    /// Mono live renderer. Prepared loop sessions follow their identity through
+    /// chain edits; unprepared loopers pass the dry signal without allocating.
+    pub fn from_live_description(description: Vec<PedalInstance>) -> Self {
+        Self::build(description, true)
+    }
+
+    fn build(description: Vec<PedalInstance>, live_loopers: bool) -> Self {
         PedalChain {
+            live_loopers,
             pedals: description
                 .into_iter()
                 .map(|instance| PedalEntry {
                     enabled: instance.enabled,
                     kind: std::mem::discriminant(&instance.description),
-                    pedal: Self::build_pedal(instance.description),
+                    pedal: Self::build_pedal(instance.description, live_loopers),
                 })
                 .collect(),
         }
@@ -89,7 +106,7 @@ impl PedalChain {
     /// since positions no longer line up 1:1 with the previous chain.
     pub fn apply_description(&mut self, description: Vec<PedalInstance>) {
         if description.len() != self.pedals.len() {
-            *self = Self::from_description(description);
+            *self = Self::build(description, self.live_loopers);
             return;
         }
 
@@ -100,12 +117,12 @@ impl PedalChain {
                 new_kind == entry.kind && entry.pedal.update_in_place(&instance.description);
             if !updated_in_place {
                 entry.kind = new_kind;
-                entry.pedal = Self::build_pedal(instance.description);
+                entry.pedal = Self::build_pedal(instance.description, self.live_loopers);
             }
         }
     }
 
-    fn build_pedal(pedal_description: PedalDescription) -> Box<dyn Pedal> {
+    fn build_pedal(pedal_description: PedalDescription, live_loopers: bool) -> Box<dyn Pedal> {
         match pedal_description {
                     PedalDescription::Reverb(params) => {
                         Box::new(Reverb::new(params)) as Box<dyn Pedal>
@@ -151,7 +168,7 @@ impl PedalChain {
                         Box::new(PitchShifter::new(params)) as Box<dyn Pedal>
                     }
                     PedalDescription::Looper(params) => {
-                        Box::new(Looper::new(params)) as Box<dyn Pedal>
+                        Box::new(Looper::new(params, live_loopers)) as Box<dyn Pedal>
                     }
             PedalDescription::Cabinet(params) => {
                 Box::new(Cabinet::new(params)) as Box<dyn Pedal>
@@ -197,11 +214,19 @@ pub struct MultiChannelPedalChain {
 impl MultiChannelPedalChain {
     /// Builds `channel_count` independent chains, each freshly constructed from a
     /// clone of `description`. `channel_count` is clamped to at least 1.
-    pub fn from_description(description: Vec<PedalInstance>, channel_count: usize) -> Self {
+    /// There is no per-channel looper session in a single mono description.
+    /// Pass that pedal through rather than letting N callbacks record into one
+    /// live take (or allocate N isolated, minute-long stores in the callback).
+    pub fn from_description(mut description: Vec<PedalInstance>, channel_count: usize) -> Self {
         let channel_count = channel_count.max(1);
+        for instance in &mut description {
+            if let PedalDescription::Looper(p) = &mut instance.description {
+                p.session = None;
+            }
+        }
         MultiChannelPedalChain {
             channels: (0..channel_count)
-                .map(|_| PedalChain::from_description(description.clone()))
+                .map(|_| PedalChain::from_live_description(description.clone()))
                 .collect(),
         }
     }
@@ -267,6 +292,7 @@ mod tests {
             PedalDescription::Looper(LooperParams {
                 max_loop_seconds: 1.0,
                 command: LooperCommand::Record,
+                ..Default::default()
             }),
         )]);
 
@@ -281,6 +307,7 @@ mod tests {
             LooperParams {
                 max_loop_seconds: 1.0,
                 command: LooperCommand::Play,
+                ..Default::default()
             },
         ))]);
 
@@ -298,6 +325,7 @@ mod tests {
             PedalInstance::new(PedalDescription::Looper(LooperParams {
                 max_loop_seconds: 1.0,
                 command: LooperCommand::Record,
+                ..Default::default()
             })),
             PedalInstance::new(PedalDescription::Amp(AmpParams::default())),
         ]);
@@ -313,6 +341,7 @@ mod tests {
             PedalInstance::new(PedalDescription::Looper(LooperParams {
                 max_loop_seconds: 1.0,
                 command: LooperCommand::Play,
+                ..Default::default()
             })),
             PedalInstance::new(PedalDescription::Amp(AmpParams {
                 gain: 2.0,
@@ -325,6 +354,53 @@ mod tests {
         // isn't silence (i.e. the buffer wasn't wiped).
         let played_back: Vec<i16> = recorded.iter().map(|_| chain.process_sample(0)).collect();
         assert!(played_back.iter().any(|&s| s != 0));
+    }
+
+    #[test]
+    fn live_loopers_follow_identity_through_a_swap_and_a_length_change() {
+        let pedal = |p: &LooperParams| PedalInstance::new(PedalDescription::Looper(p.clone()));
+        let mut a = LooperParams::default();
+        a.prepare_live(1000, 120.0, 4).unwrap();
+        let mut b = a.clone();
+        b.session = None; // duplicate on the UI thread
+        b.prepare_live(1000, 120.0, 4).unwrap();
+        assert_ne!(a.session, b.session);
+        a.set_transport(LooperCommand::Record);
+        let mut chain = PedalChain::from_live_description(vec![pedal(&a), pedal(&b)]);
+        chain.process_sample(111); chain.process_sample(222);
+        a.set_transport(LooperCommand::Stop); b.set_transport(LooperCommand::Record);
+        chain.apply_description(vec![pedal(&a), pedal(&b)]);
+        chain.process_sample(-33); chain.process_sample(-44);
+        b.set_transport(LooperCommand::Play);
+        chain.apply_description(vec![pedal(&b), pedal(&a)]);
+        assert_eq!([chain.process_sample(0), chain.process_sample(0)], [-33, -44]);
+        a.set_transport(LooperCommand::Play);
+        chain.apply_description(vec![pedal(&a)]);
+        assert_eq!([chain.process_sample(0), chain.process_sample(0)], [111, 222]);
+    }
+
+    #[test]
+    fn offline_and_multichannel_renderers_cannot_take_an_unclaimed_live_session() {
+        let pedal = |p: &LooperParams| PedalInstance::new(PedalDescription::Looper(p.clone()));
+        let mut p = LooperParams::default();
+        p.prepare_live(1000, 120.0, 4).unwrap();
+        p.set_transport(LooperCommand::Record);
+        let mut live = PedalChain::from_live_description(vec![pedal(&p)]);
+        live.process_sample(222); p.set_transport(LooperCommand::Stop);
+        live.apply_description(vec![pedal(&p)]);
+        drop(live); // isolation cannot depend on the original writer still existing
+        p.set_transport(LooperCommand::Record);
+        let mut offline = PedalChain::from_description(vec![pedal(&p)]);
+        offline.process_sample(-999);
+        let mut multi = MultiChannelPedalChain::from_description(vec![pedal(&p)], 2);
+        assert_eq!(multi.process_frame(&[33, -44]), [33, -44]);
+        let s = p.session.as_ref().unwrap().status();
+        assert_eq!((s.command, s.length_samples), (LooperCommand::Stop, 1));
+        p.set_transport(LooperCommand::Play);
+        offline.apply_description(vec![pedal(&p)]);
+        assert_eq!(offline.process_sample(0), -999);
+        let mut live = PedalChain::from_live_description(vec![pedal(&p)]);
+        assert_eq!(live.process_sample(0), 222);
     }
 
     /// The output callback processes blocks; it must sound exactly like the

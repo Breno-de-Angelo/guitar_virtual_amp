@@ -6,7 +6,7 @@
 
 use guitar_core::shared::pedals::{
     AmpParams, AmpVoicing, CabinetParams, ChorusParams, CompressorParams, DelayParams,
-    DistortionParams, EqParams, LooperCommand, LooperParams, NoiseGateParams, OctaverParams,
+    DistortionParams, EqParams, LooperParams, NoiseGateParams, OctaverParams,
     PedalDescription, PedalInstance, PhaserParams, PitchShifterParams, ReverbParams,
     TremoloParams, WahWahParams,
 };
@@ -478,10 +478,7 @@ fn factory_presets() -> Vec<Preset> {
                     mix: 0.55,
                     damping: 0.2,
                 }),
-                PedalDescription::Looper(LooperParams {
-                    max_loop_seconds: 30.0,
-                    command: LooperCommand::Idle,
-                }),
+                PedalDescription::Looper(LooperParams::default()),
             ],
         ),
     ]

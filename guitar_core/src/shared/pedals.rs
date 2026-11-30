@@ -350,43 +350,52 @@ impl Default for DistortionParams {
     }
 }
 
-/// Transport command for the Looper pedal. Sent from the UI (buttons, not a
-/// slider) through `LooperParams::command` so it round-trips over the existing
-/// `PedalDescription` update channel like any other parameter.
+pub use crate::backend::pedals::pedal::{LooperIssue, LooperSession, LooperStatus};
+
+/// A base take plus at most three independent overdubs, in punch order.
+pub const LOOPER_LAYERS: usize = 4;
+pub const LOOPER_MAX_SECONDS: u32 = 60;
+
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum LooperCommand {
-    /// Pass audio through unchanged; no recording/playback happening.
     #[default]
     Idle,
-    /// Record incoming audio into the loop buffer while passing it through dry.
+    /// Capture always runs forwards at the live rate; speed/direction apply on playback.
+    /// Begin a replacement base take, never append to a previous recording.
     Record,
-    /// Play the recorded buffer back on a loop.
+    /// Monitor live input plus the sealed layers.
     Play,
-    /// Play the recorded buffer back on a loop while mixing in and writing back
-    /// (layering) the live input at the current playback position.
+    /// Punch a new layer at the playhead (normal speed, forward only).
     Overdub,
-    /// Stop transport (see `Looper::apply_effect` doc comment for exact
-    /// stopped-state audio behavior).
     Stop,
-    /// Empty the recorded buffer and reset playback position.
     Clear,
 }
 
-/// NOTE: because `PedalChain` is rebuilt wholesale from `Vec<PedalDescription>`
-/// on every chain edit (see CLAUDE.md's "Pedal chain" architecture notes), this
-/// looper's recorded buffer is lost whenever ANY pedal in the chain changes, not
-/// just this one -- moving the transport command (Record/Play/Overdub/Stop/Clear)
-/// live is a limitation of the current single-shot chain-rebuild architecture.
-/// This is tracked as a known limitation for a future architectural revisit
-/// (e.g. giving pedals a way to receive in-place parameter updates instead of a
-/// full rebuild), not something to silently work around here.
-#[derive(Copy, Clone, Debug, PartialEq, Serialize, Deserialize)]
+/// Persist preferences, not sample data, pending edits or metronome snapshots.
+/// An unprepared description is cheap to construct, clone and deserialize.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct LooperParams {
-    /// Capacity of the loop buffer, in seconds. Determines how long a loop can be
-    /// before older audio would need to be discarded/truncated.
+    /// Free recording limit. Fixed bars override this preference, not the 60 s physical limit.
     pub max_loop_seconds: f32,
-    /// Current transport command, set by the UI's transport buttons.
     pub command: LooperCommand,
+    /// First-take length: 0 = free, or exactly 1, 2 or 4 whole bars.
+    pub bars: u8,
+    pub half_speed: bool,
+    pub reverse: bool,
+    /// Linear playback gains, 0 (mute) through 2; 1 is unity.
+    pub levels: [f32; LOOPER_LAYERS],
+    #[serde(skip)]
+    pub session: Option<LooperSession>,
+    #[doc(hidden)]
+    #[serde(skip)]
+    pub timing: (u32, f32, u32), // actual stream Hz, metronome BPM and beats/bar
+    #[doc(hidden)]
+    #[serde(skip)]
+    pub transport_id: u64,
+    #[doc(hidden)]
+    #[serde(skip)]
+    pub edit: (u64, bool), // edge id, true = redo
 }
 
 impl Default for LooperParams {
@@ -394,7 +403,38 @@ impl Default for LooperParams {
         Self {
             max_loop_seconds: 30.0,
             command: LooperCommand::Idle,
+            bars: 0,
+            half_speed: false,
+            reverse: false,
+            levels: [1.0; LOOPER_LAYERS],
+            session: None,
+            timing: (crate::shared::config::GLOBAL_CONFIG.sample_rate as u32, 120.0, 4),
+            transport_id: 0,
+            edit: (0, false),
         }
+    }
+}
+
+impl LooperParams {
+    /// UI thread, before sending a live chain. Reuse the session on ordinary edits;
+    /// set `session = None` before preparing a *duplicate* for an independent pedal.
+    pub fn prepare_live(&mut self, sample_rate: u32, bpm: f32, beats_per_bar: u32) -> Result<(), &'static str> {
+        LooperSession::prepare(self, sample_rate, bpm, beats_per_bar)
+    }
+
+    /// Also works for repeated requests for the same command, e.g. Record after
+    /// the previous first take automatically entered Play. Resending params alone is inert.
+    pub fn set_transport(&mut self, command: LooperCommand) {
+        self.command = command;
+        self.transport_id = self.transport_id.wrapping_add(1);
+    }
+
+    pub fn undo(&mut self) {
+        self.edit = (self.edit.0.wrapping_add(1), false);
+    }
+
+    pub fn redo(&mut self) {
+        self.edit = (self.edit.0.wrapping_add(1), true);
     }
 }
 
