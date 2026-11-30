@@ -166,6 +166,12 @@ impl LatencyProbe {
                 self.pending = None;
                 self.next_pulse_at = Some(Instant::now() + GAP);
                 self.state = ProbeState::Running { done: self.pulses_sent, of: PULSES };
+            } else if self.requested_at.elapsed() > Duration::from_secs(2) {
+                self.running = false;
+                self.state = ProbeState::Failed(tr(
+                    "The audio stream stopped during measurement. Check the devices and try again.",
+                    "O fluxo de áudio parou durante a medição. Confira os dispositivos e tente de novo.",
+                ).into());
             }
         }
     }
@@ -210,6 +216,19 @@ mod tests {
         }
         assert_eq!(find_onset(&samples, 1000, 500), Some(500));
         assert_eq!(find_onset(&vec![0.001; 2000], 1000, 500), None);
+    }
+
+    #[test]
+    fn a_pulse_followed_by_a_stopped_stream_does_not_wait_forever() {
+        let controls = AudioControls::default();
+        let mut probe = LatencyProbe::new(1000.0);
+        probe.start(0);
+        probe.next_pulse_at = None;
+        probe.pending = Some(0);
+        probe.requested_at = Instant::now() - Duration::from_secs(3);
+        probe.feed(&[], &controls);
+        assert!(!probe.running());
+        assert!(matches!(probe.state(), ProbeState::Failed(_)));
     }
 
     #[test]
