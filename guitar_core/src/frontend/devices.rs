@@ -8,7 +8,10 @@ use cpal::traits::HostTrait;
 use crossbeam::channel::{Receiver, Sender, bounded};
 use eframe::egui::{self, RichText, Ui};
 
-use crate::backend::capture::{AudioSetup, INPUT_BACKLOG_SAMPLES, OutputShared, switch_input_device, switch_output_device};
+use crate::backend::capture::{
+    AudioSetup, INPUT_BACKLOG_SAMPLES, OutputShared, OutputStream, OutputTelemetrySnapshot,
+    switch_input_device, switch_output_device,
+};
 use crate::frontend::style::{self, Palette};
 use crate::shared::i18n::tr;
 use crate::trf;
@@ -16,7 +19,7 @@ use crate::shared::config::{BUFFER_SIZE_OPTIONS_FRAMES, GLOBAL_CONFIG};
 use crate::shared::pedals::PedalInstance;
 use crate::shared::settings::{AppSettings, save_settings};
 
-type StreamResult = Result<cpal::Stream, String>;
+type StreamResult<T = cpal::Stream> = Result<T, String>;
 
 fn is_valid_device(name: &str, input: bool) -> bool {
     let lower = name.to_lowercase();
@@ -178,15 +181,15 @@ pub struct DeviceManager {
     pub available_outputs: Vec<String>,
     pub selected_output: String,
     input_stream: Option<cpal::Stream>,
-    output_stream: Option<cpal::Stream>,
+    output_stream: Option<OutputStream>,
     input_tx: Sender<i16>,
     shared: OutputShared,
     pub buffer_frames: u32,
     /// Nominal round-trip buffer latency in seconds.
     pub configured_latency_secs: f32,
     switching_input: Option<Receiver<StreamResult>>,
-    switching_output: Option<Receiver<StreamResult>>,
-    switching_buffer: Option<Receiver<(StreamResult, StreamResult)>>,
+    switching_output: Option<Receiver<StreamResult<OutputStream>>>,
+    switching_buffer: Option<Receiver<(StreamResult, StreamResult<OutputStream>)>>,
     refreshing_inputs: Option<Receiver<Vec<String>>>,
     refreshing_outputs: Option<Receiver<Vec<String>>>,
     /// Why the last stream (re)build failed, shown on the Settings page and
@@ -275,6 +278,20 @@ impl DeviceManager {
         self.input_stream.is_some() && self.output_stream.is_some()
     }
 
+    /// Queue one speaker check on the current output only. False when no
+    /// output is installed; no request is saved for a later device.
+    pub fn request_test_tone(&self) -> bool {
+        let Some(output) = &self.output_stream else { return false };
+        output.request_test_tone();
+        true
+    }
+
+    /// Nonblocking cumulative stats for the installed output. `None` if
+    /// there is no output or publication raced this read; poll next frame.
+    pub fn output_telemetry(&self) -> Option<OutputTelemetrySnapshot> {
+        self.output_stream.as_ref()?.telemetry()
+    }
+
     /// What the streams are doing. The top bar shows `short_label()` in
     /// place of the latency and DSP load when it isn't `Running`.
     pub fn status(&self) -> AudioStatus {
@@ -324,6 +341,9 @@ impl DeviceManager {
                 Ok(stream) => self.output_stream = Some(stream),
                 Err(e) => self.error = Some(trf!("Output device: {e}", "Dispositivo de saída: {e}")),
             }
+        }
+        if let Some(e) = self.output_stream.as_ref().and_then(OutputStream::take_error) {
+            self.error = Some(trf!("Output device: {e}", "Dispositivo de saída: {e}"));
         }
         if let Some(rx) = &self.refreshing_inputs
             && let Ok(list) = rx.try_recv()

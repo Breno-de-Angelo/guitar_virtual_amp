@@ -48,7 +48,8 @@
 //!
 //! ## Instrumentation
 //!
-//! Two pieces of data are now exposed on `AudioSetup` for a future UI overlay:
+//! The live [`OutputStream::telemetry`] snapshot uses the negotiated sample rate and actual
+//! delivered frames; a fresh stream starts a fresh set of counters. Older meters also use:
 //!
 //! - `AudioSetup::configured_latency_secs` — the nominal round-trip buffer latency in seconds
 //!   (`GLOBAL_CONFIG.buffer_size / GLOBAL_CONFIG.sample_rate`), computed once at stream setup.
@@ -59,6 +60,10 @@
 //!   the callback's expected period (`buffer_size / sample_rate`) to flag when processing is
 //!   eating into the realtime budget. It's cheap (one atomic store per callback, no
 //!   allocation) and safe to read from any thread.
+
+mod output_probe;
+pub use output_probe::OutputTelemetrySnapshot;
+use output_probe::{OutputProbe, TestTone};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use crossbeam::channel::{bounded, Receiver, Sender};
@@ -173,8 +178,9 @@ impl OutputRenderer {
     /// Renders `frames` mono samples, calling `write(frame_index, guitar,
     /// click)` for each. Pulls input from `input_rx` (silence if it runs
     /// dry), applies the input gain, runs the chain on whole blocks, and
-    /// forwards the processed guitar (without the click, which would fool
-    /// the tuner and practice mode) to the visualizer.
+    /// forwards the selected guitar tap (without playback sounds, which would
+    /// fool the tuner and practice mode) to the visualizer. Returns the number
+    /// of input frames we actually had to replace with silence.
     fn render(
         &mut self,
         frames: usize,
@@ -182,7 +188,8 @@ impl OutputRenderer {
         input_rx: &Receiver<i16>,
         audio_tx: &Sender<i16>,
         mut write: impl FnMut(usize, i16, i16),
-    ) {
+    ) -> usize {
+        let mut missing = 0;
         for msg in pedal_rx.try_iter() {
             self.pedal_chain.apply_description(msg);
         }
@@ -201,7 +208,10 @@ impl OutputRenderer {
             let block = &mut self.block[..len];
             let mut peak: i16 = 0;
             for sample in block.iter_mut() {
-                let raw = input_rx.try_recv().unwrap_or(0);
+                let raw = input_rx.try_recv().unwrap_or_else(|_| {
+                    missing += 1;
+                    0
+                });
                 *sample = if unity {
                     raw
                 } else {
@@ -234,6 +244,7 @@ impl OutputRenderer {
             self.controls.count_analysis_samples(delivered);
             done += len;
         }
+        missing
     }
 }
 
@@ -254,18 +265,44 @@ pub struct OutputShared {
     pub record_tx: Sender<f32>,
 }
 
-/// Mixes one output frame: guitar + click + song, through the master
-/// volume. Returns `(speaker sample, sample to record)` in -1..1.
+/// Mixes one output frame. The speaker-check tone already has its own
+/// capped master gain and is never part of either recording source.
 #[inline]
-fn mix_frame(guitar: i16, click: i16, song: f32, volume: f32, source: Option<RecordSource>) -> (f32, f32) {
+fn mix_frame(guitar: i16, click: i16, song: f32, volume: f32, source: Option<RecordSource>, speaker_tone: f32) -> (f32, f32) {
     let guitar = guitar as f32 / i16::MAX as f32;
     let full = guitar + click as f32 / i16::MAX as f32 + song;
-    let out = (full * volume).clamp(-1.0, 1.0);
+    let out = (full * volume + speaker_tone).clamp(-1.0, 1.0);
     let recorded = match source {
         Some(RecordSource::Guitar) => guitar,
         _ => full.clamp(-1.0, 1.0),
     };
     (out, recorded)
+}
+
+/// The live and offline paths use the same speaker/recorder mix. The
+/// analysis tap is already complete by the time `render` calls `write`.
+fn render_mix(
+    renderer: &mut OutputRenderer,
+    shared: &OutputShared,
+    song: &[f32],
+    tone: &mut TestTone,
+    tone_requested: bool,
+    mut write: impl FnMut(usize, f32),
+) -> usize {
+    let volume = shared.controls.effective_volume();
+    tone.begin_callback(tone_requested, volume);
+    let record = shared.controls.record_source();
+    let mut peak = 0.0f32;
+    let missing = renderer.render(song.len(), &shared.pedal_rx, &shared.input_rx, &shared.audio_tx, |i, guitar, click| {
+        let (out, recorded) = mix_frame(guitar, click, song[i], volume, record, tone.next_sample());
+        peak = peak.max(out.abs());
+        if record.is_some() {
+            let _ = shared.record_tx.try_send(recorded);
+        }
+        write(i, out);
+    });
+    shared.controls.record_output_peak(peak);
+    missing
 }
 
 /// Length of the metronome's click sound, in samples at `GLOBAL_CONFIG.sample_rate`.
@@ -447,10 +484,44 @@ fn extract_channels<T: Copy>(frame: &[T], channel_count: usize) -> Vec<T> {
     frame.iter().take(channel_count).copied().collect()
 }
 
+/// The actual CPAL output and its own speaker check / counters. Replacing
+/// the stream also replaces the request latch and all telemetry.
+pub struct OutputStream {
+    stream: cpal::Stream,
+    probe: Arc<OutputProbe>,
+    // Move (don't format/log) a pending non-xrun diagnostic to the UI.
+    errors: Arc<crossbeam::queue::ArrayQueue<cpal::Error>>,
+}
+
+// Keep CPAL's usual stream operations (play, pause, etc.) available without
+// allowing replacement of just the device handle under an unrelated probe.
+impl std::ops::Deref for OutputStream {
+    type Target = cpal::Stream;
+    fn deref(&self) -> &Self::Target {
+        &self.stream
+    }
+}
+
+impl OutputStream {
+    /// Queue one quiet, finite speaker check (coalesces; never unmutes).
+    pub fn request_test_tone(&self) {
+        self.probe.request_test_tone();
+    }
+
+    /// Non-consuming. `None` when a callback was publishing; try next frame.
+    pub fn telemetry(&self) -> Option<OutputTelemetrySnapshot> {
+        self.probe.snapshot()
+    }
+
+    pub(crate) fn take_error(&self) -> Option<cpal::Error> {
+        self.errors.pop()
+    }
+}
+
 pub struct AudioSetup {
     /// `None` when the app runs without audio (see [`AudioSetup::without_audio`]).
     pub input_stream: Option<cpal::Stream>,
-    pub output_stream: Option<cpal::Stream>,
+    pub output_stream: Option<OutputStream>,
     pub input_tx: Sender<i16>,
     pub pedal_tx: Sender<Vec<PedalInstance>>,
     // Kept around so the output stream can be rebuilt on a different device later
@@ -688,31 +759,35 @@ fn build_output_stream(
     buffer_frames: u32,
     shared: OutputShared,
     initial_pedals: Vec<PedalInstance>,
-) -> Result<(cpal::Stream, Option<u32>), Box<dyn std::error::Error>> {
+) -> Result<(OutputStream, Option<u32>), Box<dyn std::error::Error>> {
     let sample_format = config.sample_format();
     let (stream_config, effective_frames) = resolve_stream_config(&config, buffer_frames);
-    let channels = stream_config.channels;
-    let OutputShared {
-        input_rx,
-        audio_tx,
-        pedal_rx,
-        last_output_callback_ns,
-        metronome_running,
-        metronome_bpm,
-        song_player,
-        controls,
-        record_tx,
-    } = shared;
-    song_player.set_output_rate(stream_config.sample_rate);
+    let channels_usize = usize::from(stream_config.channels).max(1);
+    let rate = stream_config.sample_rate;
+    shared.song_player.set_output_rate(rate);
+    let probe = Arc::new(OutputProbe::new(rate));
+    let callback_probe = probe.clone();
+    let error_probe = probe.clone();
+    let errors = Arc::new(crossbeam::queue::ArrayQueue::new(1));
+    let callback_errors = errors.clone();
+    let on_error = move |err: cpal::Error| {
+        // The error callback may itself be realtime. Keep the first unread
+        // non-xrun diagnostic for the UI without formatting or logging here.
+        let xrun = matches!(err.kind(), cpal::ErrorKind::Xrun);
+        error_probe.record_stream_error(xrun);
+        if !xrun {
+            let _ = callback_errors.push(err);
+        }
+    };
+    let mut tone = TestTone::new(rate);
     // Song audio for the current callback, rendered in one block before the
     // per-frame loop. Sized generously up front so the realtime callback
     // only reallocates if the host hands over an unusually large buffer.
     let mut song_buffer: Vec<f32> = vec![0.0; 8192];
 
     let pedal_chain = PedalChain::from_description(initial_pedals);
-    let metronome_click = MetronomeClick::new(metronome_running, metronome_bpm, controls.clone());
-    let mut renderer = OutputRenderer::new(pedal_chain, metronome_click, controls.clone());
-    let channels_usize = (channels as usize).max(1);
+    let metronome_click = MetronomeClick::new(shared.metronome_running.clone(), shared.metronome_bpm.clone(), shared.controls.clone());
+    let mut renderer = OutputRenderer::new(pedal_chain, metronome_click, shared.controls.clone());
 
     // One callback body for both sample formats: `to_sample` converts the
     // mixed -1..1 value.
@@ -721,21 +796,15 @@ fn build_output_stream(
             move |data: &mut [$ty], _: &cpal::OutputCallbackInfo| {
                 let callback_start = Instant::now();
                 let frames = data.len() / channels_usize;
-                let song = render_song_block(&song_player, &mut song_buffer, frames);
-                let volume = controls.effective_volume();
-                let record = controls.record_source();
-                let mut peak = 0.0f32;
-                renderer.render(frames, &pedal_rx, &input_rx, &audio_tx, |i, guitar, click| {
-                    let (out, recorded) = mix_frame(guitar, click, song[i], volume, record);
-                    peak = peak.max(out.abs());
-                    if record.is_some() {
-                        let _ = record_tx.try_send(recorded);
-                    }
+                let song = render_song_block(&shared.song_player, &mut song_buffer, frames);
+                let requested = callback_probe.take_test_tone_request();
+                let missing = render_mix(&mut renderer, &shared, song, &mut tone, requested, |i, out| {
                     let start = i * channels_usize;
                     data[start..start + channels_usize].fill($to_sample(out));
                 });
-                controls.record_output_peak(peak);
-                last_output_callback_ns.store(callback_start.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                let work_ns = callback_start.elapsed().as_nanos() as u64;
+                shared.last_output_callback_ns.store(work_ns, Ordering::Relaxed);
+                callback_probe.finish_callback(frames, work_ns, missing);
             }
         };
     }
@@ -744,19 +813,19 @@ fn build_output_stream(
         cpal::SampleFormat::I16 => device.build_output_stream(
             stream_config,
             callback!(i16, |v: f32| (v * i16::MAX as f32) as i16),
-            |err| eprintln!("Erro no output stream (I16): {}", err),
+            on_error,
             None,
         )?,
         cpal::SampleFormat::F32 => device.build_output_stream(
             stream_config,
             callback!(f32, |v: f32| v),
-            |err| eprintln!("Erro no output stream (F32): {}", err),
+            on_error,
             None,
         )?,
         _ => return Err(crate::shared::i18n::tr("Output sample format not supported by CPAL", "Formato de amostra de saída não suportado pelo CPAL").into()),
     };
 
-    Ok((stream, effective_frames))
+    Ok((OutputStream { stream, probe, errors }, effective_frames))
 }
 
 /// The output stream's processing without a device, run on demand: for
@@ -768,6 +837,8 @@ fn build_output_stream(
 pub struct OfflineOutput {
     renderer: OutputRenderer,
     shared: OutputShared,
+    tone: TestTone,
+    tone_requested: bool,
     song_buffer: Vec<f32>,
     out: Vec<f32>,
 }
@@ -775,34 +846,27 @@ pub struct OfflineOutput {
 impl OfflineOutput {
     pub fn new(setup: &AudioSetup, initial_pedals: Vec<PedalInstance>) -> Self {
         let shared = setup.output_shared();
-        shared.song_player.set_output_rate(GLOBAL_CONFIG.sample_rate as u32);
+        let rate = GLOBAL_CONFIG.sample_rate as u32;
+        shared.song_player.set_output_rate(rate);
         let metronome_click =
             MetronomeClick::new(shared.metronome_running.clone(), shared.metronome_bpm.clone(), shared.controls.clone());
         let renderer =
             OutputRenderer::new(PedalChain::from_description(initial_pedals), metronome_click, shared.controls.clone());
-        Self { renderer, shared, song_buffer: Vec::new(), out: Vec::new() }
+        Self { renderer, shared, tone: TestTone::new(rate), tone_requested: false, song_buffer: Vec::new(), out: Vec::new() }
+    }
+
+    /// Exercise the same one-shot speaker check without opening a device.
+    pub fn request_test_tone(&mut self) {
+        self.tone_requested = true;
     }
 
     /// Renders `frames` mono samples of what the speakers get (-1..1), as
-    /// one output callback would.
+    /// one output callback would. Never publishes hardware telemetry.
     pub fn render(&mut self, frames: usize) -> &[f32] {
-        let OutputShared { input_rx, audio_tx, pedal_rx, song_player, controls, record_tx, .. } = &self.shared;
-        let song = render_song_block(song_player, &mut self.song_buffer, frames);
-        let volume = controls.effective_volume();
-        let record = controls.record_source();
-        self.out.clear();
+        let song = render_song_block(&self.shared.song_player, &mut self.song_buffer, frames);
         self.out.resize(frames, 0.0);
-        let out = &mut self.out;
-        let mut peak = 0.0f32;
-        self.renderer.render(frames, pedal_rx, input_rx, audio_tx, |i, guitar, click| {
-            let (sample, recorded) = mix_frame(guitar, click, song[i], volume, record);
-            peak = peak.max(sample.abs());
-            if record.is_some() {
-                let _ = record_tx.try_send(recorded);
-            }
-            out[i] = sample;
-        });
-        controls.record_output_peak(peak);
+        let requested = std::mem::take(&mut self.tone_requested);
+        render_mix(&mut self.renderer, &self.shared, song, &mut self.tone, requested, |i, sample| self.out[i] = sample);
         &self.out
     }
 }
@@ -831,14 +895,14 @@ fn default_device_named(default: Option<cpal::Device>, device_name: &str) -> Opt
 /// Finds the named output device, builds a fresh output stream for it (seeded with
 /// `initial_pedals` so the pedal chain doesn't reset to empty), requesting
 /// `buffer_frames` as the callback buffer size, and starts it playing. The new
-/// stream shares everything in `shared` with the one it replaces, including the
-/// callback timing the UI's CPU meter reads.
+/// stream shares the signal path in `shared`, but owns fresh telemetry and
+/// has no pending test-tone request.
 pub fn switch_output_device(
     device_name: &str,
     buffer_frames: u32,
     shared: OutputShared,
     initial_pedals: Vec<PedalInstance>,
-) -> Result<cpal::Stream, String> {
+) -> Result<OutputStream, String> {
     let host = cpal::default_host();
     let devices = host.output_devices().map_err(|e| e.to_string())?;
     let device = devices
@@ -1171,15 +1235,16 @@ mod tests {
             controls.clone(),
         );
         let mut renderer = OutputRenderer::new(PedalChain::new(), metronome, controls.clone());
-        for s in [10, 20, 30] {
+        for s in [10, 0, 30] {
             input_tx.send(s).unwrap();
         }
         let mut out = [99i16; 5];
-        renderer.render(5, &pedal_rx, &input_rx, &audio_tx, |i, s, click| {
+        let missing = renderer.render(5, &pedal_rx, &input_rx, &audio_tx, |i, s, click| {
             assert_eq!(click, 0);
             out[i] = s;
         });
-        assert_eq!(out, [10, 20, 30, 0, 0]);
+        assert_eq!(out, [10, 0, 30, 0, 0]);
+        assert_eq!(missing, 2, "a received silent frame is not input starvation");
         assert!((controls.take_input_peak() - 30.0 / i16::MAX as f32).abs() < 1e-6);
     }
 
@@ -1199,6 +1264,40 @@ mod tests {
         assert_eq!(audio_rx.try_iter().collect::<Vec<_>>(), [1000, -2000, 3000, 0]);
         assert!((setup.controls.take_input_peak() - 3000.0 / i16::MAX as f32).abs() < 1e-6);
         assert!((setup.controls.take_output_peak() - 3000.0 / i16::MAX as f32).abs() < 1e-6);
+    }
+
+    #[test]
+    fn onboarding_test_tone_is_speaker_only_and_obeys_master_and_mute() {
+        let frames = 4096;
+        let peak = |samples: &[f32]| samples.iter().fold(0.0f32, |p, s| p.max(s.abs()));
+        for (dry, source) in [(true, RecordSource::Mix), (false, RecordSource::Guitar)] {
+            let (audio_tx, audio_rx) = bounded(frames);
+            let setup = AudioSetup::without_audio(audio_tx);
+            let mut output = OfflineOutput::new(&setup, Vec::new());
+            assert!(setup.output_stream.is_none());
+            assert_eq!(peak(output.render(16)), 0.0, "no automatic tone");
+            assert!(audio_rx.try_iter().eq(std::iter::repeat_n(0, 16)));
+
+            setup.controls.set_analysis_dry(dry);
+            setup.controls.set_record_source(Some(source));
+            setup.controls.set_output_volume(4.0);
+            output.request_test_tone();
+            let full = peak(output.render(frames));
+            assert!((0.031..=0.03125).contains(&full));
+            assert!(audio_rx.try_iter().eq(std::iter::repeat_n(0, frames)), "analysis tap");
+            assert!(setup.record_rx.try_iter().eq(std::iter::repeat_n(0.0, frames)), "recording");
+            assert_eq!(setup.controls.take_input_peak(), 0.0);
+            assert_eq!(setup.controls.take_output_peak(), full);
+
+            setup.controls.set_muted(true);
+            output.request_test_tone();
+            assert_eq!(peak(output.render(frames)), 0.0);
+            setup.controls.set_muted(false);
+            assert_eq!(peak(output.render(frames)), 0.0, "unmuting does not resume the tone");
+            setup.controls.set_output_volume(0.5);
+            output.request_test_tone();
+            assert!((peak(output.render(frames)) - full * 0.5).abs() < 1e-6);
+        }
     }
 
     #[test]
@@ -1276,10 +1375,10 @@ mod tests {
     #[test]
     fn mix_applies_volume_to_the_speakers_but_not_the_recording() {
         let half = i16::MAX / 2;
-        let (out, recorded) = mix_frame(half, 0, 0.25, 0.5, Some(RecordSource::Mix));
+        let (out, recorded) = mix_frame(half, 0, 0.25, 0.5, Some(RecordSource::Mix), 0.0);
         assert!((out - 0.375).abs() < 1e-3);
         assert!((recorded - 0.75).abs() < 1e-3);
-        let (_, guitar_only) = mix_frame(half, half, 0.25, 0.0, Some(RecordSource::Guitar));
+        let (_, guitar_only) = mix_frame(half, half, 0.25, 0.0, Some(RecordSource::Guitar), 0.0);
         assert!((guitar_only - 0.5).abs() < 1e-3);
     }
 
