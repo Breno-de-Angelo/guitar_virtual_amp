@@ -325,6 +325,10 @@ fn library_shots(dir: &Path, scratch: &Path, filter: &str) {
             harness.step();
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
+        if name.starts_with("tabs_unavailable") {
+            harness.get_by_label(tr("Rescan folder", "Reler pasta"));
+            assert!(harness.query_by_label("0 tabs").is_none(), "a failed scan cannot report a count");
+        }
         save(&mut harness, dir, name);
     }
     if "tabs_search".contains(filter) {

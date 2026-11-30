@@ -143,10 +143,17 @@ fn list_local(recent: Vec<PathBuf>, repo: Option<PathBuf>) -> Result<LocalListin
 }
 
 fn list_library(dir: PathBuf) -> Result<(PathBuf, Vec<TabEntry>), String> {
-    let entries = scan_library_checked(&dir).map_err(|e| trf!(
-        "Can't scan {}: {e}. Reconnect the folder or choose another one.",
-        "Não foi possível ler {}: {e}. Reconecte a pasta ou escolha outra.", dir.display()
-    ))?
+    let entries = scan_library_checked(&dir).map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => trf!(
+            "Library folder not found: {}. Reconnect it or choose another folder.",
+            "Pasta de tabs não encontrada: {}. Reconecte-a ou escolha outra.", dir.display()
+        ),
+        std::io::ErrorKind::PermissionDenied => trf!(
+            "Can't read {}. Check the folder permissions or choose another folder.",
+            "Não foi possível ler {}. Confira as permissões da pasta ou escolha outra.", dir.display()
+        ),
+        _ => trf!("Can't scan {}: {e}", "Não foi possível ler {}: {e}", dir.display()),
+    })?
         .into_iter()
         .map(|path| {
             let folder = path
@@ -431,6 +438,9 @@ impl TabStartPage {
             style::section_title(ui, tr("Library folder", "Pasta de tabs"));
             if self.loading_library.is_some() {
                 ui.spinner();
+            } else if self.library_error.is_some() {
+                // The count is unknown, not zero. Name the recovery action on touch screens too.
+                rescan = ui.button(tr("Rescan folder", "Reler pasta")).clicked();
             } else if self.library_dir.is_some() {
                 ui.label(RichText::new(trf!("{} tabs", "{} tabs", self.library.len())).color(palette.text_dim));
                 rescan = ui.small_button("⟳").on_hover_text(tr("Scan the folder again", "Ler a pasta de novo")).clicked();
@@ -454,7 +464,11 @@ impl TabStartPage {
         ui.horizontal(|ui| {
             #[cfg(not(target_os = "android"))]
             {
-                choose = ui.small_button("📂").on_hover_text(tr("Choose another folder", "Escolher outra pasta")).clicked();
+                choose = if self.library_error.is_some() {
+                    ui.button(tr("Choose another folder...", "Escolher outra pasta...")).clicked()
+                } else {
+                    ui.small_button("📂").on_hover_text(tr("Choose another folder", "Escolher outra pasta")).clicked()
+                };
             }
             ui.add(egui::Label::new(RichText::new(dir.display().to_string()).small().color(palette.text_dim)).truncate());
         });
