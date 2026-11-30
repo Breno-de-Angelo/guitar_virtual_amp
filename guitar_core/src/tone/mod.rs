@@ -422,7 +422,7 @@ pub fn save_presets(est: &Estimate, title: &str, artist: &str, track: &str) -> R
     ] {
         let stem = sanitize_file_stem(&format!("{base}{suffix}"));
         let ir_path = ir_dir.join(format!("{stem}.wav"));
-        matching::write_ir(&ir_path, &candidate.ir(), RENDER_RATE)?;
+        matching::write_cabinet_match(&ir_path, candidate.ir(), RENDER_RATE)?;
         let preset = Preset {
             name: format!("{title} - {track} ({label})"),
             author: Some("estimativa automática".into()),

@@ -111,6 +111,23 @@ pub fn write_ir(path: &Path, ir: &[f32], rate: u32) -> Result<(), String> {
     w.finalize().map_err(|e| e.to_string())
 }
 
+/// Writes a tone match for the live Cabinet. The fit is level-invariant, but
+/// the pedal converts each convolved sample back to i16: a boosted match
+/// can turn into a second distortion stage. Use one gain for the whole IR
+/// so its relative EQ, phase and drive into the preceding pedals don't change.
+/// For any possible player input, `peak(x * h) <= peak(x) * sum(abs(h))`.
+/// A peak measured on the stand-in doesn't give that guarantee on another DI.
+/// Leave already-bounded filters (including unity) alone.
+pub(super) fn write_cabinet_match(path: &Path, mut ir: Vec<f32>, rate: u32) -> Result<(), String> {
+    let bound: f64 = ir.iter().map(|h| f64::from(h.abs())).sum();
+    if bound > 1.0 {
+        // A few i16 counts of margin for the partitioned FFT's rounding.
+        let gain = (0.999 / bound) as f32;
+        ir.iter_mut().for_each(|h| *h *= gain);
+    }
+    write_ir(path, &ir, rate)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -139,6 +156,69 @@ mod tests {
         let e: f32 = ir.iter().map(|v| v * v).sum();
         let early: f32 = ir[..64].iter().map(|v| v * v).sum();
         assert!(early > 0.8 * e);
+    }
+
+    #[test]
+    fn a_saved_match_plays_the_fitted_filter_without_clipping() {
+        use crate::backend::pedals::pedal::PedalChain;
+        use crate::shared::pedals::{CabinetParams, PedalDescription};
+
+        let root = std::env::temp_dir().join(format!("gva_match_cab_{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let path = root.join("match.wav");
+        let load = |ir: &[f32]| {
+            write_cabinet_match(&path, ir.to_vec(), 48_000).unwrap();
+            PedalChain::from_description(vec![
+                PedalDescription::Cabinet(CabinetParams {
+                    ir_path: Some(path.to_string_lossy().into_owned()),
+                    mix: 1.0,
+                    source: None,
+                })
+                .into(),
+            ])
+        };
+        let mut unity = load(&[1.0]);
+        // No tap by itself exceeds 1, but their signed sum on a full-scale
+        // alternating input would reach 2.4. Peak-normalizing taps isn't enough.
+        let taps = [0.8, -0.9, 0.7];
+        let mut matched = load(&taps);
+        std::fs::remove_file(&path).unwrap();
+        std::fs::remove_dir(&root).unwrap();
+
+        let mut impulse = vec![0; 4096];
+        impulse[0] = 20_000;
+        unity.process_block(&mut impulse);
+        let latency = impulse
+            .iter()
+            .position(|&x| x > 19_998)
+            .expect("unity gain");
+        let input: Vec<i16> = (0..4096)
+            .map(|i| {
+                if i % 2 == 0 {
+                    32_767
+                } else if i % 7 == 0 {
+                    -8192
+                } else {
+                    -32_768
+                }
+            })
+            .collect();
+        let mut live = input.clone();
+        live.resize(input.len() + latency, 0);
+        for block in live.chunks_mut(256) {
+            matched.process_block(block);
+        }
+        let gain = 0.999 / taps.iter().map(|v| v.abs()).sum::<f32>();
+        for (i, &actual) in live[latency..].iter().enumerate() {
+            let expected: f32 = taps
+                .iter()
+                .take(i + 1)
+                .enumerate()
+                .map(|(j, tap)| tap * f32::from(input[i - j]))
+                .sum();
+            assert!((f32::from(actual) - gain * expected).abs() < 2.0);
+            assert!(actual != i16::MIN && actual != i16::MAX);
+        }
     }
 
     #[test]

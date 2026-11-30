@@ -23,6 +23,22 @@ Two tone CLI sessions are live in this worktree (the resumed 17:31 session and t
 
 The referee convolves in float (`Candidate::render`), but the live Cabinet clamps each sample back to i16. On the dev baseline, applying the unscaled saved IR to the player's pre-cab render would clip 15.60% / 19.78% / 16.67% / 21.82% of samples on Marshall / Mesa / Plexi / chain (12 items each); on Guitar-TECHS P3, 40.45% / 51.31% / 47.73% on Micamp / separated Micamp / chain. Diagnostic: `cd ~/gva_agents/tone/structure && OPENBLAS_NUM_THREADS=1 ~/gva/venv/bin/python headroom.py ../data/dev-base-s1 ../data/techs-base-s1`. An empirical -1.94 dBFS ceiling measured on the stand-in still clips as much as 5.00% on average on the different player DI. The fresh session will measure a deterministic FIR headroom trim and test the actual saved Cabinet, not change the float referee to manufacture an improvement. This is independent of search/IR shape. Leave `tone/matching.rs`'s new export helper and the single `save_presets` write call to the fresh session.
 
+The export fix is frozen before looking at any new result on the standard 12. `write_cabinet_match` attenuates the whole IR by `0.999 / sum(abs(taps))` only if that sum exceeds 1. Unlike normalizing to the largest individual tap, this bounds the output for *any* i16 guitar signal. Only IRs written by `save_presets` are changed (both search and preset + match); the levels that drive the nonlinear pedals, EQ shape, target generation, ideal float rendering and all search/score math are unchanged. Re-estimate an old preset to regenerate its IR. The tradeoff is playback level: on these dev sets mean pad was 17.1–20.0 dB, resulting group-mean RMS −15 to −26 dBFS, quietest excerpt −41 dBFS. Raise the listening volume **after** the chain, not the input gain. Previously saved files aren't rewritten.
+
+Actual live Cabinet (WAV loaded into `PedalChain`, original i16 pre-cab samples, aligned by its measured 1,023-sample latency), same `features::plain_distance` against clean truth, 12 items per line. This is a separate playback metric, **not** a new ideal-estimator win. No trim vs bounded trim, and bounded trim wins/12:
+
+| Development target | Float referee | Old saved | Fixed saved | Wins | Samples at i16 rails, old → fixed |
+|---|---:|---:|---:|---:|---:|
+| EGDB Marshall | 6.40 | 7.85 | 6.41 | 10 | 15.66% → 0% |
+| EGDB Mesa | 6.35 | 9.85 | 6.36 | 12 | 19.85% → 0% |
+| EGDB Plexi | 6.76 | 7.92 | 6.78 | 8 | 16.73% → 0% |
+| EGDB chain | 5.76 | 8.28 | 5.79 | 10 | 21.89% → 0% |
+| Guitar-TECHS micamp | 5.34 | 9.60 | 5.33 | 11 | 40.59% → 0% |
+| Guitar-TECHS sep-micamp | 6.96 | 10.70 | 6.95 | 10 | 51.49% → 0% |
+| Guitar-TECHS chain | 4.64 | 10.61 | 4.64 | 12 | 47.89% → 0% |
+
+Reproduce on Spark: from `~/gva_agents/tone/structure`, run `bash probe.sh dev cabinet && bash probe.sh techs cabinet && python3 cab_summary.py dev-cabinet.tsv techs-cabinet.tsv`. This also reports max-frequency-gain (passive) and stand-in-peak trims, which still hit the rails on unknown DIs. The independent test `a_saved_match_plays_the_fitted_filter_without_clipping` exercises identity and a signed, overlapping FIR on a full-scale player signal through the real Cabinet. Release build and workspace tests passed on Spark with this fix (426 non-ignored core tests in the isolated checkout).
+
 ## Execution
 
 The Spark has both manifests and all referenced audio/labels. Rust 1.100.0 (AArch64, official distribution SHA-256 verified), Cargo's locked registry artifacts, and Ubuntu's `libasound2-dev=1.2.11-1build2` headers/linker symlink are private under `~/gva_agents/tone`; no administrator changes or GPU use. `source ~/gva_agents/tone/env-tone.sh` sets the private paths and enters `repo/`; `CARGO_BUILD_JOBS=6`.
