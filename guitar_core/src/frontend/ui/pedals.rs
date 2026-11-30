@@ -110,7 +110,8 @@ pub fn pedal_card(
                 collapsed = !collapsed;
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.menu_button("…", |ui| {
+                let more = egui::Button::new("…").min_size(if touch { egui::Vec2::splat(style::TOUCH_TARGET) } else { egui::Vec2::ZERO });
+                let (more, _) = egui::containers::menu::MenuButton::from_button(more).ui(ui, |ui| {
                     if ui.add_enabled(index > 0, egui::Button::new(tr("◀ Move earlier", "◀ Mover para antes"))).clicked() {
                         action = PedalAction::Move(-1);
                     }
@@ -131,9 +132,10 @@ pub fn pedal_card(
                     if ui.button(RichText::new(tr("🗑 Remove", "🗑 Remover")).color(palette.danger)).clicked() {
                         action = PedalAction::Deleted;
                     }
-                })
-                .response
-                .on_hover_text(tr("Pedal options", "Opções do pedal"));
+                });
+                let hint = trf!("{} options", "Opções de {}", instance.description.name());
+                more.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, more.enabled(), &hint));
+                more.on_hover_text(hint);
             });
         });
 

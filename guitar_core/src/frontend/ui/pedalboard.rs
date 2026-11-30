@@ -164,6 +164,7 @@ impl PedalboardPage {
         // fits on one row.
         let narrow = ui.ctx().screen_rect().width() < style::NARROW_WIDTH;
         ui.horizontal_wrapped(|ui| {
+            if narrow { ui.spacing_mut().item_spacing.x = style::space::XS; }
             let palette = Palette::of(ui.ctx());
             let button = style::primary_button(tr("➕ Add pedal", "➕ Adicionar pedal"), &palette);
             let (add, menu) = egui::containers::menu::MenuButton::from_button(button).ui(ui, add_pedal_menu);
@@ -179,9 +180,11 @@ impl PedalboardPage {
                 self.redo(chain);
             }
             if narrow {
-                ui.menu_button("…", |ui| self.more_menu(ui, chain))
-                    .response
-                    .on_hover_text(tr("More actions", "Mais ações"));
+                let button = egui::Button::new("…").min_size(egui::Vec2::splat(style::TOUCH_TARGET));
+                let (more, _) = egui::containers::menu::MenuButton::from_button(button).ui(ui, |ui| self.more_menu(ui, chain));
+                let label = tr("More actions", "Mais ações");
+                more.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, more.enabled(), label));
+                more.on_hover_text(label);
                 return;
             }
             ui.separator();
@@ -423,8 +426,12 @@ fn signal_flow(ui: &mut Ui, chain: &mut [PedalInstance]) {
             let color = palette.category(pedal.description.category());
             let text = RichText::new(pedal.description.name()).small();
             let text = if pedal.enabled { text.color(color).strong() } else { text.color(palette.text_dim).strikethrough() };
+            let chip = egui::Button::new(text).small().frame(false);
+            let chip = if ui.ctx().screen_rect().width() < style::NARROW_WIDTH {
+                chip.min_size(egui::Vec2::splat(style::TOUCH_TARGET))
+            } else { chip };
             if ui
-                .add(egui::Button::new(text).small().frame(false))
+                .add(chip)
                 .on_hover_text(if pedal.enabled {
                     tr("Click to bypass", "Clique para desligar")
                 } else {
@@ -509,6 +516,18 @@ mod tests {
         assert_eq!(chain, a);
         assert!(page.swap_compare(&mut chain));
         assert_eq!(chain, b);
+    }
+
+    #[test]
+    fn phone_signal_chip_responds_near_the_edge_of_its_touch_target() {
+        use crate::frontend::ui::tab_start::row_test::{click, frame, text_rect};
+        let ctx = egui::Context::default();
+        let mut chain = vec![PedalInstance::new(PedalDescription::Amp(Default::default()))];
+        let out = frame(&ctx, 390.0, vec![], |ui| signal_flow(ui, &mut chain));
+        let center = text_rect(&out, "Amp").center();
+        // Beyond the small glyph/old button, still within the new 48×48 target.
+        frame(&ctx, 390.0, click(center + egui::vec2(20.0, 19.0)), |ui| signal_flow(ui, &mut chain));
+        assert!(!chain[0].enabled);
     }
 
     #[test]

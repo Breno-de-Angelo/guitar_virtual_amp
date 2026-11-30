@@ -1323,10 +1323,17 @@ impl TabPlayerPanel {
     /// file, transcribe an audio file, or drop one on the window.
     fn start_actions(&mut self, ui: &mut Ui) {
         let palette = Palette::of(ui.ctx());
+        let narrow = ui.ctx().screen_rect().width() < style::NARROW_WIDTH;
         ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new(tr("Or:", "Ou:")).small().color(palette.text_dim));
+            if !narrow { ui.label(RichText::new(tr("Or:", "Ou:")).small().color(palette.text_dim)); }
             #[cfg(not(target_os = "android"))]
-            if ui.small_button(tr("📂 Open a Guitar Pro file...", "📂 Abrir arquivo Guitar Pro...")).clicked()
+            let open_file = if narrow {
+                ui.button(tr("📂 Open Guitar Pro…", "📂 Abrir Guitar Pro…"))
+            } else {
+                ui.small_button(tr("📂 Open a Guitar Pro file...", "📂 Abrir arquivo Guitar Pro..."))
+            };
+            #[cfg(not(target_os = "android"))]
+            if open_file.clicked()
                 && let Some(path) = rfd::FileDialog::new()
                     .add_filter("Guitar Pro", SUPPORTED_EXTENSIONS)
                     .pick_file()
@@ -1336,15 +1343,17 @@ impl TabPlayerPanel {
             #[cfg(target_os = "android")]
             {
                 ui.text_edit_singleline(&mut self.path_input);
-                if ui.small_button(tr("Open tab", "Abrir tab")).clicked() {
+                if ui.button(tr("Open tab", "Abrir tab")).clicked() {
                     self.load_tab(PathBuf::from(self.path_input.trim()));
                 }
             }
+            let transcribe = if narrow {
+                egui::Button::new(tr("⚡ Transcribe audio…", "⚡ Transcrever áudio…"))
+            } else {
+                egui::Button::new(tr("⚡ Transcribe an audio file...", "⚡ Transcrever arquivo de áudio...")).small()
+            };
             if ui
-                .add_enabled(
-                    !self.transcriber.is_running(),
-                    egui::Button::new(tr("⚡ Transcribe an audio file...", "⚡ Transcrever arquivo de áudio...")).small(),
-                )
+                .add_enabled(!self.transcriber.is_running(), transcribe)
                 .on_hover_text(tr(
                     "Makes a tab from a recording you have (mp3, flac, wav...)",
                     "Gera uma tab a partir de uma gravação que você tem (mp3, flac, wav...)",
