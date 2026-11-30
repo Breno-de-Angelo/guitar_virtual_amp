@@ -20,8 +20,12 @@ pub struct NoteAttempt {
     pub voice: u8,
     pub beat: u16,
     pub note: u8,
-    /// Negative = early, positive = late. A miss has no measured offset.
+    /// Negative = early, positive = late. No attributable attack has no time.
     pub offset_ms: Option<i16>,
+    /// For a measured timing miss, the goal in ms when the note was played.
+    /// Absent in older takes, whose measured offsets were all credited hits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outside_tolerance_ms: Option<u16>,
     pub rhythm_only: bool,
 }
 
@@ -29,7 +33,12 @@ pub struct NoteAttempt {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TimingSummary {
     pub(crate) judged: u64,
+    /// Credited hits, not the number of observations in the timing mean.
     pub(crate) matched: u64,
+    #[serde(default)]
+    pub(crate) timing_misses: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) last_timing_miss_ms: Option<i16>,
     pub(crate) rhythm_hits: u64,
     pub(crate) rhythm_total: u64,
     pub(crate) last_hit_ms: Option<i16>,
@@ -42,24 +51,39 @@ impl TimingSummary {
         self.judged += 1;
         self.rhythm_total += u64::from(attempt.rhythm_only);
         if let Some(ms) = attempt.offset_ms {
-            self.matched += 1;
-            self.rhythm_hits += u64::from(attempt.rhythm_only);
-            self.last_hit_ms = Some(ms);
-            let x = i64::from(ms);
-            self.sum_ms += x;
-            self.sum_squared_ms += (x * x) as u64;
+            if attempt.outside_tolerance_ms.is_some() {
+                self.timing_misses += 1;
+                self.last_timing_miss_ms = Some(ms);
+            } else {
+                self.matched += 1;
+                self.rhythm_hits += u64::from(attempt.rhythm_only);
+                self.last_hit_ms = Some(ms);
+            }
+            self.record_offset(ms);
         }
+    }
+
+    fn record_offset(&mut self, ms: i16) {
+        let x = i64::from(ms);
+        self.sum_ms += x;
+        self.sum_squared_ms += (x * x) as u64;
+    }
+
+    /// Enrich an already-counted miss. Accuracy and denominators stay put.
+    pub(crate) fn explain_miss(&mut self, ms: i16) {
+        self.timing_misses += 1;
+        self.last_timing_miss_ms = Some(ms);
+        self.record_offset(ms);
     }
 
     /// Signed mean and population standard deviation, both in milliseconds.
     pub(crate) fn mean_spread_ms(&self) -> Option<(f64, f64)> {
-        if self.matched == 0 {
-            return None;
-        }
+        let measured = self.matched.saturating_add(self.timing_misses);
+        if measured == 0 { return None; }
         // Subtract before converting to float: near-identical large offsets
         // need not lose their small spread to cancellation.
-        let n = self.matched as f64;
-        let n_sum_sq = u128::from(self.matched) * u128::from(self.sum_squared_ms);
+        let n = measured as f64;
+        let n_sum_sq = u128::from(measured) * u128::from(self.sum_squared_ms);
         let sum_sq = u128::from(self.sum_ms.unsigned_abs()).pow(2);
         Some((self.sum_ms as f64 / n, (n_sum_sq.saturating_sub(sum_sq) as f64).sqrt() / n))
     }
@@ -74,6 +98,19 @@ pub struct TimingTake {
 }
 
 impl TimingTake {
+    /// Ordinal from before `record`; details may already have been evicted,
+    /// but the summary can still reflect the observed attack.
+    pub(crate) fn explain_miss(&mut self, ordinal: u64, ms: i16, goal: u16) {
+        if ordinal >= self.summary.judged { return; }
+        self.summary.explain_miss(ms);
+        let oldest = self.summary.judged.saturating_sub(self.attempts.len() as u64);
+        if let Some(i) = ordinal.checked_sub(oldest)
+            && let Some(a) = self.attempts.get_mut(i as usize) {
+            a.offset_ms = Some(ms);
+            a.outside_tolerance_ms = Some(goal);
+        }
+    }
+
     pub fn record(&mut self, attempt: NoteAttempt) {
         self.summary.record(&attempt);
         push_recent(&mut self.attempts, attempt, MAX_ATTEMPTS);
@@ -161,7 +198,7 @@ mod tests {
     use crate::shared::settings::AppSettings;
 
     fn attempt(beat: u16, offset_ms: Option<i16>, rhythm_only: bool) -> NoteAttempt {
-        NoteAttempt { bar: 2, voice: 1, beat, note: 3, offset_ms, rhythm_only }
+        NoteAttempt { bar: 2, voice: 1, beat, note: 3, offset_ms, rhythm_only, ..Default::default() }
     }
 
     #[test]
@@ -175,6 +212,28 @@ mod tests {
         s.record(&attempt(3, None, false));
         assert_eq!(s.mean_spread_ms(), Some((-30.0, 10.0)));
         assert_eq!((s.judged, s.matched, s.rhythm_hits, s.rhythm_total, s.last_hit_ms), (4, 2, 1, 2, Some(-40)));
+    }
+
+    #[test]
+    fn timing_misses_keep_their_measured_bias_but_not_hit_or_rhythm_credit() {
+        let mut take = TimingTake::default();
+        take.record(attempt(0, Some(-20), true));
+        take.record(NoteAttempt { outside_tolerance_ms: Some(50), ..attempt(1, Some(80), true) });
+        take.record(attempt(2, None, false));
+        let s = &take.summary;
+        assert_eq!((s.judged, s.matched, s.timing_misses, s.rhythm_hits, s.rhythm_total), (3, 1, 1, 1, 2));
+        assert_eq!(s.mean_spread_ms(), Some((30.0, 50.0)));
+        assert_eq!((s.last_hit_ms, s.last_timing_miss_ms), (Some(-20), Some(80)));
+        let mut deferred = TimingTake::default();
+        deferred.record(attempt(0, Some(-20), true));
+        deferred.record(attempt(1, None, true));
+        deferred.record(attempt(2, None, false));
+        deferred.explain_miss(1, 80, 50);
+        assert_eq!(deferred, take, "a later observation annotates its own attempt without double counting");
+        assert_eq!(serde_json::from_str::<TimingTake>(&serde_json::to_string(&take).unwrap()).unwrap(), take);
+        let legacy: TimingTake = serde_json::from_str(r#"{"summary":{"judged":1,"matched":1,"rhythm_hits":0,"rhythm_total":0,"last_hit_ms":20,"sum_ms":20,"sum_squared_ms":400},"attempts":[{"bar":0,"voice":0,"beat":3,"note":0,"offset_ms":20,"rhythm_only":false}]}"#).unwrap();
+        assert_eq!(legacy.summary.mean_spread_ms(), Some((20.0, 0.0)));
+        assert_eq!(legacy.attempts[0].outside_tolerance_ms, None);
     }
 
     #[test]

@@ -1681,7 +1681,8 @@ impl TabPlayerPanel {
                 .changed();
             ui.label(latency_label);
             prefs_changed |= labeled_slider(ui, egui::Slider::new(&mut prefs.tolerance_ms, 30.0..=300.0).suffix(" ms"), tr("tolerance", "tolerância"))
-                .on_hover_text(tr("How early or late a note still counts", "Quanto antes ou depois do tempo a nota ainda vale"))
+                .on_hover_text(tr("How early or late a pick still earns a point. A nearby pick outside this window can show its time, but stays a miss.",
+                                  "Quanto antes ou depois do tempo a palhetada ainda vale um ponto. Fora da janela, um ataque próximo pode mostrar o desvio, mas continua sendo erro."))
                 .changed();
             prefs_changed |= labeled_slider(ui, egui::Slider::new(&mut prefs.strictness, 0.0..=1.0).fixed_decimals(2), tr("strictness", "exigência"))
                 .on_hover_text(tr(

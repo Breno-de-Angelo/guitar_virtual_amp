@@ -22,6 +22,14 @@ pub(super) struct DueBeat {
     pub tolerance: f64,
 }
 
+impl DueBeat {
+    /// Diagnose attacks just outside the scoring window, not arbitrary
+    /// notes elsewhere in the song. Adds at most 80 ms of real look-ahead.
+    pub(super) fn observation_radius(self, rate: f64) -> f64 {
+        self.tolerance + 0.080 * rate
+    }
+}
+
 #[derive(Clone, Copy)]
 enum Event {
     Beat(DueBeat),
@@ -33,6 +41,10 @@ pub(super) struct Clock {
     last_score: Option<f64>,
     last_loop: Option<LoopClock>,
     next: usize,
+    /// Last score anchor, expected input index there (latency included),
+    /// samples/score-second, and the current tolerance in samples.
+    projection: Option<(f64, f64, f64, f64)>,
+    first_in_loop: Option<f64>,
     pending: VecDeque<Event>,
     finished: VecDeque<(u32, Option<f32>)>,
 }
@@ -70,6 +82,28 @@ impl Clock {
             }));
             self.next += 1;
         }
+    }
+
+    /// Anticipate a neighboring beat whose *early* credit window can
+    /// already be audible, even if its score time hasn't crossed a UI
+    /// anchor yet (notably with a large negative latency correction).
+    pub(super) fn next_window(&self, beats: &[ExpectedBeat]) -> Option<(f64, f64)> {
+        if let Some(queued) = self.pending.iter().find_map(|e| match e {
+            Event::Beat(b) => Some(*b),
+            Event::EndPass(_) => None,
+        }) {
+            return Some((queued.center, queued.tolerance));
+        }
+        let (score, sample, slope, tolerance) = self.projection?;
+        let mut secs = beats.get(self.next).map(|b| b.secs);
+        if let Some(l) = self.last_loop
+            && score < l.end
+            && secs.is_none_or(|s| s >= l.end - 1e-8)
+        {
+            secs = self.first_in_loop.map(|first| l.end + first - l.start);
+        }
+        let center = sample + (secs? - score) * slope;
+        Some((center, tolerance))
     }
 
     /// Neighboring expectations for the same string sound share a border
@@ -162,6 +196,10 @@ impl PracticeSession {
         let mut start = self.clock.last_score.unwrap_or(score - dt);
         if self.clock.last_score.is_none() {
             self.clock.seek(&self.beats, start);
+            self.clock.first_in_loop = looping.and_then(|l| {
+                let i = self.beats.partition_point(|b| b.secs < l.start - 1e-8);
+                self.beats.get(i).filter(|b| b.secs < l.end - 1e-8).map(|b| b.secs)
+            });
             self.pass_timing = TimingSummary::default();
         }
         let mut at = (self.first_index + self.samples.len() as u64) as f64;
@@ -198,7 +236,9 @@ impl PracticeSession {
         self.first_index += drop as u64;
         self.onsets.feed(&self.samples, self.first_index);
         let end = (self.first_index + self.samples.len() as u64) as f64;
-        while let Some(&event) = self.clock.pending.front() {
+        self.clock.projection = Some((score, end + latency_secs * rate, slope, tolerance));
+        while self.finish_advice(end) {
+            let Some(&event) = self.clock.pending.front() else { break };
             match event {
                 Event::Beat(b) => {
                     if b.center + b.tolerance + WINDOW as f64 > end {

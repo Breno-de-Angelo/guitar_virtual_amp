@@ -76,6 +76,112 @@ fn practice_timing_one_pick_does_not_fill_overlapping_repeats() {
 }
 
 #[test]
+fn practice_timing_miss_prefers_a_valid_pick_and_cannot_borrow_a_neighbor() {
+    // A stronger 100 ms-late A must not hide the quite soft, on-time A.
+    // One D attack is inside the next beat's window. A hit on that D
+    // cannot also explain the preceding unpitched beat. The far E is
+    // beyond even the observation window: don't invent a timestamp.
+    let beats = vec![
+        expected(0, 0.40, &[57]),
+        expected(1, 0.90, &[RHYTHM_ONLY]),
+        expected(2, 1.04, &[62]),
+        expected(3, 1.55, &[64]),
+    ];
+    let settings = PracticeSettings {
+        tolerance_secs: 0.045,
+        ..Default::default()
+    };
+    let mut s = PracticeSession::new(beats, SR, settings);
+    let mut audio = vec![0.0; (2.0 * SR) as usize];
+    add(&mut audio, 0.410, &[57], 0.075);
+    audio.iter_mut().for_each(|x| *x *= 0.25);
+    add(&mut audio, 0.50, &[57], 0.14);
+    add(&mut audio, 1.010, &[62], 0.12);
+    add(&mut audio, 1.74, &[64], 0.13);
+    super::tests::play(&mut s, &audio, 0.0);
+    assert_eq!((s.stats().notes_hit, s.stats().notes_judged), (2, 4));
+    check_time(&s, key(0, 0), 10);
+    assert!(!s.timing_marks().contains_key(&key(1, 0)));
+    check_time(&s, key(2, 0), -30);
+    assert!(!s.timing_marks().contains_key(&key(3, 0)));
+}
+
+#[test]
+fn practice_timing_miss_reserves_the_next_window_before_its_score_anchor() {
+    let settings = PracticeSettings {
+        latency_secs: -0.1,
+        tolerance_secs: 0.110,
+        ..Default::default()
+    };
+    let mut s = PracticeSession::new(
+        vec![expected(0, 0.45, &[RHYTHM_ONLY]), expected(1, 0.65, &[50])],
+        SR,
+        settings,
+    );
+    let mut audio = vec![0.0; (SR * 1.0) as usize];
+    // First beat reaches its decision at score time 0.604 (< next beat
+    // at 0.650). The D is 40 ms early for beat 2, not a 160 ms-late chug.
+    add(&mut audio, 0.65 - 0.1 - 0.04, &[50], 0.15);
+    super::tests::play(&mut s, &audio, 0.0);
+    assert!(!s.marks()[&key(0, 0)] && !s.timing_marks().contains_key(&key(0, 0)));
+    assert!(s.marks()[&key(1, 0)]);
+    check_time(&s, key(1, 0), -40);
+}
+
+#[test]
+fn practice_timing_misses_from_both_sides_of_a_wrap_stay_in_their_own_pass() {
+    // 400 ms loop. The ending note is 70 ms *late*, heard in the next
+    // pass; that pass starts with an explicitly *early* chug. Both earn
+    // zero points, but neither is silence, and the trainer must not mix them.
+    let settings = PracticeSettings {
+        latency_secs: 0.06,
+        tolerance_secs: 0.03,
+        ..Default::default()
+    };
+    let mut s = PracticeSession::new(
+        vec![expected(0, 0.16, &[RHYTHM_ONLY]), expected(1, 0.37, &[55])],
+        SR,
+        settings,
+    );
+    let mut audio = vec![0.0; (0.91 * SR) as usize];
+    add(&mut audio, 0.16 + 0.06, &[47], 0.06);
+    add(&mut audio, 0.37 + 0.06 + 0.070, &[55], 0.07);
+    // A separate, pitchless, muted noise strike. Unlike a clean sine,
+    // it isn't confusable with the tail of the pitched note over the wrap.
+    let start = ((0.4 + 0.16 + 0.06 - 0.055) * SR).round() as usize;
+    let mut seed = 110_311u32;
+    for (i, s) in audio[start..].iter_mut().take(1920).enumerate() {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        let noise = f64::from(seed >> 8) / 8_388_608.0 - 1.0;
+        *s += (0.45 * noise * (-100.0 * i as f64 / SR).exp()) as f32;
+    }
+    let mut fed = 0;
+    let mut completed = Vec::new();
+    for chunk in audio.chunks(640) {
+        fed += chunk.len();
+        let t = fed as f64 / SR;
+        s.set_transport(
+            1.0,
+            Some(LoopClock {
+                start: 0.0,
+                end: 0.4,
+                passes: (t / 0.4) as u32,
+            }),
+        );
+        s.feed(chunk, t % 0.4, true);
+        if let Some(pass) = s.take_finished_pass() {
+            completed.push(pass);
+            assert_eq!(s.last_pass_timing().unwrap().timing_misses, 1);
+        }
+    }
+    assert_eq!(completed, vec![(1, Some(0.5))]);
+    assert_eq!(s.current_timing().timing_misses, 1);
+    assert!(!s.marks()[&key(0, 0)] && !s.marks()[&key(1, 0)]);
+    check_time(&s, key(0, 0), -55);
+    check_time(&s, key(1, 0), 70);
+}
+
+#[test]
 fn practice_timing_chugs_require_a_transient_above_stationary_input() {
     // An interface can carry a little noise and mains hum even without
     // a pick. This isn't a pitch test: one quiet broadband strike midway

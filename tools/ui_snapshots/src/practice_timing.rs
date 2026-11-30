@@ -72,7 +72,7 @@ fn performance(rate: u32, latency: f64) -> Vec<f32> {
     let model = pluck::Model { di_eq: false, release_secs: 0.08, ..Default::default() };
     let plucks = [pick(0.5, -55.0, 57, 0.60), pick(2.0, 60.0, 62, 0.18), pick(3.0, 0.0, 64, 0.14)];
     // Enough tail to judge the final attack, but stop during the opening rest of pass two.
-    let mut di = pluck::render_with(&model, &plucks, ((4.0 * BEAT + 0.20) * hz).round() as usize, rate);
+    let mut di = pluck::render_with(&model, &plucks, ((4.0 * BEAT + 0.24) * hz).round() as usize, rate);
     let start = (arrival(3.75, 70.0) * hz).round() as usize;
     let mut seed = 0x738d_a213_u32;
     let mut low = 0.0;
@@ -97,6 +97,8 @@ fn shot(dir: &Path, tab: &Path, name: &str, size: Vec2, theme: ThemePref) {
     settings.ui.theme = theme;
     settings.ui.language = super::language();
     settings.ui.analysis_dry = false; // Exercise the one-click dry input correction below.
+    let strict = name.starts_with("practice_timing_goal_");
+    if strict { settings.practice.tolerance_ms = 40.0; }
     settings.practice.extra_latency_ms = 32.0;
     let (tx, rx) = crossbeam::channel::bounded(VISUALIZER_CHANNEL_SAMPLES);
     let setup = AudioSetup::without_audio(tx);
@@ -153,11 +155,17 @@ fn shot(dir: &Path, tab: &Path, name: &str, size: Vec2, theme: ThemePref) {
     // be in the completed pass, not merely a panel with an idle timing legend.
     h.get_by_label(tr("Last loop pass", "Última passada do loop")).scroll_to_me();
     h.run_steps(3);
-    h.get_by_label_contains(tr("notes 4/5 · beats 4/5", "notas 4/5 · tempos 4/5"));
-    h.get_by_label(tr("Rhythm only: 1/1", "Só ritmo: 1/1"));
+    let (score_label, rhythm_label, outside) = if strict {
+        (tr("notes 1/5 · beats 1/5", "notas 1/5 · tempos 1/5"), tr("Rhythm only: 0/1", "Só ritmo: 0/1"), 3)
+    } else {
+        (tr("notes 4/5 · beats 4/5", "notas 4/5 · tempos 4/5"), tr("Rhythm only: 1/1", "Só ritmo: 1/1"), 0)
+    };
+    h.get_by_label_contains(score_label);
+    h.get_by_label(rhythm_label);
+    if outside > 0 { h.get_by_label(tr("Outside tolerance: 3", "Fora da tolerância: 3")); }
     let mean = measured_ms(&h, tr("Mean:", "Média:"));
     let spread = measured_ms(&h, tr("Spread:", "Dispersão:"));
-    let last = measured_ms(&h, tr("Last hit:", "Último acerto:"));
+    let last = measured_ms(&h, if strict { tr("Last timing miss:", "Último erro de tempo:") } else { tr("Last hit:", "Último acerto:") });
     // Ground truth for [-55, +60, 0, +70] ms; allow for windowed attack detection.
     assert!(
         (mean - 18.75).abs() < 12.0 && (spread - 50.3).abs() < 12.0 && (last - 70.0).abs() < 12.0,
@@ -169,10 +177,13 @@ fn shot(dir: &Path, tab: &Path, name: &str, size: Vec2, theme: ThemePref) {
     // no invented timestamp) and the measured unpitched strike on beat 7.
     h.get_by_label(tr("Recent runs for this track", "Sessões recentes desta faixa")).click_accesskit();
     h.run_steps(4);
-    h.get_by_label(tr("Run 1 · 4/5 hits", "Sessão 1 · 4/5 acertos")).click_accesskit();
+    let run_header = if strict { tr("Run 1 · 1/5 hits", "Sessão 1 · 1/5 acertos") } else { tr("Run 1 · 4/5 hits", "Sessão 1 · 4/5 acertos") };
+    h.get_by_label(run_header).click_accesskit();
     h.run_steps(4);
     h.get_by_label_contains(tr("(pitch): miss", "(altura): erro"));
     h.get_by_label_contains(tr("(rhythm only): +", "(só ritmo): +"));
+    // Saved detail carries the historical goal, not the current setting.
+    assert_eq!(h.query_all_by_label_contains(tr(" · outside ±40 ms", " · fora de ±40 ms")).count(), outside);
     h.get_by_label_contains(tr("Last 5 of 5 attempts", "Últimas 5 de 5 tentativas")).scroll_to_me();
     h.run_steps(4);
     super::save(&mut h, dir, &format!("{name}_history"));
@@ -196,6 +207,10 @@ pub(super) fn shots(dir: &Path, scratch: &Path, filter: &str) {
         ("practice_timing_light", super::WIDE, ThemePref::Light),
         ("practice_timing_phone_dark", super::PHONE, ThemePref::Dark),
         ("practice_timing_phone_light", super::PHONE, ThemePref::Light),
+        ("practice_timing_goal_dark", super::WIDE, ThemePref::Dark),
+        ("practice_timing_goal_light", super::WIDE, ThemePref::Light),
+        ("practice_timing_goal_phone_dark", super::PHONE, ThemePref::Dark),
+        ("practice_timing_goal_phone_light", super::PHONE, ThemePref::Light),
     ] {
         if name.contains(filter) {
             shot(dir, &tab, name, size, theme);

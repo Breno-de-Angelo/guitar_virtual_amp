@@ -736,6 +736,10 @@ pub fn tab_view(
                     Some(ms) => crate::trf!("Picked {ms} ms late", "Ataque {ms} ms atrasado"),
                     None => tr("No matching attack", "Nenhum ataque correspondente").to_owned(),
                 };
+                let hint = if marks.and_then(|m| m.get(&key)) == Some(&false)
+                    && overlay.timing_marks.is_some_and(|m| m.contains_key(&key)) {
+                    crate::trf!("{hint} · outside tolerance, no point", "{hint} · fora da tolerância, sem ponto")
+                } else { hint };
                 response.on_hover_text_at_pointer(hint);
             }
         });
@@ -876,7 +880,7 @@ fn paint_tab_bar(staff: &TabStaff, hover: Option<Pos2>) -> Option<NoteKey> {
                     if hover.is_some_and(|pos| rect.expand2(vec2(5.0, 1.0)).contains(pos)) { hovered_mark = Some(key); }
                     painter.rect_stroke(rect.expand(1.0), 2.0, Stroke::new(1.0_f32, color), egui::StrokeKind::Outside);
                 }
-                if mark == Some(true) && let Some(ms) = staff.timing_marks.and_then(|m| m.get(&key)) {
+                if let Some(ms) = staff.timing_marks.and_then(|m| m.get(&key)) {
                     timing_marker(painter, rect, *ms, palette.text);
                 }
                 painter.galley(rect.min + vec2(1.0, -1.0), galley, color);

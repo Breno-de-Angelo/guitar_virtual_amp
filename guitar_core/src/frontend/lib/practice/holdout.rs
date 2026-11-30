@@ -373,12 +373,12 @@ fn practice_timing_holdout_post_pedals() {
     measure(Some("Metal High Gain"));
 }
 
-fn measure(preset: Option<&str>) {
+fn play_performance(preset: Option<&str>, tolerance_secs: f64) -> PracticeSession {
     let score = score();
     let timeline = Timeline::build(&score);
     let settings = PracticeSettings {
         latency_secs: f64::from(DEVICE_MS) / 1000.0,
-        tolerance_secs: 0.12,
+        tolerance_secs,
         strictness: 0.5,
     };
     let mut session = PracticeSession::new(
@@ -400,5 +400,50 @@ fn measure(preset: Option<&str>) {
         }
     }
     println!("  feeding {:.2} audio seconds: {:.1} ms wall", fed as f64 / f64::from(RATE), started.elapsed().as_secs_f64() * 1000.0);
+    session
+}
+
+fn measure(preset: Option<&str>) {
+    let session = play_performance(preset, 0.12);
     evaluate(&session, timing_observation(&session), preset);
+}
+
+/// The exact same take with a tighter practice goal. This measures advice,
+/// not extra credit: near misses must stay red, and silence gets no timestamp.
+#[test]
+fn practice_timing_holdout_strict_goal() {
+    let session = play_performance(None, 0.050);
+    let mut in_time = 0;
+    let mut outside = 0;
+    let mut correctly_explained = 0;
+    let mut wrong_explanations = 0;
+    let mut errors = Vec::new();
+    let offsets = timing_observation(&session);
+    if offsets.is_none() { return; } // Predates any per-note timing feedback.
+    for (key, (_, ink, played)) in slots() {
+        let (_, wanted) = reference(ink, played);
+        let hit = session.marks()[&key];
+        let measured = offsets.and_then(|m| m.get(&key)).copied();
+        match wanted {
+            Some(ms) if ms.unsigned_abs() < 50 => { in_time += 1; assert!(hit, "in-time attack lost: {key:?}"); }
+            Some(ms) => {
+                outside += 1;
+                assert!(!hit, "outside tolerance must not earn credit: {key:?}");
+                if let Some(got) = measured {
+                    correctly_explained += usize::from(got.signum() == ms.signum());
+                    errors.push(got.abs_diff(ms));
+                }
+            }
+            None => { wrong_explanations += usize::from(measured.is_some()); }
+        }
+    }
+    let mae = errors.iter().map(|&e| f64::from(e)).sum::<f64>() / errors.len().max(1) as f64;
+    let error = if errors.is_empty() { "n/a".to_owned() } else { format!("{mae:.2} ms") };
+    println!("strict 50 ms: in time {in_time}, outside {outside}, correctly explained {correctly_explained}/{outside}, false explanations {wrong_explanations}/11; timing MAE over {} explanations: {error}", errors.len());
+    assert_eq!((in_time, outside), (9, 8));
+    assert_eq!(session.stats().notes_hit, in_time);
+    assert_eq!(session.stats().notes_judged, slots().count() as u32);
+    assert_eq!(wrong_explanations, 0);
+    assert_eq!(correctly_explained, outside);
+    assert!(mae < 12.0);
 }

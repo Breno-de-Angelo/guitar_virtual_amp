@@ -299,6 +299,15 @@ fn beat_is_correct(hits: usize, notes: usize) -> bool {
     }
 }
 
+/// A scored miss whose *late* diagnostic window isn't fully audible yet.
+/// Only one beat is pending: later score events cannot overtake this one.
+struct PendingAdvice {
+    due: DueBeat,
+    previous: Option<(f64, f64)>,
+    /// `(note index in the beat, ordinal in the run's history)` for misses.
+    misses: Vec<(usize, u64)>,
+}
+
 /// Live practice state for one track of one tab.
 pub struct PracticeSession {
     sample_rate: f64,
@@ -314,8 +323,12 @@ pub struct PracticeSession {
     onsets: Onsets,
     /// Last consumed attack, per pitch (and separately for rhythm-only).
     used: [Option<u64>; 256],
+    /// Last judged beat of any pitch. Timing advice must not borrow an
+    /// attack from a neighboring beat, even if it has shared harmonics.
+    previous_beat_center: Option<(f64, f64)>,
     last_expected: [Option<f64>; 256],
     marks: HashMap<NoteKey, bool>,
+    advice: Option<PendingAdvice>,
     offsets: HashMap<NoteKey, i16>,
     stats: PracticeStats,
     pass_timing: TimingSummary,
@@ -338,9 +351,11 @@ impl PracticeSession {
             first_index: 0,
             onsets: Onsets::new(sample_rate.max(1.0)),
             used: [None; 256],
+            previous_beat_center: None,
             last_expected: [None; 256],
             marks: HashMap::new(),
             offsets: HashMap::new(),
+            advice: None,
             stats: PracticeStats::default(),
             pass_timing: TimingSummary::default(),
             last_pass: None,
@@ -358,14 +373,20 @@ impl PracticeSession {
         &self.marks
     }
 
-    /// Signed wall-clock milliseconds for matched attacks; a miss has no time.
+    /// Signed wall-clock milliseconds for an attributable attack, including
+    /// one just outside tolerance. `marks()[key]` separately says if it scored.
     pub fn timing_marks(&self) -> &HashMap<NoteKey, i16> { &self.offsets }
 
     pub fn current_timing(&self) -> &TimingSummary { &self.pass_timing }
 
     pub fn last_pass_timing(&self) -> Option<&TimingSummary> { self.last_pass.as_ref() }
 
-    pub fn take_run_timing(&mut self) -> TimingTake { std::mem::take(&mut self.run) }
+    pub fn take_run_timing(&mut self) -> TimingTake {
+        // The saved take is now immutable; don't apply an outstanding
+        // observation to an ordinal in the next run.
+        self.advice = None;
+        std::mem::take(&mut self.run)
+    }
 
     pub fn stats(&self) -> PracticeStats {
         self.stats
@@ -407,6 +428,8 @@ impl PracticeSession {
         self.clock = Clock::default();
         self.used.fill(None);
         self.last_expected.fill(None);
+        self.previous_beat_center = None;
+        self.advice = None;
     }
 
     fn frame_at(&self, offset: usize) -> Frame {
@@ -449,45 +472,106 @@ impl PracticeSession {
             }).collect()
     }
 
+    fn available_attack(&self, at: u64, p: u8, pitches: &[u8], cache: &mut HashMap<u64, Vec<bool>>) -> bool {
+        let rhythm = p == RHYTHM_ONLY;
+        let used = if rhythm {
+            self.used.iter().flatten().max().copied()
+        } else {
+            self.used[p as usize].max(self.used[RHYTHM_ONLY as usize])
+        };
+        if used.is_some_and(|old| at as f64 <= old as f64 + self.sample_rate * 0.025) { return false; }
+        if rhythm { return true; }
+        let matches = cache.entry(at).or_insert_with(|| self.pitched_attack(at, pitches));
+        pitches.iter().zip(matches).any(|(&q, found)| q == p && *found)
+    }
+
+    fn offset_ms(&self, at: u64, center: f64) -> i16 {
+        ((at as f64 - center) * 1000.0 / self.sample_rate).round() as i16
+    }
+
+    /// Reserve both neighbors' scoring windows before attributing an extra
+    /// early/late attack. No matches here can change a note's earned score.
+    fn finish_advice(&mut self, end: f64) -> bool {
+        let Some(work) = self.advice.as_ref() else { return true };
+        let due = work.due;
+        let reach = due.observation_radius(self.sample_rate);
+        let mut lo = (due.center - reach).max(self.first_index as f64);
+        let mut hi = due.center + reach;
+        if let Some((c, tol)) = work.previous { lo = lo.max((c + due.center) * 0.5).max(c + tol); }
+        if let Some((c, tol)) = self.clock.next_window(&self.beats) { hi = hi.min((c + due.center) * 0.5).min(c - tol); }
+        // Dense notes often have no safe outer band. Don't wait in that case.
+        if hi >= lo && hi > due.center + due.tolerance && hi + WINDOW as f64 > end { return false; }
+        let Some(work) = self.advice.take() else { return true };
+        if hi < lo { return true; }
+        let beat = &self.beats[due.index];
+        let pitched: Vec<_> = beat.notes.iter().map(|n| n.1).filter(|&p| p < 128).collect();
+        let mut verified = HashMap::new();
+        let goal = (due.tolerance * 1000.0 / self.sample_rate).round() as u16;
+        // Delay consuming picks until all the strings of this chord have
+        // been considered, just as for credited hits.
+        let mut observations = Vec::new();
+        for (i, ordinal) in work.misses {
+            let (key, p) = beat.notes[i];
+            let mut outer = self.onsets.candidates(p, lo, hi.min(due.center - due.tolerance));
+            outer.extend(self.onsets.candidates(p, lo.max(due.center + due.tolerance), hi));
+            outer.sort_by(|a, b| (*a as f64 - due.center).abs().total_cmp(&(*b as f64 - due.center).abs()));
+            if let Some(at) = outer.into_iter().find(|&at| (at as f64 - due.center).abs() > due.tolerance
+                    && self.available_attack(at, p, &pitched, &mut verified)) {
+                observations.push((key, p, at, ordinal));
+            }
+        }
+        for (key, p, at, ordinal) in observations {
+            let ms = self.offset_ms(at, due.center);
+            self.used[p as usize] = Some(at);
+            self.offsets.insert(key, ms);
+            self.pass_timing.explain_miss(ms);
+            self.run.explain_miss(ordinal, ms, goal);
+        }
+        true
+    }
+
+    /// Score on the original deadline. If nothing matched in tolerance, keep
+    /// the miss (and its run ordinal) for a short, advice-only second look.
     fn judge(&mut self, due: DueBeat) {
         let beat = &self.beats[due.index];
         let pitched: Vec<_> = beat.notes.iter().map(|n| n.1).filter(|&p| p < 128).collect();
-        let mut verified = HashMap::<u64, Vec<bool>>::new();
+        let mut verified = HashMap::new();
         let mut picks = Vec::with_capacity(beat.notes.len());
         for &(_, p) in &beat.notes {
             let rhythm = p == RHYTHM_ONLY;
             if !rhythm && p >= 128 { picks.push(None); continue; }
-            let relevant = |i: usize| rhythm || i == p as usize || i == RHYTHM_ONLY as usize;
-            let last = self.last_expected.iter().enumerate().filter(|(i, _)| relevant(*i)).filter_map(|(_, &t)| t).reduce(f64::max);
-            let used = self.used.iter().enumerate().filter(|(i, _)| relevant(*i)).filter_map(|(_, &s)| s).max();
+            let last = if rhythm { self.last_expected.iter().flatten().copied().reduce(f64::max) }
+                       else { [self.last_expected[p as usize], self.last_expected[RHYTHM_ONLY as usize]].into_iter().flatten().reduce(f64::max) };
             let mut lo = (due.center - due.tolerance).max(self.first_index as f64);
             if let Some(last) = last { lo = lo.max((last + due.center) * 0.5); }
             let mut hi = due.center + due.tolerance;
             if let Some(next) = self.clock.next_competitor(&self.beats, p, due.center + 2.0 * due.tolerance) {
                 hi = hi.min((next + due.center) * 0.5);
             }
-            let picked = self.onsets.candidates(p, lo, hi).into_iter().find(|&at| {
-                if used.is_some_and(|old| at as f64 <= old as f64 + self.sample_rate * 0.025) { return false; }
-                if rhythm { return true; }
-                let matches = verified.entry(at).or_insert_with(|| self.pitched_attack(at, &pitched));
-                pitched.iter().zip(matches).any(|(&q, found)| q == p && *found)
-            });
-            picks.push(picked);
+            let hit = self.onsets.candidates(p, lo, hi).into_iter()
+                .find(|&at| self.available_attack(at, p, &pitched, &mut verified));
+            picks.push(hit);
         }
+        let mut misses = Vec::new();
         let hits = picks.iter().flatten().count();
-        for (&(key, pitch), picked) in beat.notes.iter().zip(picks) {
-            self.last_expected[pitch as usize] = Some(due.center);
-            let offset_ms = picked.map(|at| {
-                self.used[pitch as usize] = Some(at);
-                ((at as f64 - due.center) * 1000.0 / self.sample_rate).round() as i16
-            });
+        for (i, (&(key, p), picked)) in beat.notes.iter().zip(picks).enumerate() {
+            self.last_expected[p as usize] = Some(due.center);
+            let offset_ms = picked.map(|at| self.offset_ms(at, due.center));
             self.marks.insert(key, picked.is_some());
-            if let Some(ms) = offset_ms { self.offsets.insert(key, ms); } else { self.offsets.remove(&key); }
+            if let Some((at, ms)) = picked.zip(offset_ms) {
+                self.used[p as usize] = Some(at);
+                self.offsets.insert(key, ms);
+            } else {
+                self.offsets.remove(&key);
+                if p < 128 || p == RHYTHM_ONLY { misses.push((i, self.run.summary.judged)); }
+            }
             let attempt = NoteAttempt { bar: key.bar, voice: key.voice, beat: key.beat, note: key.note,
-                offset_ms, rhythm_only: pitch == RHYTHM_ONLY };
+                offset_ms, rhythm_only: p == RHYTHM_ONLY, ..Default::default() };
             self.pass_timing.record(&attempt);
             self.run.record(attempt);
         }
+        self.advice = (!misses.is_empty()).then_some(PendingAdvice { due, previous: self.previous_beat_center, misses });
+        self.previous_beat_center = Some((due.center, due.tolerance));
         let notes = beat.notes.len();
         let stats = &mut self.stats;
         stats.notes_judged += notes as u32;

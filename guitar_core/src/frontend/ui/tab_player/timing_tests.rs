@@ -128,6 +128,7 @@ fn practice_timing_history_round_trips_short_runs_without_mixing_tracks() {
         note: 0,
         offset_ms,
         rhythm_only,
+        ..Default::default()
     };
     assert_eq!(
         details(0),
@@ -139,7 +140,9 @@ fn practice_timing_history_round_trips_short_runs_without_mixing_tracks() {
 #[test]
 fn practice_timing_trainer_waits_for_the_last_pick_not_just_the_wrap_counter() {
     use crate::shared::tab::model::{TabBeat, TabNote};
-    for play_tail in [false, true] {
+    // The last pick arrives after the wrap. Compare a hit, silence, and a
+    // genuine pick that misses a tighter goal: only the hit may speed up.
+    for (play_tail, tolerance_ms, timing_misses) in [(false, 120.0, 0), (true, 120.0, 0), (true, 30.0, 1)] {
         let mut score = four_bar_score();
         score.bars.truncate(1);
         let track = &mut score.tracks[0];
@@ -162,6 +165,7 @@ fn practice_timing_trainer_waits_for_the_last_pick_not_just_the_wrap_counter() {
         let player = SongPlayer::new();
         player.set_song(timeline.clone(), timeline.channel_setup(&score), 1);
         let mut settings = AppSettings::default();
+        settings.practice.tolerance_ms = tolerance_ms;
         let mut panel = TabPlayerPanel::new(player.clone(), &settings);
         panel.tab = Some(LoadedTab {
             path: "trainer.gp5".into(),
@@ -194,9 +198,10 @@ fn practice_timing_trainer_waits_for_the_last_pick_not_just_the_wrap_counter() {
             }
         }
         assert_eq!(panel.practice_loop.passes_seen, 1);
-        assert_eq!(panel.practice_loop.good_passes, u32::from(play_tail));
-        assert_eq!(panel.speed, if play_tail { 1.05 } else { 1.0 });
+        let earns_step = play_tail && timing_misses == 0;
+        assert_eq!(panel.practice_loop.good_passes, u32::from(earns_step));
+        assert_eq!(panel.speed, if earns_step { 1.05 } else { 1.0 });
         let summary = panel.practice.as_ref().unwrap().2.last_pass_timing().unwrap();
-        assert_eq!((summary.matched, summary.judged), (1 + u64::from(play_tail), 2));
+        assert_eq!((summary.matched, summary.judged, summary.timing_misses), (1 + u64::from(earns_step), 2, timing_misses));
     }
 }

@@ -86,8 +86,17 @@ fn summary_row(ui: &mut Ui, title: &str, s: &TimingSummary) {
                 let last = offset_text(f64::from(ms), language());
                 metric(ui, trf!("Last hit: {last}", "Último acerto: {last}"));
             }
+            if let Some(ms) = s.last_timing_miss_ms {
+                let last = offset_text(f64::from(ms), language());
+                metric(ui, trf!("Last timing miss: {last}", "Último erro de tempo: {last}"));
+            }
         } else {
             ui.label(tr("No matched attacks", "Nenhum ataque detectado"));
+        }
+        if s.timing_misses > 0 {
+            metric(ui, trf!("Outside tolerance: {}", "Fora da tolerância: {}", s.timing_misses))
+                .on_hover_text(tr("A matching attack was heard nearby, but it was too early or late to score. It still contributes to the timing statistics.",
+                                  "Um ataque correspondente foi detectado perto do tempo, mas fora da tolerância. Não vale ponto, mas entra nas estatísticas de tempo."));
         }
         if s.rhythm_total > 0 {
             metric(ui, trf!("Rhythm only: {}/{}", "Só ritmo: {}/{}", s.rhythm_hits, s.rhythm_total)).on_hover_text(tr(
@@ -122,7 +131,15 @@ fn attempt_text(a: &NoteAttempt) -> String {
     let bar = a.bar.saturating_add(1);
     let (voice, beat, note) = (u16::from(a.voice) + 1, u32::from(a.beat) + 1, u16::from(a.note) + 1);
     let mode = if a.rhythm_only { tr("rhythm only", "só ritmo") } else { tr("pitch", "altura") };
-    let result = a.offset_ms.map(|ms| offset_text(f64::from(ms), language())).unwrap_or_else(|| tr("miss", "erro").into());
+    let result = match a.offset_ms {
+        Some(ms) => {
+            let when = offset_text(f64::from(ms), language());
+            if let Some(goal) = a.outside_tolerance_ms {
+                trf!("{when} · outside ±{goal} ms", "{when} · fora de ±{goal} ms")
+            } else { when }
+        }
+        None => tr("miss", "erro").to_owned(),
+    };
     trf!("Bar {bar} · voice {voice} · beat {beat} · note {note} ({mode}): {result}",
          "Compasso {bar} · voz {voice} · tempo {beat} · nota {note} ({mode}): {result}")
 }
@@ -186,10 +203,13 @@ mod tests {
         assert_eq!(offset_text(0.0, Language::Portuguese), "0 ms (no tempo)");
         assert_eq!(offset_text(7.25, Language::Portuguese), "+7,3 ms (atrasado)");
         assert_eq!(offset_text(-0.001, Language::English), "0 ms (on time)");
-        let mut a = NoteAttempt { bar: 2, voice: 1, beat: 4, note: 2, offset_ms: None, rhythm_only: true };
+        let mut a = NoteAttempt { bar: 2, voice: 1, beat: 4, note: 2, offset_ms: None, rhythm_only: true, ..Default::default() };
         assert_eq!(attempt_text(&a), "Bar 3 · voice 2 · beat 5 · note 3 (rhythm only): miss");
         a.offset_ms = Some(0);
         assert!(attempt_text(&a).ends_with("0 ms (on time)"));
+        a.offset_ms = Some(-75);
+        a.outside_tolerance_ms = Some(40);
+        assert!(attempt_text(&a).ends_with("-75 ms (early) · outside ±40 ms"));
     }
 
     #[test]
