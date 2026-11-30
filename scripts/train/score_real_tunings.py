@@ -1,9 +1,10 @@
 """Score actual exported guitar tunings on one frozen real-song manifest.
 
-Literal setup compares (ordered open pitches, capo). Effective tuning compares
-open pitches + capo + the reference's *applied* recording transposition, i.e.
-the sounding pitches for the same fret numbers. Neither uses the song title or
-assumes that the separator's parts correspond one-to-one to GP tracks.
+Open tuning compares the ordered physical string pitches alone (ignores capo).
+Literal setup compares (open tuning, capo). Effective tuning compares open
+pitches + capo + the reference's *applied* recording transposition, i.e. the
+sounding pitches for the same fret numbers. None use the song title or assume
+that the separator's parts correspond one-to-one to GP tracks.
 
 Run with the gp_tabs.py dependencies:
   python score_real_tunings.py --manifest DEV.tsv --names ~/gva_real/app_in \
@@ -38,6 +39,21 @@ def hits(parts, references):
     return dict(parts=len(parts), parts_match=sum(p in references for p in parts),
                 songs=1, any_match=any(p in references for p in parts),
                 all_match=all(p in references for p in parts), same_set=set(parts) == references)
+
+
+def compare_setups(parts, references, shift):
+    """Separate a correct open tuning from a correct capo or recording transposition.
+
+    >>> standard = (64, 59, 55, 50, 45, 40)
+    >>> counts = compare_setups([(standard, 0)], {(standard, 2)}, -2)
+    >>> [counts[k]['all_match'] for k in ('open_tuning', 'literal_setup', 'effective_tuning')]
+    [True, False, True]
+    """
+    return {
+        'open_tuning': hits([t for t, _ in parts], {t for t, _ in references}),
+        'literal_setup': hits(parts, references),
+        'effective_tuning': hits([effective(p) for p in parts], {effective(r, shift) for r in references}),
+    }
 
 
 def reference(audio, labels, pairs):
@@ -75,7 +91,8 @@ def main():
     ap.add_argument('--pairs', type=Path, help='original align_tabs.py pairs directory')
     args = ap.parse_args()
     names = {p.resolve().stem: p.stem for p in args.names.iterdir() if p.is_symlink()}
-    literal, sounding, reach = Counter(), Counter(), Counter()
+    counts = {k: Counter() for k in ('open_tuning', 'literal_setup', 'effective_tuning', 'pitch_range_0_22')}
+    reach = counts['pitch_range_0_22']
     for line in args.manifest.read_text().splitlines():
         if not line.strip() or line.lstrip().startswith('#'):
             continue
@@ -86,17 +103,17 @@ def main():
                 if t.kind == 'guitar' and t.name.casefold().startswith('guitarra')]
         if not pred:
             raise ValueError(f'{audio}: no exported guitar track')
-        literal.update(hits(pred, target))
+        for metric, values in compare_setups(pred, target, shift).items():
+            counts[metric].update(values)
         opens = [effective(p) for p in pred]
-        sounding.update(hits(opens, {effective(r, shift) for r in target}))
         # Union over tracks, strings and frets. Does not measure whether a
         # chord fits a hand, or whether the tab uses the reference's string.
         playable = {o + fret for t in opens for o in t for fret in range(23)}
         for row in labels.read_text().splitlines():
             reach['reference_notes'] += 1
             reach['unreachable'] += int(row.split()[2]) not in playable
-    for name, counts in [('literal_setup', literal), ('effective_tuning', sounding), ('pitch_range_0_22', reach)]:
-        print(name, json.dumps(dict(counts), sort_keys=True))
+    for name, values in counts.items():
+        print(name, json.dumps(dict(values), sort_keys=True))
 
 
 if __name__ == '__main__':
