@@ -11,6 +11,8 @@
 //! `XDG_CONFIG_HOME`/`XDG_DATA_HOME` point at a scratch folder so it never
 //! reads or writes your real settings and presets.
 
+mod practice_timing;
+
 use std::path::{Path, PathBuf};
 
 use eframe::egui;
@@ -517,6 +519,7 @@ fn main() {
     if "tabs_library_phone tabs_search presets_library".contains(&filter) || filter.is_empty() {
         library_shots(&dir, &scratch, &filter);
     }
+    practice_timing::shots(&dir, &scratch, &filter);
     if let Ok(tab) = std::env::var("GVA_SNAPSHOT_TAB") {
         for (name, size, view) in [
             ("tabs_loaded", WIDE, StaffView::Tab),
