@@ -148,8 +148,7 @@ fn check_supported(score: &Score) -> Result<(), String> {
 
 fn same_beat(a: &TabBeat, b: &TabBeat) -> bool {
     (a.start, a.duration, a.value, a.dotted, a.tuplet, &a.text) == (b.start, b.duration, b.value, b.dotted, b.tuplet, &b.text)
-        && (!a.palm_mute || b.palm_mute)
-        && (!a.let_ring || b.let_ring)
+        && (a.palm_mute, a.let_ring) == (b.palm_mute, b.let_ring)
         && a.notes.len() == b.notes.len()
         && a.notes.iter().all(|note| b.notes.contains(note))
 }
@@ -406,13 +405,25 @@ pub fn save_edited_copy(repo: &Path, original: &Path, score: &Score) -> Result<P
     publish(repo, original, &meta, &bytes, &json)
 }
 
+fn revision(stem: &str) -> Option<(&str, u64)> {
+    let (base, suffix) = stem.rsplit_once(" (edited ")?;
+    Some((base, suffix.strip_suffix(')')?.parse().ok()?))
+}
+
+/// A localized label for a file already identified as `origin: edited`.
+/// Titles stored in the GP5 and sidecar remain usable for song matching.
+pub fn edition_label(path: &Path) -> String {
+    match path.file_stem().and_then(|s| s.to_str()).and_then(revision) {
+        Some((_, n)) => trf!("Edit {n}", "Edição {n}"),
+        None => tr("Edited copy", "Cópia editada").into(),
+    }
+}
+
 fn publish(repo: &Path, original: &Path, meta: &TabMetadata, bytes: &[u8], json: &[u8]) -> Result<PathBuf, String> {
     let stem = original.file_stem().unwrap_or_default().to_string_lossy();
     // Use a single path component, never a title or a path from a sidecar.
     let stem = if meta.origin == EDITED_ORIGIN {
-        stem.rsplit_once(" (edited ")
-            .filter(|(_, s)| s.strip_suffix(')').and_then(|s| s.parse::<u64>().ok()).is_some())
-            .map_or(&*stem, |(s, _)| s)
+        revision(&stem).map_or(&*stem, |(base, _)| base)
     } else {
         &stem
     };
@@ -492,6 +503,25 @@ mod tests {
 
     fn first(score: &mut Score) -> &mut TabNote {
         &mut score.tracks[0].bars[0].voices[0][0].notes[0]
+    }
+
+    #[test]
+    fn correction_keeps_two_versions_where_transcription_save_replaces_one() {
+        // Same starting GP5, source hash and fret correction in each arm.
+        let scratch = Scratch::new();
+        let meta = TabMetadata { title: "Study".into(), origin: "transcription".into(), source: SourceAudio { sha256: "same-recording".into(), ..Default::default() }, ..Default::default() };
+        for edited_copy in [false, true] {
+            let dir = scratch.0.join(if edited_copy { "editor" } else { "transcription" });
+            let original = repo::save(&dir, &example(), &meta).unwrap();
+            let original_bytes = fs::read(&original).unwrap();
+            let mut correction = load_score_file(&original).unwrap();
+            first(&mut correction).fret = 12;
+            let saved = if edited_copy { save_edited_copy(&dir, &original, &correction).unwrap() }
+                else { repo::save(&dir, &correction, &meta).unwrap() };
+            assert_eq!(first(&mut load_score_file(&saved).unwrap()).fret, 12);
+            assert_eq!(fs::read(&original).unwrap() == original_bytes, edited_copy);
+            assert_eq!(repo::list_tabs(&dir).len(), if edited_copy { 2 } else { 1 });
+        }
     }
 
     #[test]
@@ -695,9 +725,10 @@ mod tests {
         assert_eq!(serde_json::from_str::<Value>(&json).unwrap()["nested"]["odd"], "},\"x");
     }
 
-    /// Read-only compatibility/timing measurement for the handoff. No song
-    /// names, notes or fixture bytes are printed or written. Split by source
-    /// basename hash so a case always lands in the same development/test half.
+    /// Measure a real save + disk reload in a fresh scratch repo per item.
+    /// Source files are read-only; no song names or notes are printed, and
+    /// the copy and its attachments are deleted before the next case. Split
+    /// by basename hash so every case stays on the same dev/test half.
     #[test]
     #[ignore = "set GVA_EDIT_EVAL_DIR to a folder of local GP5 tabs"]
     fn measure_edited_copies() {
@@ -711,7 +742,8 @@ mod tests {
             (Sha256::digest(p.file_name().unwrap().as_encoded_bytes())[0] % 2 == u8::from(split == "test"))
         }).collect();
         paths.sort();
-        let (mut edited, mut round_trips, mut verified_bars, mut anchors, mut body_refused, mut metadata_refused) = (0, 0, 0, 0, 0, 0);
+        let (mut edited, mut round_trips, mut verified_bars, mut anchors, mut stems, mut stem_bytes) = (0, 0, 0, 0, 0, 0u64);
+        let mut refused = std::collections::BTreeMap::new();
         let mut ms = vec![];
         for path in &paths {
             let mut score = load_score_file(path).unwrap();
@@ -723,18 +755,41 @@ mod tests {
             let Some((cell, before)) = cell else { continue };
             if EditHistory::default().apply(&mut score, cell, Edit::SetFret(before + 1)).is_err() { continue; }
             edited += 1;
+            let original_hash = repo::file_sha256(path).unwrap();
+            let scratch = Scratch::new();
             let start = std::time::Instant::now();
-            let Ok(bytes) = edited_gp5(path, &score) else { body_refused += 1; continue };
-            let Ok((meta, _)) = metadata(path, &score) else { metadata_refused += 1; continue };
+            let saved = match save_edited_copy(&scratch.0, path, &score) {
+                Ok(saved) => saved,
+                Err(e) => {
+                    let kind = if e == source_loss() { "unmodeled measures" } else if e.contains("within a bar") { "mid-bar tempo" }
+                        else if e.contains("anchors") { "anchors" } else if e.contains("would change") { "reload mismatch" } else { "other" };
+                    *refused.entry(kind).or_insert(0) += 1;
+                    assert_eq!(fs::read_dir(&scratch.0).unwrap().count(), 0);
+                    continue;
+                }
+            };
+            let reloaded = load_score_file(&saved).unwrap();
+            let meta = repo::load_metadata(&saved).unwrap();
             ms.push(start.elapsed().as_secs_f64() * 1000.0);
-            let reloaded = load_score_bytes(&bytes, Some("gp5")).unwrap();
             check_reloaded(&score, &reloaded).unwrap();
             let beat = &reloaded.tracks[cell.track].bars[cell.bar].voices[0][cell.beat];
             assert_eq!(beat.notes.iter().find(|n| n.string == cell.string).unwrap().fret, before + 1);
+            assert_eq!(repo::file_sha256(path).unwrap(), original_hash);
+            assert_eq!(meta.origin, EDITED_ORIGIN);
+            if let Some(original) = repo::load_metadata(path) {
+                assert_eq!(meta.source, original.source);
+                assert_eq!(meta.bar_audio_secs, original.bar_audio_secs);
+                for t in original.tracks.iter().filter(|t| t.audio.is_some()) {
+                    let src = repo::track_audio_path(path, t).unwrap();
+                    let dest = repo::track_audio_path(&saved, t).unwrap();
+                    assert_eq!(repo::file_sha256(&src).unwrap(), repo::file_sha256(&dest).unwrap());
+                    stems += 1; stem_bytes += fs::metadata(dest).unwrap().len();
+                }
+            }
             verified_bars += score.bars.len(); anchors += meta.bar_audio_secs.len(); round_trips += 1;
         }
         ms.sort_by(f64::total_cmp);
-        println!("split={split} tabs={} fret_changed={edited} round_trips={round_trips} bars={verified_bars} anchors={anchors} gp5_refused={body_refused} sidecar_refused={metadata_refused} median_encode_verify_ms={:.2}", paths.len(), ms.get(ms.len()/2).copied().unwrap_or(0.0));
+        println!("split={split} tabs={} fret_changed={edited} round_trips={round_trips} bars={verified_bars} anchors={anchors} identical_stems={stems} stem_bytes={stem_bytes} refused={refused:?} median_save_reopen_ms={:.2}", paths.len(), ms.get(ms.len()/2).copied().unwrap_or(0.0));
     }
 
     #[test]

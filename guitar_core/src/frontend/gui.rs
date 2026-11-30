@@ -616,14 +616,15 @@ impl AudioApp {
     /// whether the chain changed.
     fn handle_shortcuts(&mut self, ctx: &egui::Context) -> bool {
         let mut changed = false;
+        let tab_editing = self.page == Page::Tabs && self.tab_panel.editing();
         let shift_cmd = Modifiers::COMMAND | Modifiers::SHIFT;
-        if ctx.input_mut(|i| i.consume_key(shift_cmd, Key::Z) || i.consume_key(Modifiers::COMMAND, Key::Y)) {
+        if !tab_editing && ctx.input_mut(|i| i.consume_key(shift_cmd, Key::Z) || i.consume_key(Modifiers::COMMAND, Key::Y)) {
             changed |= self.pedalboard.redo(&mut self.pedal_chain);
         }
-        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Z)) {
+        if !tab_editing && ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Z)) {
             changed |= self.pedalboard.undo(&mut self.pedal_chain);
         }
-        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::S)) {
+        if !tab_editing && ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::S)) {
             self.save_current_preset();
         }
         if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::R)) {
@@ -644,8 +645,8 @@ impl AudioApp {
         if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::PageUp)) {
             self.step_preset(-1);
         }
-        // Single letters and digits only when no text field has focus.
-        if ctx.wants_keyboard_input() {
+        // In the tab editor, digits are fret input, not pedal switches.
+        if tab_editing || ctx.wants_keyboard_input() {
             return changed;
         }
         let digit_keys =
@@ -1144,10 +1145,7 @@ impl eframe::App for AudioApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.page = Page::Tabs;
         }
-        // In the editor, digits are frets and Undo/Save belong to the tab, not the pedalboard.
-        if self.page != Page::Tabs || !self.tab_panel.editing() {
-            chain_changed |= self.handle_shortcuts(ctx);
-        }
+        chain_changed |= self.handle_shortcuts(ctx);
         chain_changed |= self.handle_dropped_files(ctx);
 
         egui::TopBottomPanel::top("top_bar")

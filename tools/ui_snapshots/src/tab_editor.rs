@@ -61,15 +61,38 @@ pub(super) fn shots(dir: &Path, scratch: &Path, filter: &str) {
         wait_player(&mut app);
         app.get_by_label(edit).click();
         app.run_steps(4);
-        // A real two-digit correction. No debug-only UI setter is involved.
-        app.input_mut().events.push(egui::Event::Text("12".into()));
-        app.run_steps(1);
-        app.key_press(egui::Key::Enter);
+        // The phone path uses the numeric field and full-size Apply button;
+        // desktop enters a fret directly on the selected cell.
+        if size == PHONE {
+            let field = app.get_by_role(egui::accesskit::Role::TextInput);
+            field.click();
+            app.run_steps(2);
+            app.get_by_role(egui::accesskit::Role::TextInput).type_text("12");
+            app.run_steps(2);
+            let apply = app.get_by_label(tr("Set fret", "Aplicar casa"));
+            assert!(apply.rect().height() >= 44.);
+            apply.click();
+        } else {
+            app.input_mut().events.push(egui::Event::Text("12".into()));
+            app.run_steps(1);
+            app.key_press(egui::Key::Enter);
+        }
         app.run_steps(3);
-        assert!(
-            app.query_by_label(tr("Unsaved", "Não salva")).is_some(),
-            "{name}: change not applied"
-        );
+        let unsaved = tr("Unsaved", "Não salva");
+        assert!(app.query_by_label(unsaved).is_some(), "{name}: change not applied");
+        if size == PHONE {
+            app.get_by_label(tr("Undo", "Desfazer")).click();
+        } else {
+            app.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Z);
+        }
+        app.run_steps(3);
+        assert!(app.query_by_label(unsaved).is_none(), "undo must restore the original bar");
+        app.get_by_label(tr("Redo", "Refazer")).click();
+        app.run_steps(3);
+        app.get_by_label(tr("Technique", "Técnica")).click();
+        app.run_steps(2);
+        app.get_by_label("Palm mute").click();
+        app.run_steps(2);
         let save_label = tr("Save edited copy", "Salvar cópia editada");
         let save_rect = app.get_by_label(save_label).rect();
         assert!(
@@ -85,13 +108,17 @@ pub(super) fn shots(dir: &Path, scratch: &Path, filter: &str) {
         app.run_steps(2);
         wait_player(&mut app);
         let loaded = load_settings();
+        assert!(
+            app.query_by_label(tr("Edit 1", "Edição 1")).is_some(),
+            "player must identify the edited version"
+        );
         let path = loaded.last_tab.as_ref().expect("reopened saved GP5");
         assert_eq!(path.parent(), Some(repo.as_path()));
         assert_eq!(loaded.recent_tabs.first(), Some(path));
         assert_eq!(loaded.tab_sync.get(&path.display().to_string()), Some(&manual));
         let score = load_score_file(path).expect("valid edited GP5");
         let note = &score.tracks[0].bars[0].voices[0][0].notes[0];
-        assert_eq!((note.string, note.fret), (3, 12));
+        assert_eq!((note.string, note.fret, note.palm_mute), (3, 12, true));
         assert_eq!(std::fs::read(&original).expect("original retained"), bytes);
         let meta = repository::load_metadata(path).expect("edited sidecar");
         assert_eq!(meta.origin, repository::EDITED_ORIGIN);

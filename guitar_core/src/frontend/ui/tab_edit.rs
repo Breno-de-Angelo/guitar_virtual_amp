@@ -126,9 +126,9 @@ pub(super) fn paint_selection(ui: &Ui, painter: &egui::Painter, layout: &TabLayo
     let center = pos2(origin.x + b.x + x, origin.y + layout.string_y(b, at.string));
     let r = Rect::from_center_size(center, vec2(29.0, LINE_SPACING + 2.0));
     let accent = Palette::of(ui.ctx()).accent;
-    painter.rect_stroke(r, 3, Stroke::new(2.0, accent), egui::StrokeKind::Outside);
+    painter.rect_stroke(r, 3, Stroke::new(2.0_f32, accent), egui::StrokeKind::Outside);
     // A short underline also makes an empty string look like a text cursor.
-    painter.line_segment([r.left_bottom(), r.right_bottom()], Stroke::new(2.5, accent));
+    painter.line_segment([r.left_bottom(), r.right_bottom()], Stroke::new(2.5_f32, accent));
     if reveal {
         ui.scroll_to_rect(r.expand2(vec2(0.0, 38.0)), None);
     }
@@ -478,17 +478,44 @@ impl TabEditor {
         });
     }
 
+    fn fret_field(&mut self, ui: &mut Ui, field: egui::Id) {
+        use egui::text::{CCursor, CCursorRange};
+        let label = ui.label(tr("Fret", "Casa"));
+        let mut input = egui::TextEdit::singleline(&mut self.fret)
+            .id(field)
+            .hint_text("0–99")
+            .desired_width(48.0)
+            .min_size(vec2(44.0, ui.spacing().interact_size.y))
+            .show(ui);
+        let response = input.response.labelled_by(label.id);
+        if response.gained_focus() {
+            // A tap followed by “12” must replace “5”, not enter “512”.
+            let end = CCursor::new(self.fret.chars().count());
+            input
+                .state
+                .cursor
+                .set_char_range(Some(CCursorRange::two(CCursor::new(0), end)));
+            input.state.store(ui.ctx(), field);
+        }
+        if response.changed() {
+            self.pending_fret = true;
+        }
+        let apply = if self.note().is_some() {
+            tr("Set fret", "Aplicar casa")
+        } else {
+            tr("Insert note", "Inserir nota")
+        };
+        let enter = response.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+        if ui.add_enabled(self.pending_fret, egui::Button::new(apply)).clicked() || enter {
+            self.commit_fret();
+        }
+    }
+
     fn note_tools(&mut self, ui: &mut Ui, field: egui::Id) {
         let note = self.note().cloned();
         let mut command = None;
         ui.horizontal_wrapped(|ui| {
-            let label = ui.label(tr("Fret", "Casa"));
-            let input = ui.add(egui::TextEdit::singleline(&mut self.fret).id(field).hint_text("0–99").desired_width(48.0)
-                .min_size(vec2(44.0, ui.spacing().interact_size.y))).labelled_by(label.id);
-            if input.changed() { self.pending_fret = true; }
-            let apply = if note.is_some() { tr("Set fret", "Aplicar casa") } else { tr("Insert note", "Inserir nota") };
-            let enter = input.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-            if ui.add_enabled(self.pending_fret, egui::Button::new(apply)).clicked() || enter { self.commit_fret(); }
+            self.fret_field(ui, field);
             let value = self.beat().value;
             let rhythm = trf!("Duration: 1/{value}", "Duração: 1/{value}");
             ui.menu_button(rhythm, |ui| {
@@ -498,10 +525,9 @@ impl TabEditor {
                     }
                 }
             });
-            ui.add_enabled_ui(note.is_some(), |ui| {
-                ui.menu_button(tr("Technique", "Técnica"), |ui| {
-                    if let Some(n) = &note { command = techniques(ui, n); }
-                });
+            ui.menu_button(tr("Technique", "Técnica"), |ui| {
+                if let Some(n) = &note { command = techniques(ui, n); }
+                else { ui.weak(tr("Insert a note first.", "Insira uma nota primeiro.")); }
             });
             ui.menu_button(tr("Actions", "Ações"), |ui| {
                 if let Some(n) = &note {
@@ -511,7 +537,9 @@ impl TabEditor {
                             let string = (i + 1) as u8;
                             let name = pitch_class_name(i32::from(p));
                             if ui.add_enabled(n.string != string, egui::Button::new(trf!("String {string} · {name}", "Corda {string} · {name}"))).clicked() {
-                                command = Some(if self.keep_pitch { Edit::MoveToString(string) } else { Edit::SetPosition { string, fret: n.fret } }); ui.close();
+                                command = Some(if self.keep_pitch { Edit::MoveToString(string) } else {
+                                    Edit::SetPosition { string, fret: self.fret.parse().unwrap_or(n.fret) }
+                                }); ui.close();
                             }
                         }
                     });
@@ -624,6 +652,7 @@ impl TabEditor {
         }
         let field = ui.make_persistent_id("tab_edit_fret");
         self.shortcuts(ui, field, repo);
+        if self.saving.is_some() { ui.ctx().request_repaint(); return Outcome::Stay; }
         let mut close = false;
         egui::ScrollArea::vertical()
             .id_salt("editor_controls")
@@ -653,6 +682,7 @@ impl TabEditor {
                         .clicked()
                     {
                         self.start_save(repo);
+                        if self.saving.is_some() { return; }
                     }
                     if ui
                         .add_enabled(
@@ -673,10 +703,14 @@ impl TabEditor {
                         close = !self.guard_close(false);
                     }
                 });
-                ui.separator();
-                self.navigation(ui);
-                self.note_tools(ui, field);
+                if self.saving.is_none() && self.confirm_discard.is_none() && !close {
+                    ui.separator();
+                    self.navigation(ui);
+                    self.note_tools(ui, field);
+                }
             });
+        if close { return Outcome::Close { quit: false }; }
+        if self.saving.is_some() || self.confirm_discard.is_some() { ui.ctx().request_repaint(); return Outcome::Stay; }
         if let Some((s, error)) = &self.message {
             ui.colored_label(if *error { p.danger } else { p.ok }, s);
         } else {
@@ -691,11 +725,7 @@ impl TabEditor {
         }
         ui.separator();
         self.score_view(ui);
-        if close {
-            Outcome::Close { quit: false }
-        } else {
-            Outcome::Stay
-        }
+        Outcome::Stay
     }
 }
 

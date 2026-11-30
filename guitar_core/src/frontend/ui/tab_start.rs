@@ -71,12 +71,7 @@ impl TabEntry {
         if meta.is_some_and(|m| m.origin == repository::EDITED_ORIGIN) {
             // Sidecar titles stay unchanged for song matching. Label the copy
             // in Recent, repository and search, including its revision number.
-            let revision = path.file_stem().and_then(|s| s.to_str()).and_then(|s| s.rsplit_once(" (edited "))
-                .and_then(|(_, n)| n.strip_suffix(')')).and_then(|n| n.parse::<u64>().ok());
-            title = match revision {
-                Some(n) => trf!("{title} · edit {n}", "{title} · edição {n}"),
-                None => trf!("{title} · edited copy", "{title} · cópia editada"),
-            };
+            title = format!("{title} · {}", crate::shared::tab::edited_copy::edition_label(&path));
         }
         let transcribed = meta.is_some_and(|m| m.origin == "transcription");
         let file = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
@@ -578,7 +573,7 @@ mod tests {
     fn edited_tabs_show_the_revision_without_changing_song_metadata() {
         let m = TabMetadata { title: "Etude".into(), origin: repository::EDITED_ORIGIN.into(), ..Default::default() };
         let entry = TabEntry::new("/repo/Etude (edited 2).gp5".into(), Some(&m), String::new());
-        assert_eq!(entry.title, "Etude · edit 2");
+        assert_eq!(entry.title, "Etude · Edit 2");
         assert!(!entry.transcribed);
         assert_eq!(m.title, "Etude");
     }

@@ -51,25 +51,27 @@ pub enum Edit {
     Hammer(bool),
     PalmMute(bool),
     Harmonic(Option<Harmonic>),
-    /// Replace only voice 0, keeping the destination header and other voices.
+    /// Copy both voices of one track's bar, never its tempo, repeats or meter.
     PasteBar,
 }
+
+type Voices = Vec<Vec<TabBeat>>;
 
 struct CopiedBar {
     meter: (u32, u32),
     tuning: Vec<u8>,
     capo: i32,
-    beats: Vec<TabBeat>,
+    voices: Voices,
 }
 
 struct Step {
     before: Cell,
     after: Cell,
-    // On the undo side this is the previous voice; on the redo side, the next.
-    other: Vec<TabBeat>,
+    // On the undo side this is the previous track bar; on redo, the next.
+    other: Voices,
 }
 
-type Originals = BTreeMap<(usize, usize), Vec<TabBeat>>;
+type Originals = BTreeMap<(usize, usize), Voices>;
 
 #[derive(Default)]
 pub struct EditHistory {
@@ -97,12 +99,15 @@ impl EditHistory {
 
     /// The clipboard is a snapshot; copying is not a score edit or an undo step.
     pub fn copy_bar(&mut self, score: &Score, at: Cell) -> Result<(), String> {
-        let (bar, track, voice) = selection(score, at)?;
+        let (bar, track, voices) = selection(score, at)?;
+        for voice in voices.iter().skip(1) {
+            validate_voice(track, voice, bar.length_ticks())?;
+        }
         self.clipboard = Some(CopiedBar {
             meter: (bar.numerator, bar.denominator),
             tuning: track.tuning.clone(),
             capo: track.capo,
-            beats: voice.to_vec(),
+            voices: voices.clone(),
         });
         Ok(())
     }
@@ -110,7 +115,7 @@ impl EditHistory {
     /// Apply atomically. An error or a no-op does not clear the redo branch.
     /// The returned cell always addresses the result, including after paste.
     pub fn apply(&mut self, score: &mut Score, at: Cell, edit: Edit) -> Result<Cell, String> {
-        let (bar, track, voice) = selection(score, at)?;
+        let (bar, track, voices) = selection(score, at)?;
         let mut after = at;
         let mut next;
         if let Edit::PasteBar = edit {
@@ -132,30 +137,32 @@ impl EditHistory {
                 )
                 .into());
             }
-            next = clip.beats.clone();
-            after.beat = at.beat.min(next.len() - 1); // copy_bar requires a real beat
-            for beat in &mut next {
-                refresh_flags(beat);
+            next = clip.voices.clone();
+            after.beat = at.beat.min(next[0].len() - 1); // copy_bar requires a real beat
+            for voice in &mut next {
+                for beat in voice.iter_mut() { refresh_flags(beat); }
+                validate_voice(track, voice, bar.length_ticks())?;
             }
         } else {
-            next = voice.to_vec();
+            next = voices.clone();
+            let main = &mut next[0];
             match edit {
-                Edit::Duration(value) => resize(&mut next, at.beat, value, bar.length_ticks())?,
-                other => after.string = edit_note(track, &mut next[at.beat], at.string, other)?,
+                Edit::Duration(value) => resize(main, at.beat, value, bar.length_ticks())?,
+                other => after.string = edit_note(track, &mut main[at.beat], at.string, other)?,
             }
-            refresh_flags(&mut next[at.beat]);
+            refresh_flags(&mut main[at.beat]);
+            validate_voice(track, main, bar.length_ticks())?;
         }
-        if next == voice {
+        if &next == voices {
             return Ok(after);
         }
-        validate_voice(track, &next, bar.length_ticks())?;
-        check_ties(track, at.bar, voice, &next)?;
+        check_ties(track, at.bar, voices, &next)?;
 
         // All fallible work is complete. Only now publish the draft and branch.
-        swap_voice(
+        swap_bar(
             &mut self.originals,
             at,
-            &mut score.tracks[at.track].bars[at.bar].voices[0],
+            &mut score.tracks[at.track].bars[at.bar].voices,
             &mut next,
         );
         self.steps.truncate(self.cursor);
@@ -174,10 +181,10 @@ impl EditHistory {
     pub fn undo(&mut self, score: &mut Score) -> Option<Cell> {
         let i = self.cursor.checked_sub(1)?;
         let step = self.steps.get_mut(i)?;
-        swap_voice(
+        swap_bar(
             &mut self.originals,
             step.before,
-            voice_mut(score, step.before)?,
+            bar_mut(score, step.before)?,
             &mut step.other,
         );
         self.cursor = i;
@@ -186,10 +193,10 @@ impl EditHistory {
 
     pub fn redo(&mut self, score: &mut Score) -> Option<Cell> {
         let step = self.steps.get_mut(self.cursor)?;
-        swap_voice(
+        swap_bar(
             &mut self.originals,
             step.after,
-            voice_mut(score, step.after)?,
+            bar_mut(score, step.after)?,
             &mut step.other,
         );
         self.cursor += 1;
@@ -197,21 +204,15 @@ impl EditHistory {
     }
 }
 
-fn voice_mut(score: &mut Score, at: Cell) -> Option<&mut Vec<TabBeat>> {
-    score
-        .tracks
-        .get_mut(at.track)?
-        .bars
-        .get_mut(at.bar)?
-        .voices
-        .first_mut()
+fn bar_mut(score: &mut Score, at: Cell) -> Option<&mut Voices> {
+    Some(&mut score.tracks.get_mut(at.track)?.bars.get_mut(at.bar)?.voices)
 }
 
-fn swap_voice(
+fn swap_bar(
     originals: &mut Originals,
     at: Cell,
-    current: &mut Vec<TabBeat>,
-    other: &mut Vec<TabBeat>,
+    current: &mut Voices,
+    other: &mut Voices,
 ) {
     match originals.entry((at.track, at.bar)) {
         Entry::Vacant(e) => {
@@ -225,7 +226,7 @@ fn swap_voice(
     std::mem::swap(current, other);
 }
 
-fn selection(score: &Score, at: Cell) -> Result<(&MasterBar, &ScoreTrack, &[TabBeat]), String> {
+fn selection(score: &Score, at: Cell) -> Result<(&MasterBar, &ScoreTrack, &Voices), String> {
     let track = score
         .tracks
         .get(at.track)
@@ -281,7 +282,7 @@ fn selection(score: &Score, at: Cell) -> Result<(&MasterBar, &ScoreTrack, &[TabB
         .into());
     }
     validate_voice(track, voice, bar.length_ticks())?;
-    Ok((bar, track, voice))
+    Ok((bar, track, &track.bars[at.bar].voices))
 }
 
 fn check_string(track: &ScoreTrack, string: u8) -> Result<(), String> {
@@ -514,12 +515,13 @@ fn last_fret<'a>(
 }
 
 /// GP5 does not write a tied note's fret. Don't orphan a tie or let a paste
-/// change its inherited fret. Other voices are consulted but never modified.
+/// change its inherited fret. Ordinary note edits only change voice zero;
+/// paste can replace both voices, including their outgoing tie sources.
 fn check_ties(
     track: &ScoreTrack,
     bar: usize,
-    before: &[TabBeat],
-    after: &[TabBeat],
+    before: &Voices,
+    after: &Voices,
 ) -> Result<(), String> {
     let broken = || {
         tr(
@@ -535,20 +537,16 @@ fn check_ties(
                 .rev()
                 .find_map(|b| last_fret(b.voices.iter().map(Vec::as_slice), string, v))
         };
-        let mut last = None;
-        for (start, n) in notes_on(after, string) {
-            if n.tie && last.map(|(_, fret)| fret).or_else(|| incoming(0)) != Some(n.fret) {
-                return Err(broken());
+        for (v, voice) in after.iter().enumerate() {
+            if before.get(v) == Some(voice) { continue; }
+            let mut last = None;
+            for (_, n) in notes_on(voice, string) {
+                if n.tie && last.or_else(|| incoming(v)) != Some(n.fret) { return Err(broken()); }
+                last = Some(n.fret);
             }
-            last = Some((start, n.fret));
         }
-        if last
-            == notes_on(before, string)
-                .next_back()
-                .map(|(t, n)| (t, n.fret))
-        {
-            continue;
-        }
+        let outgoing = |vs: &Voices, v| last_fret(vs.iter().map(Vec::as_slice), string, v);
+        if (0..2).all(|v| outgoing(before, v) == outgoing(after, v)) { continue; }
         // Only the first later measure using this string can inherit from
         // the edit, and only its first note per voice can be affected.
         for b in &track.bars[bar + 1..] {
@@ -556,13 +554,8 @@ fn check_ties(
             for (v, beats) in b.voices.iter().enumerate() {
                 if let Some((_, first)) = notes_on(beats, string).next() {
                     used = true;
-                    if first.tie {
-                        let voices = std::iter::once(after)
-                            .chain(track.bars[bar].voices.iter().skip(1).map(Vec::as_slice));
-                        if last_fret(voices, string, v).or_else(|| incoming(v)) != Some(first.fret)
-                        {
-                            return Err(broken());
-                        }
+                    if first.tie && outgoing(after, v).or_else(|| incoming(v)) != Some(first.fret) {
+                        return Err(broken());
                     }
                 }
             }
@@ -1302,7 +1295,7 @@ mod tests {
     }
 
     #[test]
-    fn clipboard_is_a_snapshot_and_paste_is_track_bar_and_voice_local() {
+    fn clipboard_pastes_both_voices_without_touching_other_tracks_or_master_bars() {
         let (mut s, mut h) = (score(), EditHistory::default());
         let source = Cell {
             bar: 1,
@@ -1313,6 +1306,7 @@ mod tests {
             ..cell(3, 3)
         };
         let new_cell = Cell { beat: 0, ..dest };
+        s.tracks[0].bars[1].voices.push(vec![beat(1, vec![note(2, 12)])]);
         s.tracks.push(s.tracks[0].clone());
         s.tracks[1].bars[0]
             .voices
@@ -1335,8 +1329,8 @@ mod tests {
         let before_paste = music(&s);
         assert_eq!(h.apply(&mut s, dest, Edit::PasteBar), Ok(new_cell));
         let mut expected = before_paste.clone();
-        expected[1][0][0] = initial[0][1][0].clone();
-        assert_eq!(music(&s), expected, "no other voice or track is replaced");
+        expected[1][0] = initial[0][1].clone();
+        assert_eq!(music(&s), expected, "both copied voices; no other bar or track replaced");
         assert_eq!(s.bars[0].marker.as_deref(), Some("Refrain"));
         assert_eq!(s.bars[0].tempo_changes, vec![(0, 130.0)]);
         assert!(s.bars[0].repeat_open);

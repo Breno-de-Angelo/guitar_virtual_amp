@@ -180,6 +180,7 @@ pub struct TabPlayerPanel {
     player: SongPlayer,
     tab: Option<LoadedTab>,
     editor: Option<TabEditor>,
+    is_edited_copy: bool,
     loading_tab: Pending<LoadedTab>,
     loading_soundfont: Pending<(PathBuf, Arc<SoundFont>)>,
     loading_backing: Pending<(BackingSource, Arc<DecodedAudio>)>,
@@ -346,6 +347,7 @@ impl TabPlayerPanel {
             player: player.clone(),
             tab: None,
             editor: None,
+            is_edited_copy: false,
             loading_tab: None,
             loading_soundfont: None,
             loading_backing: None,
@@ -945,6 +947,7 @@ impl TabPlayerPanel {
         self.tempo_ratio = saved.tempo_ratio;
         // A transcribed tab knows its recording and where every bar starts.
         let meta = repository::load_metadata(&tab.path);
+        self.is_edited_copy = meta.as_ref().is_some_and(|m| m.origin == repository::EDITED_ORIGIN);
         self.sidecar_sync = meta.as_ref().and_then(|meta| {
             let audio = meta.source.path.clone().filter(|p| p.is_file())?;
             Some((audio, meta.sync_map(&tab.timeline)?))
@@ -1442,6 +1445,9 @@ impl TabPlayerPanel {
             if ui.add_enabled(ready, egui::Button::new(tr("Edit tab", "Editar tab")))
                 .on_hover_text(tr("Correct notes and save a separate GP5 copy", "Corrija as notas e salve uma cópia GP5 separada")).clicked() {
                 self.enter_editor(settings);
+            }
+            if self.is_edited_copy && let Some(tab) = &self.tab {
+                style::badge(ui, &crate::shared::tab::edited_copy::edition_label(&tab.path), palette.accent);
             }
             if self.loading_tab.is_some() {
                 ui.spinner();

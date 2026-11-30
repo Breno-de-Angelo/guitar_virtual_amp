@@ -2,7 +2,7 @@ use super::*;
 use crate::shared::tab::model::{MasterBar, TrackBar};
 
 fn fixture() -> Arc<Score> {
-    let beat = |i, string, fret| TabBeat {
+    let beat = |i: i64, string, fret| TabBeat {
         start: i * 960,
         duration: 960,
         value: 4,
