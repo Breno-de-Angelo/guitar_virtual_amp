@@ -1,0 +1,195 @@
+//! Timing in the practice card and its saved, per-track run review.
+
+use std::path::Path;
+
+use eframe::egui::{self, RichText, Ui};
+
+use crate::shared::i18n::{language, tr, Language};
+use crate::shared::practice_timing::{NoteAttempt, TimingHistory, TimingRun, TimingSummary, TimingTake};
+use crate::shared::settings::{save_settings, AppSettings};
+use crate::trf;
+
+const MAX_TIMED_TABS: usize = 12;
+const ATTEMPTS_PER_PAGE: usize = 6;
+
+/// Keep only the most recent timed tabs, retaining all legacy scores. Run on
+/// the first settings-bearing frame as well as on writes: imported settings
+/// may exceed our limit. The working set never exceeds limit + 1 records.
+pub(super) fn trim_history(settings: &mut AppSettings, just_saved: Option<&str>) -> bool {
+    if settings.practice_log.len() <= MAX_TIMED_TABS {
+        return false;
+    }
+    let mut keep = Vec::with_capacity(MAX_TIMED_TABS + 1);
+    let mut trimmed = false;
+    for (key, record) in &mut settings.practice_log {
+        if record.timing.is_empty() {
+            continue;
+        }
+        let rank = (just_saved == Some(key.as_str()), record.last_run_unix);
+        let at = keep.partition_point(|(other, _)| *other >= rank);
+        keep.insert(at, (rank, record));
+        if keep.len() > MAX_TIMED_TABS && let Some((_, oldest)) = keep.pop() {
+            oldest.timing = TimingHistory::default();
+            trimmed = true;
+        }
+    }
+    trimmed
+}
+
+pub(super) fn store_run(settings: &mut AppSettings, path: &Path, track: usize, name: &str, take: TimingTake) {
+    let s = &take.summary;
+    if s.judged == 0 {
+        return;
+    }
+    let key = super::tab_key(path);
+    let record = settings.practice_log.entry(key.clone()).or_default();
+    record.runs = record.runs.saturating_add(1);
+    record.last_run_unix = super::unix_now();
+    // A brief phrase deserves a timing review, but isn't a new accuracy record.
+    if s.judged >= 8 {
+        let best = record.best_accuracy.entry(name.to_owned()).or_default();
+        *best = best.max(s.matched as f32 / s.judged as f32);
+    }
+    record.timing.push(TimingRun { number: record.runs, track, track_name: name.to_owned(), take });
+    trim_history(settings, Some(&key));
+    save_settings(settings);
+}
+
+fn offset_text(ms: f64, lang: Language) -> String {
+    // One decimal for means; an individual attack remains an exact integer.
+    let ms = (ms * 10.0).round() / 10.0;
+    let (en, pt) = if ms < 0.0 { ("early", "adiantado") } else if ms > 0.0 { ("late", "atrasado") } else { ("on time", "no tempo") };
+    let value = if ms == 0.0 { "0".to_owned() } else { format!("{ms:+}") };
+    match lang {
+        Language::English => format!("{value} ms ({en})"),
+        Language::Portuguese => format!("{} ms ({pt})", value.replace('.', ",")),
+    }
+}
+
+fn summary_row(ui: &mut Ui, title: &str, s: &TimingSummary) {
+    ui.horizontal_wrapped(|ui| {
+        ui.label(RichText::new(title).strong());
+        if let Some((mean, spread)) = s.mean_spread_ms() {
+            let mean = offset_text(mean, language());
+            ui.label(trf!("Mean: {mean}", "Média: {mean}"));
+            let spread = format!("{spread:.1}");
+            let spread = if language() == Language::Portuguese { spread.replace('.', ",") } else { spread };
+            ui.label(trf!("Spread: {spread} ms", "Dispersão: {spread} ms")).on_hover_text(tr(
+                "Standard deviation of matched attacks. Smaller means more consistent timing.",
+                "Desvio padrão dos ataques detectados. Quanto menor, mais regular foi o tempo.",
+            ));
+            if let Some(ms) = s.last_hit_ms {
+                let last = offset_text(f64::from(ms), language());
+                ui.label(trf!("Last hit: {last}", "Último acerto: {last}"));
+            }
+        } else {
+            ui.label(tr("No matched attacks", "Nenhum ataque detectado"));
+        }
+        if s.rhythm_total > 0 {
+            ui.label(trf!("Rhythm only: {}/{}", "Só ritmo: {}/{}", s.rhythm_hits, s.rhythm_total));
+        }
+    });
+}
+
+pub(super) fn live(ui: &mut Ui, current: &TimingSummary, last_pass: Option<&TimingSummary>) {
+    summary_row(ui, tr("Live timing", "Tempo dos ataques"), current);
+    if let Some(pass) = last_pass {
+        summary_row(ui, tr("Last loop pass", "Última passada do loop"), pass);
+    }
+    ui.label(tr(
+        "Beside a fret: < early, > late, | on time. Green still counts as a hit.",
+        "Ao lado da casa: < adiantado, > atrasado, | no tempo. Verde continua sendo acerto.",
+    ));
+}
+
+fn attempt_text(a: &NoteAttempt) -> String {
+    let bar = a.bar.saturating_add(1);
+    let (voice, beat, note) = (u16::from(a.voice) + 1, u32::from(a.beat) + 1, u16::from(a.note) + 1);
+    let mode = if a.rhythm_only { tr("rhythm only", "só ritmo") } else { tr("pitch", "altura") };
+    let result = a.offset_ms.map(|ms| offset_text(f64::from(ms), language())).unwrap_or_else(|| tr("miss", "erro").into());
+    trf!("Bar {bar} · voice {voice} · beat {beat} · note {note} ({mode}): {result}",
+         "Compasso {bar} · voz {voice} · tempo {beat} · nota {note} ({mode}): {result}")
+}
+
+pub(super) fn history(ui: &mut Ui, path: &Path, track: usize, name: &str, history: &TimingHistory) {
+    let mut runs = history.for_track(track, name).peekable();
+    if runs.peek().is_none() {
+        return;
+    }
+    egui::CollapsingHeader::new(tr("Recent runs for this track", "Sessões recentes desta faixa"))
+        .id_salt(("timing_history", path, track))
+        .show(ui, |ui| {
+            for run in runs {
+                let s = &run.take.summary;
+                egui::CollapsingHeader::new(trf!("Run {} · {}/{} hits", "Sessão {} · {}/{} acertos", run.number, s.matched, s.judged))
+                    .id_salt(run.number)
+                    .show(ui, |ui| {
+                        summary_row(ui, tr("Run timing", "Tempo da sessão"), s);
+                        attempt_pages(ui, &run.take);
+                    });
+            }
+        });
+}
+
+fn attempt_pages(ui: &mut Ui, take: &TimingTake) {
+    let kept = take.attempts.len();
+    let total = take.summary.judged;
+    ui.label(trf!("Last {kept} of {total} attempts, newest first:", "Últimas {kept} de {total} tentativas, da mais recente para a mais antiga:"));
+    let pages = kept.div_ceil(ATTEMPTS_PER_PAGE);
+    let id = ui.make_persistent_id("attempt_page");
+    let mut page = ui.data(|d| d.get_temp::<usize>(id)).unwrap_or(0).min(pages.saturating_sub(1));
+    if pages > 1 {
+        ui.horizontal_wrapped(|ui| {
+            if ui.add_enabled(page > 0, egui::Button::new(tr("Newer", "Mais recentes"))).clicked() {
+                page -= 1;
+            }
+            ui.label(format!("{} / {pages}", page + 1));
+            if ui.add_enabled(page + 1 < pages, egui::Button::new(tr("Older", "Mais antigas"))).clicked() {
+                page += 1;
+            }
+        });
+        ui.data_mut(|d| d.insert_temp(id, page));
+    }
+    for attempt in take.attempts.iter().rev().skip(page * ATTEMPTS_PER_PAGE).take(ATTEMPTS_PER_PAGE) {
+        ui.label(attempt_text(attempt));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn practice_timing_formats_signed_milliseconds_in_both_languages() {
+        assert_eq!(offset_text(-20.0, Language::English), "-20 ms (early)");
+        assert_eq!(offset_text(0.0, Language::Portuguese), "0 ms (no tempo)");
+        assert_eq!(offset_text(7.25, Language::Portuguese), "+7,3 ms (atrasado)");
+        assert_eq!(offset_text(-0.001, Language::English), "0 ms (on time)");
+        let mut a = NoteAttempt { bar: 2, voice: 1, beat: 4, note: 2, offset_ms: None, rhythm_only: true };
+        assert_eq!(attempt_text(&a), "Bar 3 · voice 2 · beat 5 · note 3 (rhythm only): miss");
+        a.offset_ms = Some(0);
+        assert!(attempt_text(&a).ends_with("0 ms (on time)"));
+    }
+
+    #[test]
+    fn practice_timing_eviction_preserves_legacy_bests_and_short_runs() {
+        let mut settings = AppSettings::default();
+        let mut full = TimingTake::default();
+        for _ in 0..8 {
+            full.record(NoteAttempt { offset_ms: Some(-10), ..Default::default() });
+        }
+        store_run(&mut settings, Path::new("first"), 0, "Lead", full);
+        settings.practice_log.get_mut("first").unwrap().last_run_unix = 1;
+        let mut short = TimingTake::default();
+        short.record(NoteAttempt { rhythm_only: true, ..Default::default() });
+        for n in 0..MAX_TIMED_TABS {
+            store_run(&mut settings, Path::new(&n.to_string()), 0, "Lead", short.clone());
+        }
+        let old = &settings.practice_log["first"];
+        assert_eq!((old.runs, old.best_accuracy["Lead"], old.timing.is_empty()), (1, 1.0, true));
+        let latest = &settings.practice_log[&(MAX_TIMED_TABS - 1).to_string()];
+        assert!(latest.best_accuracy.is_empty());
+        assert_eq!(latest.timing.for_track(0, "Lead").next().unwrap().take, short);
+        assert_eq!(settings.practice_log.values().filter(|r| !r.timing.is_empty()).count(), MAX_TIMED_TABS);
+    }
+}

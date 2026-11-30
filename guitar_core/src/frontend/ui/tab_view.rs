@@ -469,6 +469,21 @@ fn paint_slides(painter: &egui::Painter, note: &TabNote, rect: Rect, next: Optio
     }
 }
 
+/// A small chevron beside the fret (a tick at zero). The fret and its
+/// outline still show the earned hit; timing doesn't change pitch credit.
+fn timing_marker(painter: &egui::Painter, rect: Rect, ms: i16, color: Color32) {
+    let center = pos2(rect.left() - 5.5, rect.center().y - 2.0);
+    let stroke = Stroke::new(1.5_f32, color);
+    if ms == 0 {
+        painter.line_segment([center - vec2(0.0, 3.0), center + vec2(0.0, 3.0)], stroke);
+    } else {
+        let dx = 2.3 * f32::from(ms.signum());
+        let tip = center + vec2(dx, 0.0);
+        painter.line_segment([center + vec2(-dx, -3.0), tip], stroke);
+        painter.line_segment([tip, center + vec2(-dx, 3.0)], stroke);
+    }
+}
+
 /// Practice-mode results: `true` = played correctly. Notes without an entry
 /// haven't been judged and keep their normal color.
 pub type NoteMarks = HashMap<NoteKey, bool>;
@@ -478,6 +493,8 @@ pub type NoteMarks = HashMap<NoteKey, bool>;
 pub struct TabOverlay<'a> {
     /// Practice results per note.
     pub marks: Option<&'a NoteMarks>,
+    /// Latest signed attack offsets for the same track/pass as `marks`.
+    pub timing_marks: Option<&'a HashMap<NoteKey, i16>>,
     /// Practice accuracy per bar (0..1), drawn as a red-to-green tint.
     pub bar_heat: Option<&'a HashMap<usize, f32>>,
     /// First and last bar (0-based, inclusive) of the practice loop.
@@ -626,6 +643,7 @@ pub fn tab_view(
                             origin: pos2(origin.x + bar_layout.x, tab_top),
                             staff_height,
                             marks,
+                            timing_marks: overlay.timing_marks,
                             // The notation shows the rhythm when both are on.
                             rhythm: layout.notation.is_none(),
                             tab_clef: layout.notation.is_some() && bar_layout.bar == range.start,
@@ -763,6 +781,7 @@ struct TabStaff<'a> {
     origin: Pos2,
     staff_height: f32,
     marks: Option<&'a NoteMarks>,
+    timing_marks: Option<&'a HashMap<NoteKey, i16>>,
     /// Rhythm stems under the staff.
     rhythm: bool,
     /// "TAB" in the lead room (at a row start under notation).
@@ -838,6 +857,9 @@ fn paint_tab_bar(staff: &TabStaff) {
                 painter.rect_filled(rect, 1.0, palette.note_bg);
                 if mark.is_some() {
                     painter.rect_stroke(rect.expand(1.0), 2.0, Stroke::new(1.0_f32, color), egui::StrokeKind::Outside);
+                }
+                if mark == Some(true) && let Some(ms) = staff.timing_marks.and_then(|m| m.get(&key)) {
+                    timing_marker(painter, rect, *ms, palette.text);
                 }
                 painter.galley(rect.min + vec2(1.0, -1.0), galley, color);
                 if track.percussion {

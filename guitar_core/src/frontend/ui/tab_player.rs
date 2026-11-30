@@ -28,7 +28,7 @@ use crate::frontend::ui::tab_view::TabOverlay;
 
 use crate::backend::audio_file::{self, DecodedAudio, AUDIO_EXTENSIONS};
 use crate::backend::song_player::SongPlayer;
-use crate::frontend::lib::practice::{expected_beats, PracticeSession, PracticeSettings};
+use crate::frontend::lib::practice::{expected_beats, LoopClock, PracticeSession, PracticeSettings};
 use crate::frontend::ui::tab_view::{tab_view, CursorPos, TabLayout};
 use crate::frontend::ui::transcribe::TranscribePanel;
 use crate::shared::config::GLOBAL_CONFIG;
@@ -43,6 +43,8 @@ use crate::shared::tab::import::{load_score_file, SUPPORTED_EXTENSIONS};
 use crate::shared::tab::repository;
 use crate::shared::tab::model::Score;
 use crate::shared::tab::timeline::{SyncMap, Timeline};
+
+mod timing;
 
 /// How often to look for a SoundFont again while the Tabs page says
 /// there's none (a listing of a few folders, see `ui::soundfont`).
@@ -235,8 +237,8 @@ pub struct TabPlayerPanel {
     tuner_requested: bool,
     /// Playing state last frame, to notice the end of a run.
     was_playing: bool,
-    /// Practice `(notes judged, notes hit)` when this run started.
-    run_start: (u32, u32),
+    /// Apply the cross-tab detail budget once to restored settings.
+    timing_history_checked: bool,
     /// What the page shows while no tab is open.
     start: TabStartPage,
     /// Looking for a SoundFont on a worker thread (`ui::soundfont`).
@@ -271,8 +273,8 @@ struct PracticeLoop {
     /// `PlayerStatus::loop_passes` already handled.
     passes_seen: u32,
     good_passes: u32,
-    /// When a finished pass started waiting for its last notes' results.
-    settle_since: Option<Instant>,
+    /// Exact score interval sent to the audio transport (includes repeats).
+    range: Option<(f64, f64)>,
 }
 
 impl Default for PracticeLoop {
@@ -288,7 +290,7 @@ impl Default for PracticeLoop {
             pass_accuracy: 0.9,
             passes_seen: 0,
             good_passes: 0,
-            settle_since: None,
+            range: None,
         }
     }
 }
@@ -377,7 +379,7 @@ impl TabPlayerPanel {
             show_heatmap: true,
             tuner_requested: false,
             was_playing: false,
-            run_start: (0, 0),
+            timing_history_checked: false,
             start: TabStartPage::default(),
             soundfont_search: None,
             last_soundfont_search: None,
@@ -436,6 +438,7 @@ impl TabPlayerPanel {
         } else {
             None
         };
+        self.practice_loop.range = range;
         self.player.set_loop(range);
     }
 
@@ -477,26 +480,21 @@ impl TabPlayerPanel {
     /// Handles finished loop passes: the speed trainer and per-pass marks.
     fn on_loop_passes(&mut self) {
         let passes = self.player.status().loop_passes();
-        if passes == self.practice_loop.passes_seen {
-            return;
+        let scored = self.practice_on && self.practice.as_ref().is_some_and(|(_, _, s)| s.beat_count() > 0);
+        if scored {
+            // A slow frame can span more than one wrap. Each pass carries
+            // its own count, independent of the latest marks on the tab.
+            while let Some((pass, accuracy)) = self.practice.as_mut().and_then(|(_, _, s)| s.take_finished_pass()) {
+                self.practice_loop.passes_seen = pass;
+                if accuracy.is_some() { self.apply_pass_score(accuracy); }
+            }
+        } else if passes != self.practice_loop.passes_seen {
+            self.practice_loop.passes_seen = passes;
+            self.apply_pass_score(None);
         }
-        // Wait (a little) for practice mode to judge the pass's last notes.
-        let settling = self.practice_on && self.practice.as_ref().is_some_and(|(_, _, s)| s.settling());
-        let waited = self.practice_loop.settle_since.get_or_insert_with(Instant::now).elapsed();
-        if settling && waited < Duration::from_secs(1) {
-            return;
-        }
-        self.practice_loop.settle_since = None;
-        self.practice_loop.passes_seen = passes;
-        let (first, last) = self.practice_loop.bars;
-        // Accuracy of the pass that just ended, from practice mode.
-        let accuracy = self.practice.as_ref().filter(|_| self.practice_on).and_then(|(_, _, session)| {
-            let results = session.bar_results();
-            let (hit, judged) = results
-                .range(first..=last)
-                .fold((0, 0), |(h, j), (_, (bh, bj))| (h + bh, j + bj));
-            (judged > 0).then(|| hit as f32 / judged as f32)
-        });
+    }
+
+    fn apply_pass_score(&mut self, accuracy: Option<f32>) {
         let backing_on = self.recording_clock();
         let good = accuracy.is_none_or(|a| a >= self.practice_loop.pass_accuracy);
         if good {
@@ -511,36 +509,22 @@ impl TabPlayerPanel {
         {
             self.set_message(trf!("Pass at {:.0}%: repeat at this speed.", "Passada com {:.0}%: repita nesta velocidade.", a * 100.0), false);
         }
-        if let Some((_, _, session)) = &mut self.practice {
-            session.clear_marks_in(first..=last);
-        }
     }
 
-    /// Practice `(notes judged, notes hit)` so far.
-    fn practice_counts(&self) -> (u32, u32) {
-        self.practice.as_ref().map_or((0, 0), |(_, _, s)| (s.stats().notes_judged, s.stats().notes_hit))
-    }
-
-    /// Records the run that just ended (since `run_start`) in the history.
+    /// Drains exactly this session's run, including single-note runs. Use its
+    /// track and path, not a newly selected track with the same name.
     fn record_run(&mut self, settings: &mut AppSettings) {
-        let (judged_now, hit_now) = self.practice_counts();
-        // Counts went down: the session was reset or rebuilt during the run.
-        let (judged_before, hit_before) = if judged_now >= self.run_start.0 { self.run_start } else { (0, 0) };
-        self.run_start = (judged_now, hit_now);
-        let (judged, hit) = (judged_now - judged_before, hit_now.saturating_sub(hit_before));
-        if judged < 8 {
-            return;
+        let Some((path, index, session)) = &mut self.practice else { return };
+        let Some(track) = self.tab.as_ref().filter(|tab| tab.path == *path).and_then(|tab| tab.score.tracks.get(*index)) else { return };
+        timing::store_run(settings, path, *index, &track.name, session.take_run_timing());
+    }
+
+    fn select_track(&mut self, index: usize, settings: &mut AppSettings) {
+        if index != self.selected_track {
+            self.record_run(settings);
+            self.selected_track = index;
+            self.ensure_practice();
         }
-        let accuracy = hit as f64 / judged as f64;
-        let Some(tab) = &self.tab else { return };
-        let Some((_, track_index, _)) = &self.practice else { return };
-        let track_name = tab.score.tracks.get(*track_index).map(|t| t.name.clone()).unwrap_or_default();
-        let record = settings.practice_log.entry(tab_key(&tab.path)).or_default();
-        record.runs += 1;
-        record.last_run_unix = unix_now();
-        let best = record.best_accuracy.entry(track_name).or_insert(0.0);
-        *best = best.max(accuracy as f32);
-        save_settings(settings);
     }
 
     /// Opens the transcription form, prefilled (e.g. from a Spotify track).
@@ -561,8 +545,20 @@ impl TabPlayerPanel {
     ) -> Result<(), String> {
         self.transcriber.start_batch(items, settings)
     }
-    /// Work that must go on whatever page is open (the batch's results).
+    /// Work that must go on whatever page is open: a tab can finish playing
+    /// off-page, and its take must be saved before the next playback.
     pub fn poll_batch_transcription(&mut self, settings: &mut AppSettings) {
+        if !self.timing_history_checked {
+            self.timing_history_checked = true;
+            if timing::trim_history(settings, None) {
+                save_settings(settings);
+            }
+        }
+        let playing = self.player.status().playing();
+        if self.was_playing && !playing {
+            self.record_run(settings);
+        }
+        self.was_playing = playing;
         self.transcriber.poll_batch(settings);
     }
 
@@ -636,9 +632,7 @@ impl TabPlayerPanel {
         self.player.stop();
         self.player.set_loop(None);
         self.player.set_backing(None, SyncMap::default());
-        if self.practice_on && self.was_playing {
-            self.record_run(settings);
-        }
+        self.record_run(settings);
         self.tab = None;
         self.loading_tab = None;
         self.loading_backing = None;
@@ -854,6 +848,7 @@ impl TabPlayerPanel {
     }
 
     fn on_tab_loaded(&mut self, tab: LoadedTab, settings: &mut AppSettings) {
+        self.record_run(settings);
         let score = &tab.score;
         self.player.set_song(tab.timeline.clone(), tab.timeline.channel_setup(score), score.tracks.len());
         self.player.set_backing(None, SyncMap::default());
@@ -988,15 +983,13 @@ impl TabPlayerPanel {
         }
     }
 
-    /// Practice settings in score seconds. `audio_latency_secs` is the
-    /// stream's round-trip latency; the synth's speed setting stretches it.
+    /// The stream round trip, user correction and tolerance are all wall
+    /// seconds. Speed stretches the score, not the player's latency.
     fn practice_settings(&self, audio_latency_secs: f64) -> PracticeSettings {
-        let backing_on = self.recording_clock();
-        let speed = if backing_on { 1.0 } else { self.speed as f64 };
         let prefs = &self.practice_prefs;
         PracticeSettings {
-            latency_secs: (audio_latency_secs + prefs.extra_latency_ms as f64 / 1000.0) * speed,
-            tolerance_secs: prefs.tolerance_ms as f64 / 1000.0 * speed,
+            latency_secs: audio_latency_secs + prefs.extra_latency_ms as f64 / 1000.0,
+            tolerance_secs: prefs.tolerance_ms as f64 / 1000.0,
             strictness: prefs.strictness as f64,
         }
     }
@@ -1039,16 +1032,18 @@ impl TabPlayerPanel {
         let settings = self.practice_settings(audio_latency_secs as f64);
         let status = self.player.status();
         let (score_secs, playing) = (status.score_secs(), status.playing() && !status.counting_in());
+        let speed = if self.recording_clock() { 1.0 } else { f64::from(self.speed) };
+        let looping = self.practice_loop.range.map(|(start, end)| LoopClock { start, end, passes: status.loop_passes() });
         if let Some((_, _, session)) = &mut self.practice {
             session.settings = settings;
-            session.feed(samples, score_secs, playing);
+            session.feed_transport(samples, score_secs, playing, speed, looping);
         }
         // After feeding, so a pass is scored once its last notes are judged.
         self.on_loop_passes();
     }
 
     fn set_practice(&mut self, on: bool, settings: &mut AppSettings) {
-        if !on && self.practice_on && self.was_playing {
+        if !on {
             self.record_run(settings);
         }
         self.practice_on = on;
@@ -1059,7 +1054,6 @@ impl TabPlayerPanel {
         }
         self.hear_practiced = false;
         self.ensure_practice();
-        self.run_start = self.practice_counts();
         if self.practiced_track().is_some() {
             self.set_message(
                 tr(
@@ -1072,14 +1066,21 @@ impl TabPlayerPanel {
         self.sync_tracks();
     }
 
-    fn toggle_play(&self) {
-        if self.player.status().playing() {
+    fn toggle_play(&mut self, settings: &mut AppSettings) {
+        let playing = self.player.status().playing();
+        if playing {
             self.player.pause();
-        } else if self.count_in_bars > 0 {
-            self.player.play_with_count_in(self.count_in_beats(), self.count_in_beat_secs());
-        } else {
-            self.player.play();
         }
+        // Also drain on restart: playback may have ended since this frame's poll.
+        self.record_run(settings);
+        if !playing {
+            if self.count_in_bars > 0 {
+                self.player.play_with_count_in(self.count_in_beats(), self.count_in_beat_secs());
+            } else {
+                self.player.play();
+            }
+        }
+        self.was_playing = self.player.status().playing();
     }
 
     /// Draws the page. Returns a pedal chain to load when the user applies
@@ -1096,7 +1097,7 @@ impl TabPlayerPanel {
             })
         });
         if self.tab.is_some() && !ui.ctx().wants_keyboard_input() && space {
-            self.toggle_play();
+            self.toggle_play(settings);
         }
 
         self.transcriber.set_query_on_page(self.tab.is_none());
@@ -1128,15 +1129,6 @@ impl TabPlayerPanel {
             }
             return None;
         }
-        let playing = self.player.status().playing();
-        if self.was_playing && !playing && self.practice_on {
-            self.record_run(settings);
-        }
-        if playing && !self.was_playing {
-            self.run_start = self.practice_counts();
-        }
-        self.was_playing = playing;
-
         // The controls scroll on their own so the tab keeps most of the
         // height, also on a phone with every panel open.
         let max_controls = (ui.available_height() * 0.6).max(160.0);
@@ -1167,7 +1159,7 @@ impl TabPlayerPanel {
                 // What you hear first: it's the card people look for.
                 if self.show_mixer {
                     panel_card(ui, |ui| {
-                        self.mixer(ui);
+                        self.mixer(ui, settings);
                         ui.separator();
                         self.backing_section(ui, settings);
                     });
@@ -1426,10 +1418,12 @@ impl TabPlayerPanel {
             ui.spacing_mut().slider_width = 90.0;
             let play_label = if playing { tr("⏸ Pause", "⏸ Pausar") } else { tr("▶ Play", "▶ Tocar") };
             if ui.button(play_label).on_hover_text(tr("Space", "Espaço")).clicked() {
-                self.toggle_play();
+                self.toggle_play(settings);
             }
             if ui.button("⏹").on_hover_text(tr("Stop and go back to the start", "Parar e voltar ao início")).clicked() {
                 self.player.stop();
+                self.record_run(settings);
+                self.was_playing = false;
             }
             ui.monospace(format!(
                 "{} / {}",
@@ -1447,6 +1441,7 @@ impl TabPlayerPanel {
                 "Track drawn below (and checked by practice mode). Which tracks play is set in 🔉 Tracks.",
                 "Faixa desenhada abaixo (e conferida no modo prática). Quais faixas tocam fica em 🔉 Faixas.",
             ));
+            let mut selected = self.selected_track;
             egui::ComboBox::from_id_salt("tab_track_select")
                 .selected_text(current)
                 .width(combo_width)
@@ -1454,9 +1449,10 @@ impl TabPlayerPanel {
                 .show_ui(ui, |ui| {
                     for (i, track) in tracks.iter().enumerate() {
                         let name = if track.name.is_empty() { trf!("Track {}", "Faixa {}", i + 1) } else { track.name.clone() };
-                        ui.selectable_value(&mut self.selected_track, i, name);
+                        ui.selectable_value(&mut selected, i, name);
                     }
                 });
+            self.select_track(selected, settings);
             self.staff_view_buttons(ui);
 
             let speed = labeled_slider_enabled(
@@ -1623,6 +1619,7 @@ impl TabPlayerPanel {
         let palette = Palette::of(ui.ctx());
         let Some((_, _, session)) = &mut self.practice else { return };
         let mut prefs_changed = false;
+        let mut reset = false;
         ui.horizontal_wrapped(|ui| {
             if session.beat_count() == 0 {
                 ui.colored_label(
@@ -1651,9 +1648,7 @@ impl TabPlayerPanel {
                 stats.streak,
                 stats.best_streak
             ));
-            if ui.button(tr("Reset", "Zerar")).clicked() {
-                session.reset();
-            }
+            reset = ui.button(tr("Reset", "Zerar")).clicked();
             ui.checkbox(&mut self.show_heatmap, tr("hit map", "mapa de acertos"))
                 .on_hover_text(tr(
                     "Colors each bar from red (many misses) to green (all right)",
@@ -1682,6 +1677,15 @@ impl TabPlayerPanel {
                 ))
                 .changed();
         });
+        if session.beat_count() > 0 {
+            timing::live(ui, session.current_timing(), session.last_pass_timing());
+        }
+        if reset {
+            self.record_run(settings);
+            if let Some((_, _, session)) = &mut self.practice {
+                session.reset();
+            }
+        }
         if prefs_changed {
             settings.practice = self.practice_prefs.clone();
             save_settings(settings);
@@ -1731,12 +1735,15 @@ impl TabPlayerPanel {
                 }
             }
         });
+        if let Some(record) = record {
+            timing::history(ui, &tab.path, self.selected_track, &track_name, &record.timing);
+        }
         if let Some(bar) = loop_bar {
             self.loop_bars(bar, bar);
         }
     }
 
-    fn mixer(&mut self, ui: &mut Ui) {
+    fn mixer(&mut self, ui: &mut Ui, settings: &mut AppSettings) {
         let Some(tab) = &self.tab else { return };
         let palette = Palette::of(ui.ctx());
         let any_solo = self.soloed.iter().any(|s| *s);
@@ -1757,6 +1764,7 @@ impl TabPlayerPanel {
         let enabled = self.track_enabled();
         let fits_backing = self.track_audio_fits_backing();
         let mut chose_original = false;
+        let mut selected = self.selected_track;
         ui.horizontal_wrapped(|ui| {
             let spacing = ui.spacing().clone();
             let show_label = tr("show", "ver");
@@ -1831,12 +1839,13 @@ impl TabPlayerPanel {
                             .on_hover_text(tr("Show this track in the tab", "Mostrar esta faixa na tab"))
                             .clicked()
                         {
-                            self.selected_track = i;
+                            selected = i;
                         }
                     });
                 });
             }
         });
+        self.select_track(selected, settings);
         for i in 0..self.use_track_audio.len() {
             if self.wants_track_audio(i) {
                 self.load_track_audio(i);
@@ -2024,8 +2033,12 @@ impl TabPlayerPanel {
                     ))
                     .clicked()
                 {
+                    if !status.playing() {
+                        self.record_run(settings);
+                    }
                     self.player.seek_audio(0.0);
                     self.player.play();
+                    self.was_playing = self.player.status().playing();
                 }
                 if ui
                     .button(tr("Bar 1 starts now", "Compasso 1 começa agora"))
@@ -2100,20 +2113,14 @@ impl TabPlayerPanel {
             CursorPos { bar: occ.bar, tick: occ.secs_to_tick(score_secs.max(occ.start_secs)) }
         });
         let follow = self.follow_cursor && status.playing();
-        let marks = match &self.practice {
-            Some((_, track_index, session)) if self.practice_on && *track_index == self.selected_track => {
-                Some(session.marks())
-            }
-            _ => None,
-        };
-        let heat: Option<std::collections::HashMap<usize, f32>> = match &self.practice {
-            Some((_, track_index, session)) if self.practice_on && self.show_heatmap && *track_index == self.selected_track => {
-                Some(session.bar_results().into_iter().map(|(bar, (hit, judged))| (bar, hit as f32 / judged.max(1) as f32)).collect())
-            }
-            _ => None,
-        };
+        let session = self.practice.as_ref().filter(|(path, index, _)| self.practice_on && path == &tab.path && *index == self.selected_track)
+            .map(|(_, _, session)| session);
+        let heat = session.filter(|_| self.show_heatmap).map(|s| {
+            s.bar_results().into_iter().map(|(bar, (hit, judged))| (bar, hit as f32 / judged.max(1) as f32)).collect()
+        });
         let overlay = TabOverlay {
-            marks,
+            marks: session.map(PracticeSession::marks),
+            timing_marks: session.map(PracticeSession::timing_marks),
             bar_heat: heat.as_ref(),
             loop_bars: self.practice_loop.on.then_some(self.practice_loop.bars),
         };
@@ -2328,6 +2335,102 @@ mod tests {
             }],
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn practice_timing_trims_oversized_restored_settings_before_review() {
+        use crate::shared::practice_timing::{NoteAttempt, TimingRun, TimingTake};
+        use crate::shared::settings::PracticeRecord;
+        let mut settings = AppSettings::default();
+        let mut take = TimingTake::default();
+        take.record(NoteAttempt { offset_ms: Some(-12), ..Default::default() });
+        for n in 0..16 {
+            let mut record = PracticeRecord { runs: 3, last_run_unix: n, ..Default::default() };
+            record.best_accuracy.insert("Guitar".into(), 0.75);
+            record.timing.push(TimingRun { number: 3, track: 0, track_name: "Guitar".into(), take: take.clone() });
+            settings.practice_log.insert(n.to_string(), record);
+        }
+        let mut restored: AppSettings = serde_json::from_str(&serde_json::to_string(&settings).unwrap()).unwrap();
+        let mut panel = TabPlayerPanel::new(SongPlayer::new(), &restored);
+        panel.poll_batch_transcription(&mut restored); // First frame, even without opening Tabs.
+        assert_eq!(restored.practice_log.len(), 16);
+        for n in 0..16 {
+            let r = &restored.practice_log[&n.to_string()];
+            assert_eq!((r.runs, r.last_run_unix, r.best_accuracy["Guitar"]), (3, n, 0.75));
+            assert_eq!(r.timing.is_empty(), n < 4);
+        }
+    }
+
+    #[test]
+    fn practice_timing_history_round_trips_short_runs_without_mixing_tracks() {
+        use crate::frontend::lib::practice::NoteKey;
+        use crate::shared::practice_timing::NoteAttempt;
+
+        // A4 on beat two (0.5 s); the second, identically named track calls
+        // for a dead note at the same location. Drive the real panel in frames.
+        let mut score = four_bar_score();
+        let beat = &mut score.tracks[0].bars[0].voices[0][0];
+        beat.start = 960;
+        beat.duration = 960;
+        beat.value = 4;
+        beat.notes[0].string = 1;
+        beat.notes[0].fret = 5;
+        let mut chugs = score.tracks[0].clone();
+        chugs.bars[0].voices[0][0].notes[0].dead = true;
+        score.tracks.push(chugs);
+        let timeline = Arc::new(Timeline::build(&score));
+        let player = SongPlayer::new();
+        player.set_song(timeline.clone(), timeline.channel_setup(&score), 2);
+        let mut settings = AppSettings::default();
+        let mut panel = TabPlayerPanel::new(player.clone(), &settings);
+        panel.tab = Some(LoadedTab { path: "timing.gp5".into(), score: Arc::new(score), timeline });
+        panel.muted = vec![false; 2];
+        panel.soloed = vec![false; 2];
+        panel.set_practice(true, &mut settings);
+        let play_second = |panel: &mut TabPlayerPanel, offset: Option<i16>| {
+            for frame in 0..60 {
+                let mut input = [0.0; 800];
+                if let Some(ms) = offset {
+                    for (i, sample) in input.iter_mut().enumerate() {
+                        let t = (frame * 800 + i) as f32 / 48_000.0 - (0.5 + f32::from(ms) / 1000.0);
+                        if t >= 0.0 {
+                            let phase = std::f32::consts::TAU * 440.0 * t;
+                            *sample = 0.3 * (-3.0 * t).exp() * (phase.sin() + 0.5 * (2.0 * phase).sin());
+                        }
+                    }
+                }
+                player.try_render(&mut [0.0; 800]);
+                panel.feed_input(&input, 0.0);
+            }
+        };
+        let key = NoteKey { bar: 0, voice: 0, beat: 0, note: 0 };
+        panel.toggle_play(&mut settings);
+        play_second(&mut panel, Some(40));
+        let late = panel.practice.as_ref().unwrap().2.timing_marks()[&key];
+        panel.toggle_play(&mut settings); // Pause saves the first take.
+        panel.feed_input(&[], 0.0);
+        player.seek(0.0);
+        panel.toggle_play(&mut settings);
+        play_second(&mut panel, Some(-40));
+        let early = panel.practice.as_ref().unwrap().2.timing_marks()[&key];
+        panel.select_track(1, &mut settings); // Switch while playing.
+        player.seek(0.0);
+        play_second(&mut panel, None);
+        player.pause();
+        panel.poll_batch_transcription(&mut settings); // Natural/off-page stop path.
+        panel.set_practice(false, &mut settings); // Must not save the same take twice.
+
+        let restored: AppSettings = serde_json::from_str(&serde_json::to_string(&settings).unwrap()).unwrap();
+        let record = &restored.practice_log["timing.gp5"];
+        assert_eq!(record.runs, 3);
+        assert!(early < 0 && late > 0);
+        let details = |track| record.timing.for_track(track, "Guitar").map(|r| {
+            assert_eq!((r.take.summary.judged, r.take.attempts.len()), (1, 1));
+            (r.number, r.take.attempts[0])
+        }).collect::<Vec<_>>();
+        let attempt = |offset_ms, rhythm_only| NoteAttempt { bar: 0, voice: 0, beat: 0, note: 0, offset_ms, rhythm_only };
+        assert_eq!(details(0), vec![(2, attempt(Some(early), false)), (1, attempt(Some(late), false))]);
+        assert_eq!(details(1), vec![(3, attempt(None, true))]);
     }
 
     #[test]
