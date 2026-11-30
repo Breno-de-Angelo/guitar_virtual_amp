@@ -19,6 +19,7 @@ in timeline.rs).
 """
 import copy
 import io
+import re
 import struct
 import xml.etree.ElementTree as ET
 import zipfile
@@ -242,11 +243,50 @@ def _kind(name, tuning, program, percussion, instrument_type=""):
     return "guitar" if len(tuning) >= 6 else "other"
 
 
+def _legacy_text(raw):
+    """GP3–5 strings have no charset tag. Read bytes losslessly, then prefer
+    the usual cp1252 unless cp1251 yields a whole Cyrillic word with a vowel.
+    Decide per field: one Russian part needn't make 'Guitarra rítmica' Russian.
+    Short/ambiguous strings are not enough evidence to change the default.
+    """
+    data = raw.encode("latin-1")
+    cyr = data.decode("cp1251", errors="replace")
+    words = re.findall(r"[^\W\d_]+", cyr.casefold())
+    if any(re.fullmatch("[а-яёіїєґў]{3,}", w) and re.search("[аеёиоуыэюяіїє]", w) for w in words):
+        return cyr.strip()
+    return data.decode("cp1252", errors="replace").strip()
+
+
+_CYR_GUITARS = {"гитара", "гітара", "электрогитара", "електрогітара"}
+_CYR_GUITAR_WORDS = _CYR_GUITARS | {
+    "ритм", "соло", "лид", "акустическая", "электрическая", "классическая", "чистая",
+    "акустична", "електрична", "ритмовая", "электро", "ритмическая", "lead", "rhythm", "solo",
+}
+
+
+def _legacy_kind(name, tuning, program, percussion):
+    words = set(re.findall(r"[^\W\d_]+", name.casefold()))
+    percussion = percussion or bool(words & {"ударные", "барабаны", "перкуссия", "ударні"})
+    kind = _kind(name, tuning, program, percussion)
+    if kind == "drums":
+        return kind
+    if words & {"бас", "басгитара", "басгітара"}:
+        return "bass"
+    # Keep existing GM, bass and unknown-program decisions. GP uses six
+    # strings even for keys and vocals: a role ('solo', 'melody') is not an
+    # instrument. Only an explicit unmixed guitar label can rescue a patch.
+    if (kind == "other" and words & _CYR_GUITARS and words <= _CYR_GUITAR_WORDS
+            and 6 <= len(tuning) <= 8 and tuning[-1] > 0
+            and all(a > b for a, b in zip(tuning, tuning[1:]))):
+        return "guitar"
+    return kind
+
+
 def _load_legacy(path, fmt):
     import guitarpro
 
-    song = guitarpro.parse(str(path))
-    tab = Tab(path=path, format=fmt, title=song.title.strip(), artist=song.artist.strip(),
+    song = guitarpro.parse(str(path), encoding="latin-1")
+    tab = Tab(path=path, format=fmt, title=_legacy_text(song.title), artist=_legacy_text(song.artist),
               initial_tempo=float(song.tempo) if song.tempo > 0 else 120.0)
     for h in song.measureHeaders:
         tab.bars.append(Bar(
@@ -261,8 +301,9 @@ def _load_legacy(path, fmt):
         tuning = [s.value for s in strings]
         percussion = bool(t.isPercussionTrack or getattr(t.channel, "isPercussionChannel", False))
         program = int(getattr(t.channel, "instrument", -1))
-        track = Track(name=t.name.strip(), tuning=tuning, capo=max(0, t.offset),
-                      kind=_kind(t.name, tuning, program, percussion), program=program)
+        name = _legacy_text(t.name)
+        track = Track(name=name, tuning=tuning, capo=max(0, t.offset),
+                      kind=_legacy_kind(name, tuning, program, percussion), program=program)
         for b, m in enumerate(t.measures):
             voices = []
             for v in m.voices:
@@ -563,7 +604,9 @@ def write_unrolled(tab, dest):
     if tab.format in ("gp3", "gp4", "gp5"):
         import guitarpro
 
-        song = guitarpro.parse(str(tab.path))
+        # Copy untagged text bytes unchanged, including cp1251 bytes that are
+        # undefined in PyGuitarPro's default cp1252.
+        song = guitarpro.parse(str(tab.path), encoding="latin-1")
         headers = song.measureHeaders
         new_headers = []
         start = headers[0].start if headers else TPQ
@@ -583,7 +626,7 @@ def write_unrolled(tab, dest):
             t.measures = measures
         song.measureHeaders = new_headers
         dest = dest.with_suffix("." + tab.format)
-        guitarpro.write(song, str(dest))
+        guitarpro.write(song, str(dest), encoding="latin-1")
         return dest
     data = tab.path.read_bytes()
     xml, _ = gpif_xml(data, tab.format)

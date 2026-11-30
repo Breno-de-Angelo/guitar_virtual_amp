@@ -67,12 +67,34 @@ def match(ref, est, with_string):
     when asked) and the matched pairs."""
     if not len(ref) or not len(est):
         return 0, []
-    # With strings, (pitch, string) is one code a semitone or more apart from
-    # any other, so mir_eval's one-to-one matching needs both to agree.
-    code = lambda x: x[:, 2] + (128 * x[:, 3] if with_string else 0)
-    pairs = mir_eval.transcription.match_notes(
-        ref[:, :2], mir_eval.util.midi_to_hz(code(ref)), est[:, :2], mir_eval.util.midi_to_hz(code(est)),
-        onset_tolerance=TOL, pitch_tolerance=50.0, offset_ratio=None)
+    # Look up one reference row's time window at a time, even if every note
+    # has the same pitch. Widen the lookup by one rounding unit; eligibility
+    # below uses mir_eval's inclusive test on the rounded *difference*.
+    decimals = mir_eval.transcription.N_DECIMALS
+    window = TOL + 10.0 ** -decimals
+    order = np.argsort(est[:, 0])
+    times = est[order, 0]
+    onsets = ref[:, 0]
+    centers = onsets.astype(np.result_type(onsets, times, np.float64), copy=False)
+    left = np.searchsorted(times, centers - window)
+    right = np.searchsorted(times, centers + window, side="right")
+
+    def log_pitch(notes):
+        code = notes[:, 2] + (128 * notes[:, 3] if with_string else 0)
+        return np.log2(mir_eval.util.midi_to_hz(code))
+
+    ref_pitch, est_pitch = log_pitch(ref), log_pitch(est)
+    graph = {}
+    for i in np.flatnonzero(left < right):
+        span = slice(left[i], right[i])
+        js = order[span]
+        onset_hit = np.around(np.abs(onsets[i] - times[span]), decimals) <= TOL
+        pitch_hit = np.abs(1200 * (ref_pitch[i] - est_pitch[js])) <= 50.0
+        # match_notes builds est -> refs from np.where in row-major order.
+        # Both dict insertion order and neighbor order break matching ties.
+        for j in sorted(js[onset_hit & pitch_hit]):
+            graph.setdefault(j, []).append(i)
+    pairs = sorted(mir_eval.util._bipartite_match(graph).items())
     return len(pairs), pairs
 
 
