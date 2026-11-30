@@ -167,6 +167,52 @@ fn vibrato_requires_pitched_repeated_modulation_in_the_rate_and_depth_band() {
 }
 
 #[test]
+fn expressive_combinations_require_both_a_landed_bend_and_held_vibrato() {
+    // At 72 bpm the bend occupies the first half of the beat. There is time
+    // for two cycles at the top but not for vibrato across the whole note.
+    let mut s = score(vec![beat(
+        0,
+        vec![TabNote {
+            bend: Some(Bend::up(4, false)),
+            vibrato: true,
+            ..note(0)
+        }],
+    )]);
+    s.initial_tempo = 72.0;
+    for (top, wiggle, expect) in [
+        (200.0, 30.0, true),
+        (200.0, 0.0, false),
+        (150.0, 30.0, false),
+    ] {
+        let pcm = tone(
+            1.0,
+            |t| {
+                ((t - 0.044) / 0.35).clamp(0.0, 1.0) * top
+                    + if t > 0.42 {
+                        wiggle * (TAU * 5.5 * (t - 0.42)).sin()
+                    } else {
+                        0.0
+                    }
+            },
+            |_| 0.13,
+            true,
+        );
+        let mut session = session(&s, true);
+        play(&mut session, &pcm, 1.0);
+        assert_eq!(
+            session.marks().get(&key(0)),
+            Some(&expect),
+            "top {top} depth {wiggle}, last check {:?}",
+            session.techniques.last().map(|r| r.name)
+        );
+        assert_eq!(session.techniques.counts(), (u32::from(expect), 1));
+        if top == 200.0 && wiggle == 0.0 {
+            assert_eq!(session.techniques.last().unwrap().name, "Vibrato");
+        }
+    }
+}
+
+#[test]
 fn entering_and_leaving_slides_need_motion_in_order() {
     for sign in [-1.0, 1.0] {
         let from = if sign > 0.0 {
@@ -482,6 +528,32 @@ fn bend_feedback_reports_the_peak_and_time_first_landed() {
         (1, 1),
         "new loop clears badges but keeps totals"
     );
+}
+
+#[test]
+fn slow_trainer_retains_the_attack_of_a_six_second_bend_and_release() {
+    let mut marked = beat(
+        0,
+        vec![TabNote {
+            bend: Some(Bend::up(4, true)),
+            ..note(0)
+        }],
+    );
+    marked.duration = 2880;
+    let mut s = score(vec![marked]);
+    s.initial_tempo = 60.0;
+    let mut session = session(&s, true);
+    let pcm = tone(
+        6.25,
+        |t| {
+            200.0 * ((t - 0.14) / 1.22).clamp(0.0, 1.0) * (1.0 - ((t - 3.1) / 1.36).clamp(0.0, 1.0))
+        },
+        |t| 0.11 * (0.64 * t).exp(),
+        true,
+    );
+    play(&mut session, &pcm, 0.5);
+    assert_eq!(session.marks().get(&key(0)), Some(&true));
+    assert!(session.techniques.history_secs <= 12.0);
 }
 
 #[test]

@@ -322,8 +322,7 @@ pub struct PracticeSession {
 struct Tail {
     anchors: VecDeque<(u64, f64)>,
     next: usize,
-    /// Last score time possibly played before the wrap (not delayed input).
-    cutoff: f64,
+    cutoff: f64, // Last score time possibly played before the wrap (not delayed input).
     /// One past the last beat played before the jump.
     end: usize,
 }
@@ -450,7 +449,7 @@ impl PracticeSession {
         if self.anchors.back().is_none_or(|a| a.0 < end) {
             self.anchors.push_back((end, score_secs));
         }
-        let max_len = (HISTORY_SECS * self.sample_rate) as usize;
+        let max_len = (HISTORY_SECS.max(self.techniques.history_secs) * self.sample_rate) as usize;
         if self.samples.len() > max_len {
             let drop = self.samples.len() - max_len;
             self.samples.drain(..drop);

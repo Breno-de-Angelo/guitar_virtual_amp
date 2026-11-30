@@ -87,6 +87,8 @@ pub(crate) struct TechniquePractice {
     // A repeated bar can lead to a different ending or use a new tempo. Key
     // by occurrence time, not just the NoteKey that the painter uses.
     goals: HashMap<u64, Goal>,
+    /// Real seconds needed by the longest gesture at the slowest trainer speed.
+    pub(super) history_secs: f64,
     right: u32,
     judged: u32,
     last: Option<(u64, Observation)>,
@@ -202,7 +204,7 @@ impl Goal {
         if at < h.min as f64 - 0.015 * rate || length < 0.05 || ext <= 0.0 {
             return None;
         }
-        let tolerance = (index(self.on + self.tolerance(tolerance))? - at) / rate;
+        let tolerance = ((index(self.on + self.tolerance(tolerance))? - at) / rate).max(0.0);
         let start = (at - (tolerance + 0.04) * rate).floor().max(h.min as f64) as u64;
         let end = (until + (tolerance + 0.02) * rate).ceil().min(h.end as f64) as u64;
         if end <= start || end as f64 + 0.06 * rate < until {
@@ -213,12 +215,21 @@ impl Goal {
             .range((start - h.first) as usize..(end - h.first) as usize)
             .copied()
             .collect();
+        // Long slow bends need their whole contour, but not a 100 Hz YIN
+        // pass over seconds of held pitch. Keep fast sampling for vibrato,
+        // string noise and legato attacks.
+        let hop = if matches!(self.checks.as_slice(), [Check::Bend(_)]) {
+            (ext / 160.0).clamp(HOP, 0.04)
+        } else {
+            HOP
+        };
         let trace = Trace::new(
             &samples,
             rate,
             (start as f64 - at) / rate,
             self.pitch,
             self.fundamental,
+            hop,
         );
         let on = trace.onset(tolerance);
         let note = trace.region(on, on + length);
@@ -325,16 +336,26 @@ impl Point {
     }
 }
 
-struct Trace(Vec<Point>);
+struct Trace {
+    points: Vec<Point>,
+    step: f64,
+}
 impl Trace {
-    fn new(samples: &[f32], rate: f64, first_t: f64, pitch: u8, base: Option<i32>) -> Self {
+    fn new(
+        samples: &[f32],
+        rate: f64,
+        first_t: f64,
+        pitch: u8,
+        base: Option<i32>,
+        step: f64,
+    ) -> Self {
         let stride = (rate / 12_000.0).round().max(1.0) as usize;
         let sr = rate / stride as f64;
         let low: Vec<f64> = samples
             .chunks_exact(stride)
             .map(|s| s.iter().map(|x| f64::from(*x)).sum::<f64>() / stride as f64)
             .collect();
-        let hop = (HOP * sr).round().max(1.0) as usize;
+        let hop = (step * sr).round().max(1.0) as usize;
         let hz = midi_to_freq(f64::from(pitch), 440.0);
         let half = (0.5 * (3.5 / hz).clamp(0.026, 0.06) * sr).ceil() as usize;
         let base = base.map(|p| midi_to_freq(f64::from(p), 440.0));
@@ -364,25 +385,31 @@ impl Trace {
             }
             points.push(point);
         }
-        Self(points)
+        Self {
+            points,
+            step: hop as f64 / sr,
+        }
     }
 
     fn region(&self, a: f64, b: f64) -> &[Point] {
-        &self.0[self.0.partition_point(|p| p.t < a)..self.0.partition_point(|p| p.t < b.max(a))]
+        &self.points[self.points.partition_point(|p| p.t < a)
+            ..self.points.partition_point(|p| p.t < b.max(a))]
     }
 
     /// Align to a real amplitude attack within the user's tolerance. With
     /// no clear onset (legato, another string ringing), trust the tab clock
     /// rather than searching for whichever pitch makes the answer green.
     fn onset(&self, tolerance: f64) -> f64 {
-        let region = self.region(-tolerance - HOP, tolerance + 2.0 * HOP);
+        let region = self.region(-tolerance - self.step, tolerance + 2.0 * self.step);
         let peak = region.iter().map(|p| p.rms).fold(0.0_f64, f64::max);
         let gate = (0.12 * peak).max(0.002);
         region
             .windows(2)
             .filter(|p| p[0].rms < gate && p[1].rms >= gate)
             .min_by(|a, b| a[1].t.abs().total_cmp(&b[1].t.abs()))
-            .map_or(0.0, |w| w[1].t - HOP * 0.5)
+            .map_or(0.0, |w| {
+                (w[1].t - self.step * 0.5).clamp(-tolerance, tolerance)
+            })
     }
 }
 
@@ -584,10 +611,20 @@ fn vibrato(note: &[Point], center: f64) -> bool {
     // Fit the dominant modulation, including out-of-band rates in the
     // contest: an 11 Hz trill shouldn't pass just because it has some 8 Hz
     // power. Sliding subwindows allow a held note to acquire vibrato late.
-    let size = note.len().min(64);
-    if size < 28 {
-        return false;
+    // A bend can occupy half the note before the vibrato starts. Prefer a
+    // long, well-resolved run, then look for two cycles on a shorter plateau.
+    let mut previous_size = 0;
+    for max_frames in [64, 44, 32] {
+        let size = note.len().min(max_frames);
+        if size >= 28 && size != previous_size && vibrato_windows(note, center, size) {
+            return true;
+        }
+        previous_size = size;
     }
+    false
+}
+
+fn vibrato_windows(note: &[Point], center: f64, size: usize) -> bool {
     let mut start = 0;
     loop {
         let slice = &note[start..start + size];

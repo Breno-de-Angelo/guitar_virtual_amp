@@ -177,6 +177,12 @@ impl TechniquePractice {
                     notes: vec![(s.key, pitch)],
                 });
             }
+            // A long release at 25% playback speed still needs its attack.
+            // Cap raw input history at twelve seconds (~2.2 MiB, mono 48 kHz).
+            let earliest = reference.map_or(s.on, |(on, _)| on);
+            practice.history_secs = practice
+                .history_secs
+                .max(((until - earliest) * 4.0 + 0.75).min(12.0));
             practice.goals.insert(
                 s.on.to_bits(),
                 Goal {
