@@ -1,33 +1,76 @@
 # RSE — tone from the tab file
 
-Branch: `agent/rse`. Scope: suggest an editable live pedal chain for the selected track; never replace the player's board just because a tab was opened. Keep song/artist presets first and the GM suggestion as a fallback.
+Branch `agent/rse`. On Tabs, select a track and choose **Apply file amp settings**. This replaces the live guitar board as an undoable edit, not the tab synth; merely opening a file, playing it, or switching tracks doesn't change the board. Matching song/artist presets come first (track tags respected); the file rig is also available; the GM/factory guess is offered only if neither fits. **Rig details** shows the opening sound, original slot names, mapped pedals, bypass state and unsupported names, including when there's no usable file rig. Save As starts with the song, artist and track metadata. Ctrl+S never overwrites the previously loaded preset on a file-tone apply.
 
-## Baseline (18:08 BRT)
+## Implementation / merge surface
 
-The existing importer calls `guitarpro` 0.5.0. Its typed GPIF track has neither `RSE`, `Sounds` nor track `Automations`; no track can currently supply a pedal chain. The app instead calls `guess_tone` for a factory preset. GP6 BCFZ and GP7/8 ZIP require different extraction, but both contain `score.gpif`.
+`guitarpro` 0.5.0 exposes notes, track tunings and master-track automation, but its typed GPIF track drops `RSE`, `Sounds` and track `Automations`. `shared/tab/gpif_archive.rs` unpacks the XML once in memory (GP6 literal or back-referenced BCFZ, plain BCFS; GP7/8 ZIP, preserving GP8 embedded MP3 and sync). The existing `guitarpro` note reader and the small `shared/tab/rse/gpif.rs` Serde view consume the same XML. The latter selects the first GP6 variation/FirstRail, or the GP7/8 opening `Type=Sound` reference (`Path;Name;Role`, bar 0/position 0, first sound when absent). Unresolved references do not select an unrelated sound. The opening sound's explicit MIDI program takes precedence over guessing one.
 
-Read-only inventory: the nine original modern tabs under `~/gva_real/tabs` are GP6, with 46 tracks, 122 named effect slots across all four variations and 29 distinct gear IDs. The nine matching files in `~/gva_real/check` are copies/rewrites, **not** nine extra observations. Report and reproducer: `~/gva_agents/rse-out/rse_sample_inventory.{tsv,py}` (`python3 -B ~/gva_agents/rse-out/rse_sample_inventory.py`). Separately, the 172 GOAT `.gp` files under `~/.cache/gva_test/goat` are GP7.6: each has one sound with a `Path;Name;Role` automation reference and two bypassed effects. This is a useful negative control for fallback, not 172 independent rig designs. No song, score, IR or backing audio will be checked in.
+`shared/tab/rse.rs` maps model IDs/aliases (e.g. British stack/JCM, American Clean/Twin, Recti/Mesa, Screamer, chorus, delay, studio reverbs, graphic EQ) in file order. Knobs are finite/clamped, invalid tokens leave the subsequent indices intact, and centered tone knobs are neutral. An explicit supported cabinet size becomes Low Pass speaker roll-off, clearly marked as an approximation, not an empty Cabinet pedal or a claimed IR. No file paths from the tab are opened as IRs or models. Only boards with an enabled mapped slot can be applied; their bypassed mapped slots stay off, unknowns stay in the report. This works for explicit effects on bass or other instruments too; non-guitars don't get a fabricated GM guitar guess.
 
-## Import and mapping (18:22 BRT)
+Shared edits: `tab/import.rs`, `model.rs`, `mod.rs`, small `tone.rs` fallback hook; `frontend/ui/tab_player.rs` delegates to new `tab_player/file_tone.rs`; `gui.rs` applies the draft through the normal chain/undo path and `ui/presets.rs` prefills Save As. Cargo manifests/lockfiles expose the same already-transitive MIT libraries (`quick-xml` 0.42.0, `zip` 9.8.2), including the two standalone tool lockfiles. `tools/ui_snapshots` gets a `file_tone` scenario using `guitar_core/tests/fixtures/rse_opening.gpif`, an original one-bar exercise. No third-party scores, audio, IRs or datasets committed. No settings migration or automatic preset creation.
 
-Implemented in-memory ZIP/BCFS/BCFZ extraction, GP6 opening rail and GP7/8 `Path;Name;Role` resolution, per-track mapped slots with bounded/defaulted knobs, and an audit record for bypass and unsupported effects. The importer now unpacks once, feeding both the existing note reader and the RSE reader; the selected sound's MIDI program is available to the fallback. The new direct `quick-xml` 0.42.0 and `zip` 9.8.2 references use existing locked versions. Synthetic fixture, mapping, embedded asset, truncation and offline-render tests are in place. Workspace verification is queued, not yet claimed.
+## Measured results
 
-## Tabs integration (18:28 BRT)
+Same files, old importer versus new, through the Rust app model. Baseline file-based boards: **zero in every set**. “Board” requires at least one enabled, mapped opening slot. “Mapped slots” includes bypassed slots. Partial boards have an unsupported slot. All 193 files loaded.
 
-The Tabs tone row now keeps matching song/artist presets first, offers the file board as an explicit alternative, and only offers the GM guess when neither is usable. “Rig details” is tappable: it reports the sound, original slot names, mapped pedals, bypass and skips, also when the whole rig falls back. Applying affects the live guitar only. It uses normal pedalboard undo, detaches the previous preset, and prefills Save As with song, artist and track; nothing is automatically written as a user preset. Added an original one-bar GPIF fixture and a `file_tone` interaction in `tools/ui_snapshots` for both themes/sizes and languages.
+| Read-only collection | Files / tracks | New boards (partial) | Guitar+bass boards / tracks | Mapped opening slots | Bypassed slots | Identical playback events | Old / new load, ms |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `~/gva_real/tabs`, GP6 originals | 9 / 46 | 44 (1) | 28/29 | 114/115 | 1 | 110,968 | 203.6 / 143.0 |
+| `~/.cache/gva_test/egset12`, GP8.1.1 | 12 / 12 | 12 (2) | 12/12 | 23/26 | 0 | 3,138 | 34.6 / 22.3 |
+| `~/.cache/gva_test/goat`, GP7.6 | 172 / 172 | 0 (0) | 0/172 | 344/344 | 344 | 310,945 | 1,517.6 / 1,088.6 |
 
-Independent XML census of the GP6 originals (first rail of first variation only) found 115 named slots, 114 enabled; expect 44 nonempty boards. With mappings fixed, also identified a separate GP8.1.1 set (`~/.cache/gva_test/egset12`, 12 files) for validation; do not use its unseen IDs to improve reported coverage. Runtime counts/results still pending.
+The GP6 sample has two empty opening rails. The GP7 files share an all-bypassed template; the fallback is intentional, not 172 failed reads. On GP8 and GP7, 4 and 145 opening MIDI programs respectively replaced guesses (0 on GP6). All 425,051 scheduled events, bar occurrences, tunings, capos, percussion flags, sync points and embedded bytes compared equal to the previous reader. The median times are indicative, not latency guarantees: each is the total parse/conversion time across the collection, median of three runs; each input was read once into memory and old/new order alternated by sorted file index. No I/O or timeline building timed. The 9 copies/rewrites in `~/gva_real/check` were excluded. The GP6 inventory informed the vocabulary; mapping was frozen before scoring the separate GP8 set. No DSP parameters were fitted to these tracks. The GP7 set is a negative control, not 172 independent rig designs.
 
-Environment: the stable rustup proxy updated from 1.100.0 to 1.100.1 during an isolated parser check. No project data was uploaded. To reuse 1.100.0 artifacts without changing the shared default, the matching toolchain was installed under `~/gva_agents/rse-out/rustup`; Cargo dependency resolution is offline and all heavy commands use the supplied wrapper.
+Top 20 unmapped, all opening slots across these sets (only three distinct names, four occurrences):
 
-## Verification protocol
+1. `M07_DynamicClassicDynamic` — 2 (GP8).
+2. `A12_SpeakerRotary` — 1 (GP6).
+3. `M04_StudioReverbRoomAmbience` — 1 (GP8).
 
-The ignored `rse_local_coverage` test walks `.gp` and `.gpx` originals only (case-insensitive, skips symlinks). It counts *actionable file boards* as at least one enabled mapped opening slot; a bypassed slot stays off, unsupported slots don't become no-op pedals. For the same in-memory bytes it compares the pre-RSE importer with this importer, alternating order and timing parsing/conversion only. It checks the complete playback-event vector, bar occurrences, tuning, capo, drum flag, sync anchors and backing bytes, while allowing explicit GP7/8 Sound MIDI programs to replace guesses. No per-song data is printed. The synthetic render uses the same GM 27 guitar and a 110 Hz sine, 48 kHz/−20 dBFS RMS; it measures the 330 Hz harmonic relative to the fundamental over the settled last half-second.
+Independent XML inventory: `python3 -B ~/gva_agents/rse-out/rse_sample_inventory.py` (aggregate TSV kept beside it). GP6 has 122 named slots / 29 IDs across *all four* variations, versus 115 slots / 28 IDs in the opening variation; GP8 has 4 distinct opening IDs and GP7 has 2.
 
-## Release notes / promo
+Synthetic offline render: same GM 27 track, same 1 s 110 Hz sine, 48 kHz, −20 dBFS RMS through `backend::offline::render`. The old GM choice (Pop Clean) was the same for both. Third harmonic at 330 Hz relative to the fundamental over the last 0.5 s: GM **−77.46 dBc**, authored Twin **−80.59 dBc**, authored Mesa **−13.57 dBc**. This demonstrates an audible nonlinear difference, **not** fidelity to the proprietary RSE DSP.
 
-- CHANGELOG: On Tabs, apply a GP6–8 track's amp and effect settings to the live pedalboard. Inspect the mapped gear and skipped effects, or save your own song preset; opening the tab never changes the board automatically.
-- ROADMAP: “Tone from the tab file” — opening sound implemented; not a Guitar Pro plug-in emulator. GP6 uses the first variation/rail; GP7/8 resolves the start-of-score sound, not later automation. No channel-strip, master bus, parallel routing, pickups, proprietary cabinet IRs or external models are loaded. Simple named speaker sizes use an explicit Low Pass approximation. An effect-only drum or bass track can also offer its *explicit* settings; non-guitar tracks do not get a fabricated GM suggestion.
-- Promo scene to add: Open the original `Soundcheck` fixture; choose Guitar; inspect Stage amp (including the bypassed Screamer and skipped CustomEcho), apply, then cut to the pedalboard with the four editable slots. Show Undo or Save As. Use the `file_tone` snapshot scenario for framing.
+## Reproduce
 
-The workspace release check passed at 18:47 BRT (11.74 s of Cargo work after the shared queue). The first check had stopped in `alsa-sys`: the laptop has the ALSA runtime but not its development package. Used `apt-get download 'libasound2-dev:amd64=1.2.15.3-1ubuntu1.2'` in `rse-out`, extracted it there with `dpkg-deb -x`, and supplied `PKG_CONFIG_PATH`/`LIBRARY_PATH` from the extraction linked to the installed runtime; a standalone link probe reported ALSA 1.2.15.3. No system package install. Direct dependencies `zip` and `quick-xml` are MIT, already present via `guitarpro`. Final test, runtime and snapshot results follow when verified.
+From the worktree root, using the shared Cargo wrapper:
+
+```sh
+export CARGO_BUILD_JOBS=6 CARGO_NET_OFFLINE=true
+cargo check --locked --release --workspace --exclude guitar_android
+cargo test --locked --release --workspace --exclude guitar_android rse -- --nocapture --test-threads=2
+```
+
+The check passed; focused suite: 30 passed, 0 failed, 2 ignored. The seven additional `gpif_archive` tests passed. For the exact measurements, `TEST` was the `guitar_core` executable printed by the focused command, run under the same shared `flock` with scratch XDG config/data directories:
+
+```sh
+"$TEST" shared::tab::gpif_archive::tests:: --test-threads=1
+for dir in "$HOME/gva_real/tabs" "$HOME/.cache/gva_test/egset12" "$HOME/.cache/gva_test/goat"; do
+  for rep in 1 2 3; do
+    GVA_RSE_SAMPLE="$dir" "$TEST" shared::tab::rse::tests::rse_local_coverage --exact --ignored --nocapture
+  done
+done
+```
+
+For offscreen evidence and the full suite:
+
+```sh
+out="$HOME/gva_agents/rse-out"
+for lang in en pt; do
+  GVA_SNAPSHOT_LANG="$lang" CARGO_TARGET_DIR="$PWD/target" cargo run --locked --release \
+    --manifest-path tools/ui_snapshots/Cargo.toml -- "$out/shots/$lang" file_tone
+done
+cargo test --locked --release --workspace --exclude guitar_android -- --test-threads=2
+```
+
+The renderer builds. The initial snapshot run found the new fixture needed to create its scratch directory before writing; that is fixed. Final screenshot and full-suite results are being checked. Linux validation only; `cargo tree --locked --offline --target aarch64-linux-android -p guitar_android -i quick-xml@0.42.0` and `-i zip@9.8.2` confirmed Android resolves the same deps, but no APK/device test (no configured SDK/NDK).
+
+Host notes: stable rustup advanced from 1.100.0 to 1.100.1 during an isolated parser check. No project data was uploaded. To reuse seeded artifacts without changing the shared default again, subsequent runs used a private 1.100.0 toolchain (`RUSTUP_HOME=$out/rustup`, `RUSTUP_TOOLCHAIN=1.100.0-x86_64-unknown-linux-gnu`). The initial workspace check stopped in `alsa-sys`: ALSA runtime present but no development metadata. In scratch only: `apt-get download 'libasound2-dev:amd64=1.2.15.3-1ubuntu1.2'`, `dpkg-deb -x` to `$out/native`, link the package's `libasound.so` target to the installed system runtime, then `PKG_CONFIG_PATH=$out/native/usr/lib/x86_64-linux-gnu/pkgconfig` and `LIBRARY_PATH=$out/native/usr/lib/x86_64-linux-gnu`. No system package installed. A link probe returned ALSA 1.2.15.3. Logs and evidence are in `$out`, not Git.
+
+## Limits / next steps / release copy
+
+- This is the opening sound only, not automatic switching while playing. No master-bus/channel-strip mix, later automation, other GP6 variations, parallel routing, pickups or proprietary RSE/IR emulation. Numeric `ForcedSound` is not treated as an index without a verified convention. New mappings can be added in `rse.rs` and tested with generated GPIF; validate newly supported families on a fresh set, not the reported GP8 set.
+- CHANGELOG: On Tabs, apply a GP6–8 track’s amp and effect settings to the live pedalboard. Inspect mapped and skipped effects and save your own song preset; opening the tab never replaces the board automatically.
+- ROADMAP: “Tone from the tab file” shipped for opening rigs in GP6–8, with GM fallback. Later sound changes and exact cabinet models remain open.
+- Promo: open **Soundcheck**, inspect Stage amp (bypassed Screamer and skipped CustomEcho), apply, cut to the four editable pedals, then Undo or Save As. Use the `file_tone` shots for framing.

@@ -11,6 +11,7 @@ use guitar_core::shared::preset::{Preset, save_to_file, user_preset_dir};
 use guitar_core::shared::settings::{AppSettings, ThemePref};
 
 pub(super) fn shots(dir: &Path, scratch: &Path) {
+    std::fs::create_dir_all(scratch).expect("create private fixture directory");
     let tab = scratch.join("Soundcheck.gp");
     let mut zip =
         zip::ZipWriter::new(std::fs::File::create(&tab).expect("create original fixture"));
