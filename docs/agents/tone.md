@@ -15,4 +15,23 @@ Two tone CLI sessions are live in this worktree (the resumed 17:31 session and t
 
 ## Execution
 
-The Spark has both manifests and all referenced audio/labels. It initially lacked Rust and ALSA headers. Provisioning Rust 1.100.0 and the ALSA development files in `~/gva_agents/tone` only; no administrator changes or GPU use. Builds, logs and intermediate artifacts stay outside git. Deadline: stop new long runs by 20:15, complete handoff by 20:35 BRT.
+The Spark has both manifests and all referenced audio/labels. Rust 1.100.0 (AArch64, official distribution SHA-256 verified), Cargo's locked registry artifacts, and Ubuntu's `libasound2-dev=1.2.11-1build2` headers/linker symlink are private under `~/gva_agents/tone`; no administrator changes or GPU use. `source ~/gva_agents/tone/env-tone.sh` sets the private paths and enters `repo/`; `CARGO_BUILD_JOBS=6`.
+
+Unmodified baseline reproduced on Spark, 17:38 BRT. Command (private env sourced; `P=$HOME/.cache/gva_test/prepared`):
+
+```sh
+GVA_TONE_MANIFEST="$P/eval_egdb.tsv" GVA_TONE_STEMS="$P/eval_mix_bsrofo_sw.tsv" \
+GVA_TONE_STEMS_ONLY=1 GVA_TONE_LIMIT=12 GVA_TONE_ORACLE=0 GVA_TONE_SECS=12 \
+GVA_TONE_GENS=30 GVA_TONE_FLOOR=80 GVA_TONE_PRIOR=1 \
+  cargo test --locked --release --workspace --exclude guitar_android tone::eval::eval_tone -- --ignored --nocapture
+```
+
+| 12 targets each | dry DI | nearest preset | preset + match | old search | wins vs preset + match |
+|---|---:|---:|---:|---:|---:|
+| Random chain | 7.34 | 8.25 | 6.45 | 5.55 | 10/12 |
+| Marshall | 6.82 | 7.02 | 6.16 | 6.22 | 6/12 |
+| Mesa | 7.71 | 8.15 | 5.84 | 5.78 | 5/12 |
+| Plexi | 6.77 | 8.84 | 6.86 | 6.45 | 7/12 |
+| Marshall from stem | 6.84 | 7.07 | 5.79 | 5.90 | 6/12 |
+
+All 60 cases in 294.57 s (4.91 s/case including scoring and fixture work); matches the published baseline to 0.02 dB. Raw log: `tone-out/baseline-test.log` on laptop, `tone/logs/baseline-test.log` on Spark. The ignored benchmark now supports `GVA_TONE_DUMP` for an explicitly requested development-only dump (true-DI renders and clean references kept away from fitting), reports strict unrounded paired preset wins and times the estimate alone. `GVA_TONE_SEED` varies CMA-ES without altering synthetic targets.
