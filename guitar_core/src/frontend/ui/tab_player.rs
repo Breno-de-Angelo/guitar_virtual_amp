@@ -892,6 +892,8 @@ impl TabPlayerPanel {
 
     fn on_tab_loaded(&mut self, tab: LoadedTab, settings: &mut AppSettings) {
         self.finish_tab(settings);
+        #[cfg(target_os = "android")]
+        self.path_input.clear(); // The GP path is not a SoundFont or recording.
         let score = &tab.score;
         self.player.set_song(tab.timeline.clone(), tab.timeline.channel_setup(score), score.tracks.len());
         self.use_backing = true;
@@ -1184,12 +1186,24 @@ impl TabPlayerPanel {
                     settings.ui.staff_view = self.staff_view;
                     save_settings(settings);
                 }
+                #[cfg(target_os = "android")]
+                if self.show_mixer || self.soundfont_name.is_none() {
+                    ui.label(tr("SoundFont (.sf2) or recording path:", "Caminho do SoundFont (.sf2) ou da gravação:"));
+                    ui.text_edit_singleline(&mut self.path_input);
+                }
                 if self.soundfont_name.is_none() && self.loading_soundfont.is_none() {
                     ui.add_space(style::space::S);
                     match soundfont::missing_soundfont_card(ui, self.soundfont_search.is_some()) {
                         CardAction::Pick(path) => self.load_soundfont(path, false),
                         #[cfg(target_os = "android")]
-                        CardAction::UsePathField => self.load_soundfont(PathBuf::from(self.path_input.trim()), false),
+                        CardAction::UsePathField => {
+                            let path = self.path_input.trim();
+                            if path.is_empty() {
+                                self.set_message(tr("Enter the SoundFont path first.", "Digite o caminho do SoundFont primeiro."), true);
+                            } else {
+                                self.load_soundfont(PathBuf::from(path), false);
+                            }
+                        }
                         _ => {}
                     }
                 }
@@ -1926,7 +1940,7 @@ impl TabPlayerPanel {
                 self.load_soundfont(path, false);
             }
             #[cfg(target_os = "android")]
-            if ui.button(tr("Use path as SoundFont", "Usar caminho como SoundFont")).clicked() {
+            if ui.add_enabled(!self.path_input.trim().is_empty(), egui::Button::new(tr("Use path as SoundFont", "Usar caminho como SoundFont"))).clicked() {
                 self.load_soundfont(PathBuf::from(self.path_input.trim()), false);
             }
         });
@@ -1984,7 +1998,7 @@ impl TabPlayerPanel {
                 self.load_backing_file(path);
             }
             #[cfg(target_os = "android")]
-            if ui.button(tr("Use path as audio", "Usar caminho como áudio")).clicked() {
+            if ui.add_enabled(!self.path_input.trim().is_empty(), egui::Button::new(tr("Use path as audio", "Usar caminho como áudio"))).clicked() {
                 self.load_backing_file(PathBuf::from(self.path_input.trim()));
             }
             if self.loading_backing.is_some() {
