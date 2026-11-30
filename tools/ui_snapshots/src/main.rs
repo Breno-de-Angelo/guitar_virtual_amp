@@ -5,11 +5,14 @@
 //! it. `GVA_SNAPSHOT_TAB=<file.gp5>` adds a Tabs page shot with that tab
 //! open and the Loop and Practice toggles clicked. `GVA_SNAPSHOT_LANG=pt`
 //! renders in Portuguese (default English). The `site` filter renders
-//! the download page's screenshots instead (`site_shots`).
+//! the download page's screenshots instead (`site_shots`). `practice_inputs`
+//! renders played bass and drum studies and their settings, no tab file needed.
 //!
 //! The app runs without audio devices (`AudioSetup::without_audio`), and
 //! `XDG_CONFIG_HOME`/`XDG_DATA_HOME` point at a scratch folder so it never
 //! reads or writes your real settings and presets.
+
+mod practice_inputs;
 
 use std::path::{Path, PathBuf};
 
@@ -483,6 +486,11 @@ fn main() {
         std::env::set_var("XDG_DATA_HOME", scratch.join("data"));
     }
 
+    if filter == "practice_inputs" {
+        practice_inputs::shots(&dir, &scratch);
+        let _ = std::fs::remove_dir_all(&scratch);
+        return;
+    }
     if filter == "site" {
         site_shots(&dir, &scratch);
         let _ = std::fs::remove_dir_all(&scratch);
