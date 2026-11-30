@@ -278,7 +278,9 @@ fn tabs(dir: &Path) -> impl Iterator<Item = (PathBuf, TabMetadata)> + '_ {
 
 /// First tab in `dir` whose sidecar satisfies `matches`.
 fn find_tab(dir: &Path, matches: impl Fn(&TabMetadata) -> bool) -> Option<PathBuf> {
-    tabs(dir).find_map(|(path, meta)| matches(&meta).then_some(path))
+    // A moved/deleted GP5 can leave a valid sidecar behind. It is not a
+    // playable result: clients must not skip the job or offer a dead link.
+    tabs(dir).find_map(|(path, meta)| (matches(&meta) && path.is_file()).then_some(path))
 }
 
 /// Tabs in `dir` made from YouTube videos, by video ID (one folder scan,
@@ -666,6 +668,23 @@ mod tests {
         assert_eq!(by_video.len(), 1);
         assert_eq!(by_video.get("M4uG1MmZVl0"), Some(&third));
         assert!(youtube_tabs(&dir.join("missing")).is_empty());
+    }
+
+    #[test]
+    fn orphan_sidecars_do_not_skip_a_transcription_or_mask_its_replacement() {
+        let dir = scratch();
+        let mut info = meta("same audio");
+        info.source.youtube_id = Some("abcdefghijk".into());
+        let old = save(&dir, &score(), &info).unwrap();
+        let sidecar = fs::read(sidecar_path(&old)).unwrap();
+        fs::rename(&old, dir.join("moved-by-user.gp5")).unwrap();
+        assert!(find_by_audio_hash(&dir, "same audio").is_none());
+        assert!(find_by_youtube_id(&dir, "abcdefghijk").is_none());
+        let new = save(&dir, &score(), &info).unwrap();
+        assert_ne!(new, old);
+        assert_eq!(fs::read(sidecar_path(&old)).unwrap(), sidecar);
+        assert_eq!(find_by_audio_hash(&dir, "same audio").as_ref(), Some(&new));
+        assert_eq!(find_by_youtube_id(&dir, "abcdefghijk"), Some(new));
     }
 
     #[test]
