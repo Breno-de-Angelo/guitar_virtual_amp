@@ -117,6 +117,14 @@ How to measure: final-tab F1 on the Mixes set and the real-song set, per separat
 MoisesDB guitar stems only as a diagnostic. Also check that the pan split (`stereo.rs`) still
 works on each separator's stereo output (`eval_guitar_pairs`).
 
+**Status (2026-11-30):** every downloadable guitar checkpoint ranked in the top of MVSep's guitar
+leaderboard was run on the 55 held-out MoisesDB songs, scored by SDR and by note F50 ("Separator
+comparison" under Results). BS-RoFormer SW stays: nothing downloadable beats it, and SDR and
+note F50 rank the candidates the same way. Not run yet: Banquet (its paper puts it ~0.9 dB above
+`htdemucs_6s` on MoisesDB guitar, far below SW), SAM Audio (generative, so SDR is unfair to it;
+needs the note score only), MVSep's online-only ensembles, and alternatives for the second stage
+(drypaint's lead/rhythm HTDemucs, other karaoke models).
+
 ### 1.2 Note transcription (guitar)
 
 | Candidate | Notes | Known / expected failures |
@@ -785,6 +793,104 @@ Python mirror of the guitar stage on all 222 MoisesDB windows (scripts and data 
   power, 90 songs): the share of the vocal power left after the karaoke model's lead vocal has AUC
   0.85; threshold 0.06 picked on each half gets 83% / 82% of the other half right (0.03: 77-78%,
   never splitting: 59%); on all songs 34 false backing tracks and 5 missed. Sultans of Swing: 0.047.
+
+### Real songs with aligned tabs (2026-11-29, first run)
+
+Data (`~/gva_real`, personal research use, never committed): 50 well-known songs (distorted,
+clean, acoustic); up to 3 Guitar Pro tabs each from gprotab.net (its download disclaimer allows
+private study and research), 120 files for 46 songs; studio recordings from YouTube Music
+(official audio, not the video). `align_tabs.py`: 91 of 121 pairs accepted; the best version per
+song (lowest `cost_ratio`) gives 45 songs (19 distorted, 15 clean, 11 acoustic). Not hand-checked.
+
+Check of the tabs against the recordings (BS-RoFormer stem, F50 of the tab's notes against each
+model's notes; the tab shifted by 0.5 s as a wrong-alignment baseline):
+
+| Kind | tab vs GAPS | tab shifted | GAPS vs v2 | onset-only F |
+|---|---|---|---|---|
+| acoustic (11) | 0.39 | 0.12 | 0.70 | 0.64 |
+| clean (15) | 0.41 | 0.15 | 0.65 | 0.65 |
+| distorted (19) | 0.28 | 0.10 | 0.43 | 0.53 |
+
+Alignment is real for almost every song (0.35 -> 0.12 when shifted). Highway to Hell (0.03) and
+Walk (0.05) fail even on rhythm: drop them. Creep, Every Breath You Take, Paranoid, Purple Haze,
+Smells Like Teen Spirit and The Boxer sit at 0.09-0.17: suspect. MuScriptor large on the 45
+stems (an independent model, as for RWC-P) is running to tell tab errors from model errors.
+
+The app end to end (`transcribe` CLI at 7734deb, GAPS + learned fingering, `--no-others`;
+`scripts/train/score_real_tabs.py`, all guitar tracks pooled on both sides):
+
+| Kind | note F50 | Tab F1 | string acc. (matched notes) | precision | recall |
+|---|---|---|---|---|---|
+| acoustic (11) | 0.42 | 0.26 | 0.60 | 0.45 | 0.43 |
+| clean (15) | 0.43 | 0.27 | 0.59 | 0.46 | 0.42 |
+| distorted (19) | 0.31 | 0.16 | 0.50 | 0.43 | 0.26 |
+| all (45) | 0.37 | 0.22 | 0.55 | 0.45 | 0.35 |
+
+- The first measurement of the actual use case. Far below the solo-guitar sets (final-tab F1
+  0.84-0.86 on GuitarSet, string/fret 78%). Even allowing for tab errors (tab vs GAPS on the raw
+  stem is 0.35, close to the app's 0.37), notes are the larger loss and strings halve what is left.
+- Distorted guitar loses most on recall (0.26): notes missing, not wrong notes.
+- String accuracy on matched notes is 0.55, against 0.62-0.85 for the tagger on true notes of
+  solo sets. Two causes seen so far: positions (Paranoid's riff is on the low E at fret 12 in the
+  tab, on the D string at fret 2 in the app: 347 of its matched notes), and tuning guesses (the
+  app wrote Drop D for Paranoid and Sunshine of Your Love, both in E standard).
+- Label gaps: some GP3-5 tabs have guitar tracks named in Cyrillic (cp1251 read as Latin-1) that
+  `gp_tabs` classes as "other", so those notes are missing from `all_guitars.txt` (Paranoid has two).
+
+`~/gva_real/app_head_scores.json` has the per-song scores.
+
+### Separator comparison (2026-11-30, `spark-ef6b`)
+
+Question: is there a better guitar separator than BS-RoFormer SW before more work goes into the
+tab stages? Candidates: the downloadable checkpoints from MVSep's guitar leaderboard (30 hidden
+songs, SDR; [leaderboard](https://mvsep.com/quality_checker/leaderboard/guitar), read
+2026-11-30), plus SW's inference options. Scripts: `bench_separation.py` (any MSST checkpoint,
+`--overlap`, `--tta`, `--ensemble`, `--songs`; settings saved per run), `bench_sep_signal.py`
+(new: SDR, SI-SDR, MVSep's bleedless/fullness, with MSST's own metric code, paired bootstrap
+95% intervals and Wilcoxon tests against SW), `bench_notes.py` + `bench_moisesdb.py` (note F50).
+Same 55 held-out MoisesDB songs (`test_songs.txt`, 60 s windows) for every row; the reference is
+the sum of the isolated guitar tracks, which the mix contains exactly. SDR is the SDX23/MVSep
+whole-window SDR, so its scale matches the leaderboard (not museval's cSDR).
+
+| Separator | MVSep guitar SDR | MoisesDB SDR | vs SW (95% CI) | bleedless | F50 GAPS | F50 v2 | Speed (GB10) |
+|---|---|---|---|---|---|---|---|
+| Isolated guitars (ceiling) | - | - | - | - | 0.825 | 0.771 | - |
+| BS-RoFormer SW (app) | 9.01 | **7.86** | - | 29.0 | **0.695** | 0.668 | 5.7x RT |
+| SW, overlap 4 | 9.09 (MLX port; O2: 8.97) | **7.95** | +0.09 [+0.07, +0.13] | 30.1 | **0.695** | **0.674** | 2.6x RT |
+| SW, TTA x3 | 9.12 (with O4) | 7.89 | +0.04 [+0.02, +0.05] | 30.1 | **0.695** | 0.668 | 1.9x RT |
+| bs_gtr_xlancer | 8.60 | 7.86 | identical output to SW | 29.0 | 0.695 | 0.668 | 5.9x RT |
+| SW + mega53 ensemble (avg) | - | 7.92 | +0.07 [-0.09, +0.25] | 27.9 | 0.689 | 0.672 | sum of both |
+| MVSep Mega 53-stem, guitar | 8.25 | 7.48 | -0.37 [-0.69, -0.01] | 27.7 | 0.680 | 0.665 | 5.4x RT |
+| becruily Mel-RoFormer guitar | 5.05-5.63 | 4.42 | -3.44 [-3.94, -2.95] | 20.3 | 0.586 | 0.565 | 14x RT |
+| `htdemucs_6s` | 5.25 | 4.45 | -3.41 [-4.01, -2.83] | 17.4 | 0.559 | 0.555 | 41x RT |
+| Raw mix | - | - | - | - | 0.411 | 0.397 | - |
+
+F50: mean per song against the consensus of v2 and GAPS on the isolated guitars. On all 222 songs:
+SW 8.59 dB, `htdemucs_6s` 4.96 dB (-3.63 [-3.88, -3.38]).
+
+- SW stays. No downloadable checkpoint beats it; the entries above it on MVSep are SW itself
+  under other inference settings or ports, or closed models (MLSLABS, +0.06 dB). The leaderboard
+  ranks the candidates in the same order as MoisesDB SDR and note F50, which also argues against
+  a large MoisesDB-training advantage for any of them (SW scores lower on MoisesDB than on
+  MVSep's hidden set).
+- `bs_gtr_xlancer` gives bit-identical audio to SW's guitar stem: it is SW's guitar output alone,
+  not a separate model. Its ensemble with SW is SW.
+- Inference settings barely matter for notes: overlap 4 gains 0.09 dB and +0.006 F50 (v2; GAPS
+  unchanged) at 2.2x the time; TTA gains 0.04 dB and no F50. Not worth changing the app.
+- What separation still costs: 0.13 F50 (GAPS 0.695 on the SW stem against 0.825 on the isolated
+  guitars), 0.17 on distorted guitar (0.60 against 0.77), 0.07 on acoustic. Beating that needs a
+  trained model (fine-tuning SW's guitar output), not another download.
+- SDR, bleedless and note F50 agree on the ranking here; fullness does not (it rates `htdemucs_6s`
+  close to SW). Listening tests on MUSDB18 (Jaffe & Burgoyne 2025, arXiv 2507.06917) found no
+  single metric that tracks perception for every stem, and none covered guitar, so note F50 stays
+  the deciding metric and SDR the diagnostic.
+- Caveats: the training data of these community checkpoints is unknown, MoisesDB may be in it;
+  55 songs; some MoisesDB guitar tracks carry bleed; the F50 reference comes from two CRNNs, the
+  same for every separator.
+- Reports on the Spark: `~/gva/bench_sep/signal{,_test}/report.md`, `~/gva/bench_sep/notes_test.md`;
+  run scripts `~/gva/run_sep_candidates.sh`, `run_sep_scores.sh`, `run_sep_ens.sh`; checkpoints in
+  `~/gva/models/sep_candidates/` (noblebarkrr/mvsepless_resources at e3963f3,
+  noblebarkrr/BS-Roformer-MVSep-Mega-53-stems at 0677941; no stated licenses, local use only).
 
 ### RWC-P real songs, first run (2026-11-27, `spark-ef6b`)
 

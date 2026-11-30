@@ -99,6 +99,15 @@ $PY bench_separation.py --data $D --out $D/stems --separator bsrofo_sw --limit 0
 M=moises_iso.tsv,moises_mix.tsv,moises_mix_bsrofo_sw.tsv,moises_mix_htdemucs_6s.tsv
 $PY bench_notes.py run --data $D --out bench_moises --limit 0 --manifests $M --engine crnn:v2=runs/spark_tf32/model.pt
 $PY bench_moisesdb.py --data $D --bench bench_moises --ref crnn-v2,crnn-gaps [--common ENGINE]
+# Any MSST checkpoint, on the held-out songs only, with fixed inference settings
+# (saved in stems/<name>/settings.json); --tta, --overlap N; --ensemble A,B averages stems.
+$PY bench_separation.py --data $D --out $D/stems --limit 0 --manifest moises_mix.tsv --songs $D/test_songs.txt \
+    --separator mbr_guitar_becruily --model-type mel_band_roformer --stem Guitar \
+    --msst ~/gva/MSST --config mbr_guitar_becruily.yaml --ckpt mbr_guitar_becruily.ckpt
+# Signal scores against the isolated guitars (SDR as on MVSep, SI-SDR, bleedless/fullness),
+# paired bootstrap intervals and Wilcoxon tests against --baseline.
+$PY bench_sep_signal.py --data $D --msst ~/gva/MSST --out signal --songs $D/test_songs.txt \
+    --separators htdemucs_6s,bsrofo_sw,mbr_guitar_becruily --baseline bsrofo_sw
 ```
 
 `bench_moisesdb.py` compares each model's notes on the mix or stem with notes from the isolated

@@ -252,18 +252,34 @@ ceiling. Rejection rules (\code{cost_ratio} $>0.70$ or \code{stall} $>0.10$)
 kept 121 of 128 correct pairs and rejected all 168 wrong-tab pairs and all 28
 tabs with 15--25\% of their bars removed, with a thin margin.
 
+\paragraph{First aligned-tab set (29 November 2026)} \measured{} Free Guitar
+Pro tabs (gprotab.net, whose download disclaimer allows private study and
+research; up to three versions per song) of 50 well-known songs, and their
+studio recordings, kept outside the repository for personal research. The
+aligner accepted 91 of 121 pairs; the best version per song gives 45 songs (19
+distorted, 15 clean, 11 acoustic), not hand-checked yet. Against the
+BS-RoFormer stem, the tabs' notes match GAPS at F50 0.35 and drop to 0.12 when
+the tab is shifted by 0.5\,s, so the alignment is real; two pairs fail even on
+rhythm and six are suspect. The app end to end (commit \code{7734deb}, GAPS
+and the learned fingering; \code{scripts/train/score_real_tabs.py}, all guitar
+tracks pooled on both sides) scores note F50 0.37 and Tab F1 0.22, with string
+accuracy 0.55 on the matched notes; distorted songs 0.31 / 0.16, clean 0.43 /
+0.27, acoustic 0.42 / 0.26. This is the first measurement of the actual use
+case, and it is far below the solo-guitar sets. Details and caveats are in
+\file{docs/transcription_roadmap.md}.
+
 The first real pair is ``So Far Away'', with a reference tab of six guitar
 tracks aligned to the recording. It was used to check the lead/rhythm model:
 solo F1 0.09 $\to$ 0.40, all guitars 0.32 $\to$ 0.56 \measured{}
 (Section~\ref{sec:separation}).
 
 \begin{caution}[: status]
-One real song pair exists; the 30--50 planned pairs have not been collected or
-hand-checked, and \code{eval_real} has no recorded results. RWC-P gives human
-note labels in real mixes, but without strings, and its results are not in yet
-(Section~\ref{sec:bench-rwc}). Apart from that one song, every number in this
-document is on solo guitar, synthetic mixes or label-free real mixes. The use
-case itself is not yet measured.
+45 aligned real song pairs exist, checked automatically against model notes
+but not by ear; \code{eval_real} (GP8 files with embedded audio) has no
+recorded results. The reference tabs are fan transcriptions, so the scores
+mix the app's errors with the tabs' own; an independent model (MuScriptor
+large) is being run on the set to separate them. RWC-P's labels follow the
+rhythm but not the notes (Section~\ref{sec:bench-rwc}).
 \end{caution}
 
 \subsection{RWC-P real songs}
