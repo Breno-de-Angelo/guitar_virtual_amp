@@ -58,7 +58,17 @@ fn guitar_low_pitch(notes: &[NoteEstimate]) -> u8 {
 
 /// A guitar tuning inferred from the lower end of a noisy transcription.
 pub fn guitar_spec(notes: &[NoteEstimate]) -> InstrumentSpec {
-    let (tuning_name, tuning): (&str, Vec<u8>) = match guitar_low_pitch(notes) {
+    guitar_spec_from_floor(guitar_low_pitch(notes))
+}
+
+/// Control for evaluating the E2 veto on exactly the same detected notes.
+#[cfg(test)]
+pub(super) fn percentile_guitar_spec(notes: &[NoteEstimate]) -> InstrumentSpec {
+    guitar_spec_from_floor(low_pitch(notes).unwrap_or(40))
+}
+
+fn guitar_spec_from_floor(low: u8) -> InstrumentSpec {
+    let (tuning_name, tuning): (&str, Vec<u8>) = match low {
         40.. => ("E padrão", vec![64, 59, 55, 50, 45, 40]),
         39 => ("Eb (meio tom abaixo)", vec![63, 58, 54, 49, 44, 39]),
         38 => ("Drop D", vec![64, 59, 55, 50, 45, 38]),

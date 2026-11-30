@@ -74,12 +74,8 @@ fn decoder(s: &Setting, split_stem: bool) -> Result<guitar_crnn::Decoder> {
 }
 
 fn spec(notes: &[NoteEstimate], legacy: bool) -> arrange::InstrumentSpec {
-    if legacy && !notes.is_empty() {
-        // 7734deb chose tuning from this single pitch, without the later E2 veto.
-        let mut sorted = notes.to_vec();
-        let n = sorted.len() / 50;
-        let (_, low, _) = sorted.select_nth_unstable_by_key(n, |n| n.pitch);
-        arrange::guitar_spec(std::slice::from_ref(low))
+    if legacy {
+        arrange::percentile_guitar_spec(notes)
     } else {
         arrange::guitar_spec(notes)
     }
@@ -154,8 +150,10 @@ pub(super) fn decode_posteriors(bytes: &[u8], t: usize) -> guitar_crnn::Posterio
     const ROW: usize = 88 * 4;
     let plane = |i: usize| {
         bytes[i * t * ROW..(i + 1) * t * ROW]
-            .chunks_exact(ROW)
-            .map(row)
+            .as_chunks::<ROW>()
+            .0
+            .iter()
+            .map(|b| row(b))
             .collect()
     };
     guitar_crnn::Posteriors {
@@ -174,7 +172,7 @@ fn contours(cache: &Path, audio: &Mono) -> Result<basic_pitch::Posteriors> {
             return Err("truncated BP cache".into());
         }
         let mut post = basic_pitch::Posteriors::default();
-        for b in bytes.chunks_exact(STRIDE) {
+        for b in bytes.as_chunks::<STRIDE>().0 {
             post.times.push(f64::from_le_bytes(b[..8].try_into()?));
             post.contours.push(row(&b[8..]));
         }

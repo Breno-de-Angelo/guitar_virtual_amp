@@ -1432,8 +1432,8 @@ fn eval_guitar_split() {
         }
         multi += 1;
         let pick = match half.as_deref() {
-            Some("even") => multi % 2 == 1,
-            Some("odd") => multi % 2 == 0,
+            Some("even") => !multi.is_multiple_of(2),
+            Some("odd") => multi.is_multiple_of(2),
             _ => true,
         };
         if !pick || rows.len() >= limit {
@@ -1835,8 +1835,8 @@ fn cached_crnn_posteriors(
         .map(|d| PathBuf::from(d).join(format!("{:016x}.crnn", h.finish())));
     if let Some(bytes) = file.as_ref().and_then(|f| std::fs::read(f).ok()) {
         let floats: Vec<f32> = bytes
-            .chunks_exact(4)
-            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .as_chunks::<4>().0.iter()
+            .map(|&bytes| f32::from_le_bytes(bytes))
             .collect();
         let n = floats.len() / (4 * P);
         let curve = |k: usize| -> Vec<[f32; P]> {

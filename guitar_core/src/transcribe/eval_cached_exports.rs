@@ -4,6 +4,8 @@
 //! with no labels. `GVA_EVAL_EXPORT_REPO` must be a scratch directory. Set
 //! `GVA_EVAL_GUITAR_MODEL=gaps|electric|both` (`both` publishes one repo per model),
 //! unset `GVA_EVAL_CACHE`, and run `eval_cached_real_exports -- --ignored --nocapture`.
+//! `branch-control` with `GVA_GUITAR_MODEL` set to the installed GAPS file replays
+//! the branch-start extraction, repeat and tuning policies without changing weights.
 //! Under `GVA_EVAL_CRNN_POSTS`, `<model-sha256>/<mono-16k-f32le-sha256>.crnn` has
 //! four contiguous f32le planes (onset, offset, frame, velocity; time × 88). The
 //! sibling `.json` binds the dimensions and hashes (see `Manifest`).
@@ -48,8 +50,8 @@ fn audio_sha256(audio: &[f32]) -> String {
     let mut hash = Sha256::new();
     let mut buf = [0; 8192];
     for block in audio.chunks(buf.len() / 4) {
-        for (dst, sample) in buf.chunks_exact_mut(4).zip(block) {
-            dst.copy_from_slice(&sample.to_le_bytes());
+        for (dst, sample) in buf.as_chunks_mut::<4>().0.iter_mut().zip(block) {
+            *dst = sample.to_le_bytes();
         }
         hash.update(&buf[..block.len() * 4]);
     }
@@ -362,8 +364,15 @@ pub(super) fn basic_pitch(
 struct Reads {
     crnn: Vec<String>,
     beat: Option<String>,
+    stock: bool,
 }
 thread_local! { static READS: RefCell<Option<Reads>> = const { RefCell::new(None) }; }
+
+/// Only an active, hash-checked branch-start control uses the old tuning rule.
+/// A normal test or a user-selected custom model does not change the tuning rule.
+pub(super) fn stock_control() -> bool {
+    READS.with_borrow(|reads| reads.as_ref().is_some_and(|r| r.stock))
+}
 
 pub(super) fn load(
     root: &Path,
@@ -402,7 +411,10 @@ impl Engines {
         let (choice, engine) = match label {
             "gaps" => (GuitarModel::Gaps, guitar_crnn::ENGINE_NAME),
             "electric" => (GuitarModel::Electric, guitar_crnn::ELECTRIC_ENGINE_NAME),
-            _ => return Err("GVA_EVAL_GUITAR_MODEL must be gaps or electric".into()),
+            // A custom path is decoded using the original thresholds and repeat merger.
+            // Bind it to the actual installed GAPS bytes before allowing the control.
+            "branch-control" => (GuitarModel::Gaps, guitar_crnn::CUSTOM_ENGINE_NAME),
+            _ => return Err("expected gaps, electric, both, or branch-control".into()),
         };
         let sha = match super::guitar_engine(choice, true) {
             super::Engine::GuitarCrnn(path, _, actual) if actual == engine => {
@@ -416,6 +428,17 @@ impl Engines {
                 .into());
             }
         };
+        if label == "branch-control" {
+            let installed = guitar_crnn::models_dir()
+                .ok_or("no models directory")?
+                .join(guitar_crnn::MODEL_FILE);
+            if repository::file_sha256(&installed)? != sha {
+                return Err(
+                    "branch control requires GVA_GUITAR_MODEL to be the installed GAPS weights"
+                        .into(),
+                );
+            }
+        }
         let separator = separation::find_separator().ok_or("missing source separator")?;
         let lead = separation::find_lead_rhythm().ok_or("missing or disabled lead/rhythm model")?;
         fingering_net::find_model().ok_or("missing learned fingering model")?;
@@ -464,7 +487,10 @@ fn export(alias: &Path, stage: &Path, repo: &Path, engines: &Engines) -> Result<
         spotify_track_id: None,
         youtube_video_id: None,
     };
-    READS.set(Some(Reads::default()));
+    READS.set(Some(Reads {
+        stock: engines.label == "branch-control",
+        ..Default::default()
+    }));
     let mut last_stage = None;
     let started = std::time::Instant::now();
     let result = super::run(
@@ -482,7 +508,9 @@ fn export(alias: &Path, stage: &Path, repo: &Path, engines: &Engines) -> Result<
         },
         &AtomicBool::new(false),
     );
-    let Reads { crnn: reads, beat } = READS.take().unwrap();
+    let Reads {
+        crnn: reads, beat, ..
+    } = READS.take().unwrap();
     let out = result?;
     if beat.is_none() && env::var_os("GVA_EVAL_BEAT_POSTS").is_some() {
         return Err("missing per-request beat provenance".into());
@@ -648,6 +676,18 @@ fn beat_cache_requires_every_archived_anchor() {
     // An identical prefix is not enough when the archived closing anchor is missing.
     let (ok, detail) = anchor_check(&rhythm, &[0., 2., 4.]);
     assert!(!ok && detail.contains("anchors=4/3; anchor_max_error_ms=0.000000"));
+}
+
+#[test]
+fn branch_control_is_scoped_to_its_export() {
+    assert!(!stock_control());
+    READS.set(Some(Reads {
+        stock: true,
+        ..Default::default()
+    }));
+    assert!(stock_control());
+    READS.take();
+    assert!(!stock_control());
 }
 
 #[test]

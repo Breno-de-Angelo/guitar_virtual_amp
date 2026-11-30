@@ -72,7 +72,7 @@ pub fn posteriors(
 ) -> Result<Posteriors, String> {
     #[cfg(test)]
     {
-        return super::eval_cached_exports::basic_pitch(audio, || infer(audio, progress, cancel));
+        super::eval_cached_exports::basic_pitch(audio, || infer(audio, progress, cancel))
     }
     #[cfg(not(test))]
     infer(audio, progress, cancel)

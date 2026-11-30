@@ -1366,6 +1366,10 @@ pub fn run(
             continue;
         }
         let mut spec = arrange::guitar_spec(&part.notes);
+        #[cfg(test)]
+        if eval_cached_exports::stock_control() {
+            spec = arrange::percentile_guitar_spec(&part.notes);
+        }
         if let Some(name) = &names[k] {
             spec.name = name.clone();
         }
