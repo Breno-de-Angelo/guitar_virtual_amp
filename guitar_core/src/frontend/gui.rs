@@ -1064,6 +1064,7 @@ impl AudioApp {
                     self.latency_probe.start(self.received_total);
                 }
                 if out.save {
+                    self.tab_panel.set_practice_prefs(&self.settings.practice);
                     self.save_soon();
                 }
                 if out.cancel_latency_probe {

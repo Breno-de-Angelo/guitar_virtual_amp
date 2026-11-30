@@ -28,7 +28,7 @@ use crate::frontend::ui::tab_view::TabOverlay;
 
 use crate::backend::audio_file::{self, DecodedAudio, AUDIO_EXTENSIONS};
 use crate::backend::song_player::SongPlayer;
-use crate::frontend::lib::practice::{expected_beats, PracticeSession, PracticeSettings};
+use crate::frontend::lib::practice::{bass, drums, expected_beats, PracticeSession, PracticeSettings};
 use crate::frontend::ui::tab_view::{tab_view, CursorPos, TabLayout};
 use crate::frontend::ui::transcribe::TranscribePanel;
 use crate::shared::config::GLOBAL_CONFIG;
@@ -219,6 +219,7 @@ pub struct TabPlayerPanel {
     /// Built for `(tab path, track index)`; rebuilt when either changes.
     practice: Option<(PathBuf, usize, PracticeSession)>,
     practice_prefs: PracticePrefs,
+    mic_input: super::practice_inputs::PracticeMic,
     /// `guess_tone` for `(track)` of the open tab.
     tone_guess: Option<(usize, Option<crate::shared::tab::tone::ToneGuess>)>,
     /// User presets whose song/artist metadata names the open tab's song.
@@ -367,6 +368,7 @@ impl TabPlayerPanel {
             practice_on: false,
             practice: None,
             practice_prefs: settings.practice.clone(),
+            mic_input: Default::default(),
             song_presets: Vec::new(),
             tone_guess: None,
             loading_song_presets: None,
@@ -415,7 +417,14 @@ impl TabPlayerPanel {
 
     /// Replaces the practice knobs (e.g. after a latency measurement).
     pub fn set_practice_prefs(&mut self, prefs: &PracticePrefs) {
+        let drums_changed = self.practice_prefs.input.drum_hits != prefs.input.drum_hits;
         self.practice_prefs = prefs.clone();
+        // A change on Settings must update the synth mute even while the Tabs
+        // page (which normally syncs the track mixer) is not being drawn.
+        if drums_changed && self.practice_on {
+            self.ensure_practice();
+            self.sync_tracks();
+        }
     }
 
     /// A message for the app's toast, once (e.g. which SoundFont was found).
@@ -1008,18 +1017,24 @@ impl TabPlayerPanel {
             return;
         }
         let Some(tab) = &self.tab else { return };
-        let up_to_date = matches!(&self.practice, Some((path, track, _)) if *path == tab.path && *track == self.selected_track);
-        if up_to_date {
+        let Some(track) = tab.score.tracks.get(self.selected_track) else { return };
+        let rate = self.player.status().output_rate().max(1) as f64;
+        let drum_mode = track.percussion && self.practice_prefs.input.drum_hits;
+        let bass_mode = self.practice_prefs.input.bass_register && bass::is_bass_track(track);
+        if let Some((path, index, session)) = &mut self.practice
+            && *path == tab.path && *index == self.selected_track && session.is_drums() == drum_mode && session.sample_rate() == rate
+        {
+            session.bass = bass_mode;
             return;
         }
-        let Some(track) = tab.score.tracks.get(self.selected_track) else { return };
-        let rate = match self.player.status().output_rate() {
-            0 => GLOBAL_CONFIG.sample_rate as f64,
-            rate => rate as f64,
-        };
-        let beats = expected_beats(track, &tab.timeline);
         let settings = self.practice_settings(0.0);
-        self.practice = Some((tab.path.clone(), self.selected_track, PracticeSession::new(beats, rate, settings)));
+        let mut session = if drum_mode {
+            PracticeSession::new_drums(drums::expected_hits(track, &tab.timeline), rate, settings)
+        } else {
+            PracticeSession::new(expected_beats(track, &tab.timeline), rate, settings)
+        };
+        session.bass = bass_mode;
+        self.practice = Some((tab.path.clone(), self.selected_track, session));
     }
 
     /// Hands the guitar samples that arrived this frame to practice mode.
@@ -1031,17 +1046,21 @@ impl TabPlayerPanel {
         };
         self.transcriber.feed_input(samples, rate);
         if !self.practice_on {
+            self.mic_input.disarm(&self.player);
             // Loop passes count on every page, not just while Tabs is shown.
             self.on_loop_passes();
             return;
         }
         self.ensure_practice();
         let settings = self.practice_settings(audio_latency_secs as f64);
-        let status = self.player.status();
-        let (score_secs, playing) = (status.score_secs(), status.playing() && !status.counting_in());
+        let speed = if self.recording_clock() { 1.0 } else { self.speed as f64 };
         if let Some((_, _, session)) = &mut self.practice {
             session.settings = settings;
-            session.feed(samples, score_secs, playing);
+            session.set_drum_speed(speed);
+            let cancel = self.practice_prefs.input.reduce_bleed && session.beat_count() > 0;
+            self.mic_input.feed(session, &self.player, samples, cancel, speed);
+        } else {
+            self.mic_input.disarm(&self.player);
         }
         // After feeding, so a pass is scored once its last notes are judged.
         self.on_loop_passes();
@@ -1053,6 +1072,7 @@ impl TabPlayerPanel {
         }
         self.practice_on = on;
         if !on {
+            self.mic_input.disarm(&self.player);
             self.practice = None;
             self.sync_tracks();
             return;
@@ -1155,6 +1175,9 @@ impl TabPlayerPanel {
                     settings.ui.staff_view = self.staff_view;
                     save_settings(settings);
                 }
+                if self.practice_on {
+                    panel_card(ui, |ui| self.practice_row(ui, settings));
+                }
                 if self.soundfont_name.is_none() && self.loading_soundfont.is_none() {
                     ui.add_space(style::space::S);
                     match soundfont::missing_soundfont_card(ui, self.soundfont_search.is_some()) {
@@ -1174,9 +1197,6 @@ impl TabPlayerPanel {
                 }
                 if self.practice_loop.on {
                     panel_card(ui, |ui| self.loop_row(ui));
-                }
-                if self.practice_on {
-                    panel_card(ui, |ui| self.practice_row(ui, settings));
                 }
             });
         ui.add_space(style::space::XS);
@@ -1619,38 +1639,43 @@ impl TabPlayerPanel {
     }
 
     fn practice_row(&mut self, ui: &mut Ui, settings: &mut AppSettings) {
+        let track = self.tab.as_ref().and_then(|t| t.score.tracks.get(self.selected_track));
+        let mut prefs_changed = super::practice_inputs::options(ui, &mut self.practice_prefs.input, track);
         self.ensure_practice();
         let palette = Palette::of(ui.ctx());
         let Some((_, _, session)) = &mut self.practice else { return };
-        let mut prefs_changed = false;
+        if session.is_drums() && session.beat_count() > 0 {
+            super::practice_inputs::drum_feedback(ui, session, &self.player);
+        }
+        if self.practice_prefs.input.reduce_bleed && session.beat_count() > 0 {
+            self.mic_input.status(ui, self.player.status().playing());
+        }
         ui.horizontal_wrapped(|ui| {
             if session.beat_count() == 0 {
-                ui.colored_label(
-                    palette.warn,
-                    tr(
-                        "This track has no notes to check (drums or empty).",
-                        "Esta faixa não tem notas para conferir (bateria ou vazia).",
-                    ),
-                );
+                let drums_off = !self.practice_prefs.input.drum_hits && self.tab.as_ref()
+                    .and_then(|t| t.score.tracks.get(self.selected_track)).is_some_and(|t| t.percussion);
+                ui.colored_label(palette.warn, if drums_off {
+                    tr("Turn on drum judging to practice this part.", "Ative a avaliação de batidas para praticar esta faixa.")
+                } else {
+                    tr("This track has no attacks to check.", "Esta faixa não tem ataques para conferir.")
+                });
                 return;
             }
             let stats = session.stats();
-            let accuracy = stats
-                .note_accuracy()
-                .map(|a| format!("{:.0}%", a * 100.0))
-                .unwrap_or_else(|| "—".to_string());
-            ui.label(RichText::new(format!("🎯 {accuracy}")).strong())
-                .on_hover_text(tr("Notes right / notes checked", "Notas certas / notas conferidas"));
-            ui.label(trf!(
-                "notes {}/{} · beats {}/{} · streak {} (best {})",
-                "notas {}/{} · tempos {}/{} · sequência {} (melhor {})",
-                stats.notes_hit,
-                stats.notes_judged,
-                stats.beats_hit,
-                stats.beats_judged,
-                stats.streak,
-                stats.best_streak
-            ));
+            let accuracy = if session.is_drums() {
+                (stats.beats_judged > 0).then(|| stats.beats_hit as f64 / stats.beats_judged as f64)
+            } else { stats.note_accuracy() };
+            let accuracy = accuracy.map(|a| format!("{:.0}%", a * 100.0)).unwrap_or_else(|| "—".into());
+            ui.label(RichText::new(format!("🎯 {accuracy}")).strong()).on_hover_text(if session.is_drums() {
+                tr("Matched onsets / expected hits", "Ataques no tempo / batidas esperadas")
+            } else { tr("Notes right / notes checked", "Notas certas / notas conferidas") });
+            ui.label(if session.is_drums() {
+                trf!("hits {}/{} · streak {} (best {})", "batidas {}/{} · sequência {} (melhor {})",
+                    stats.beats_hit, stats.beats_judged, stats.streak, stats.best_streak)
+            } else {
+                trf!("notes {}/{} · beats {}/{} · streak {} (best {})", "notas {}/{} · tempos {}/{} · sequência {} (melhor {})",
+                    stats.notes_hit, stats.notes_judged, stats.beats_hit, stats.beats_judged, stats.streak, stats.best_streak)
+            });
             if ui.button(tr("Reset", "Zerar")).clicked() {
                 session.reset();
             }
@@ -2131,6 +2156,10 @@ impl TabPlayerPanel {
 }
 
 #[cfg(test)]
+#[path = "practice_input_tests.rs"]
+mod practice_input_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -2241,10 +2270,11 @@ mod tests {
         panel.set_practice(false, &mut settings);
         assert_eq!(panel.muted, vec![false, false, true], "the user's own mute stays");
         assert_eq!(panel.track_enabled(), vec![true, true, false]);
-        // A track with nothing to check (drums) isn't silenced.
+        // A percussion track with no attacks still isn't silenced.
         if let Some(tab) = &mut panel.tab {
             let mut score = (*tab.score).clone();
             score.tracks[1].percussion = true;
+            score.tracks[1].bars.clear();
             tab.timeline = Arc::new(Timeline::build(&score));
             tab.score = Arc::new(score);
         }

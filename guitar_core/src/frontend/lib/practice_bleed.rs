@@ -275,6 +275,11 @@ impl BleedCanceller {
         }
     }
 
+    /// Whether two independent playback probes agreed on a speaker-to-mic path.
+    pub(crate) fn has_path(&self) -> bool {
+        self.path.is_some()
+    }
+
     /// Count of newest input samples not yet emitted. If the input ends at
     /// time T, the appended output ends at T - pending_samples / sample_rate
     /// (in real seconds; scale by playback speed for score time).

@@ -56,11 +56,29 @@ pub struct PracticePrefs {
     pub tolerance_ms: f32,
     /// 0 = lenient, 1 = strict.
     pub strictness: f32,
+    #[serde(default)]
+    pub input: PracticeInputPrefs,
+}
+
+/// Instrument-specific scoring is on by default. Echo reduction is only
+/// useful with speakers and a microphone, so a DI user's input is untouched.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PracticeInputPrefs {
+    pub bass_register: bool,
+    pub drum_hits: bool,
+    pub reduce_bleed: bool,
+}
+
+impl Default for PracticeInputPrefs {
+    fn default() -> Self {
+        Self { bass_register: true, drum_hits: true, reduce_bleed: false }
+    }
 }
 
 impl Default for PracticePrefs {
     fn default() -> Self {
-        Self { extra_latency_ms: 0.0, tolerance_ms: 120.0, strictness: 0.5 }
+        Self { extra_latency_ms: 0.0, tolerance_ms: 120.0, strictness: 0.5, input: PracticeInputPrefs::default() }
     }
 }
 
@@ -284,7 +302,10 @@ mod tests {
                     tempo_ratio: 1.01,
                 },
             )]),
-            practice: PracticePrefs { extra_latency_ms: 15.0, tolerance_ms: 80.0, strictness: 0.7 },
+            practice: PracticePrefs {
+                extra_latency_ms: 15.0, tolerance_ms: 80.0, strictness: 0.7,
+                input: PracticeInputPrefs { bass_register: false, drum_hits: false, reduce_bleed: true },
+            },
             ui: UiPrefs { theme: ThemePref::Light, zoom: 1.25, setlist: vec![PresetRef::Factory("Rock Lead".into())], ..Default::default() },
             practice_log: BTreeMap::from([("/tabs/song.gp5".to_string(), PracticeRecord { runs: 3, ..Default::default() })]),
             tab_library_dir: Some(PathBuf::from("/tabs")),
@@ -324,6 +345,16 @@ mod tests {
         assert_eq!(restored.input_device.as_deref(), Some("Mic"));
         let sync = &restored.tab_sync["/t.gp5"];
         assert_eq!((sync.offset_secs, sync.no_audio), (1.5, false));
+    }
+
+    #[test]
+    fn practice_input_defaults_do_not_reset_older_latency_calibration() {
+        let legacy = r#"{"practice":{"extra_latency_ms":31,"tolerance_ms":75,"strictness":0.8}}"#;
+        let restored: AppSettings = serde_json::from_str(legacy).expect("old practice settings");
+        assert_eq!(restored.practice.extra_latency_ms, 31.0);
+        assert_eq!(restored.practice.tolerance_ms, 75.0);
+        assert!(restored.practice.input.bass_register && restored.practice.input.drum_hits);
+        assert!(!restored.practice.input.reduce_bleed, "DI users keep the original signal");
     }
 
     #[test]

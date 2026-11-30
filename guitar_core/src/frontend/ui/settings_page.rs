@@ -28,6 +28,7 @@ pub const SHORTCUTS: &[(&str, &str, &str)] = &[
     ("L", "Looper: record / play / overdub", "Looper: gravar / tocar / sobrepor"),
     ("Ctrl+R", "Start / stop recording", "Iniciar / parar a gravação"),
     ("Space", "Play / pause the tab (Tabs page)", "Tocar / pausar a tab (página Tabs)"),
+    ("J", "Tap a hit in drum practice (Tabs page)", "Marcar uma batida na prática de bateria (página Tabs)"),
     ("Ctrl+1 … Ctrl+7", "Switch page", "Trocar de página"),
     ("F1", "Show these shortcuts", "Mostrar estes atalhos"),
 ];
@@ -290,6 +291,8 @@ impl SettingsPage {
                     out.analysis_changed = true;
                     save = true;
                 }
+                ui.separator();
+                save |= super::practice_inputs::options(ui, &mut settings.practice.input, None);
             });
 
             section(ui, Section::Levels, &mut |ui| {

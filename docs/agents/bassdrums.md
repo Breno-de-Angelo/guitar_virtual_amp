@@ -1,11 +1,72 @@
-# Practice beyond lead guitar — `agent/bassdrums`
+# Bass, drums and microphone practice — `agent/bassdrums`
 
-Work in progress as of 19:17 BRT. No dependencies or external data. Do not push.
+## What to try
 
-- `frontend/lib/practice_bass.rs`: pitch-dependent 50–200 ms windows (open E1 ≈194 ms), clipped to the next onset. Tests compare the legacy guitar scorer and the bass scorer on exactly the same samples, frets 0–12 on E/A/D/G with clean and distorted timbres. The opt-in mode rejects octave substitutes instead of forgiving them. Non-percussion GM bass programs 32–39 identify the tracks.
-- `frontend/lib/practice_drums.rs`: grouped GM targets, broadband/high-band attack detection, latency-corrected mic input and keyboard taps, one-to-one timing windows and signed milliseconds per hit. Simultaneous kick/snare/hat/other lanes are *expected* kit parts, not a timbre classification. Shares existing marks, accuracy, run history and loop accounting. The legacy pitch path still skips percussion.
-- Both engines hang off small hooks in `frontend/lib/practice.rs` (timing agent owns the file). No pitch or attack analysis is done on the audio callback.
+Open a tab, choose the track in **Show**, enable **Practice** and start playback. The card is directly under the transport, above the tracks mixer. Options are also in **Settings → Latency and analysis → Practice input**. They are saved independently; an existing user's latency, strictness and tolerance are preserved.
 
-Standalone synthetic engine checks passed. A bounded block tap now pairs pre-pedal mic with the actual SongPlayer output after master/mute; the UI-side canceller searches for 0–200 ms delay and fits a 20 ms room response with selected-coordinate block NLMS. Muting or filtering for practice never alters the audible/recorded mix. In the held-out synthetic room (44.1 kHz, 137.17 ms inverted path, higher noise), decisions on the same 24 chart targets go from 11/24 to 20/24; steady-state skipped-note ERLE is 33.76 dB (bypass 0 dB), played-note SNR −5.99 → 12.19 dB. These are synthetic—not hardware—measurements.
+- Bass: **Check bass octaves** is on by default for non-percussion GM programs 32–39 (including bass inferred by the existing importer). It checks the written register as well as pitch class. Turn it off for the previous guitar matcher. Other pitched tracks still use the original matcher.
+- Drums: **Judge drum hits** is on by default for percussion tracks. Play a pad into the audio input, tap near the mic, press **J**, or touch **Tap hit**. Read the next kit group, latest hit in early/late milliseconds, recent kick/snare/hi-hat/other lanes, and the colored marks on the score. One attack can play simultaneous lanes, not two different beats. Lanes are what the GP score asks for; a mono mic is *not* being used to identify a drum by timbre. A missed hit says “Miss” instead of relying on color. The track is silenced in the synth unless you choose to hear it. Turning drum judging off releases the practice mute.
+- Speakers + mic: turn on **Reduce speaker bleed** and let the tab play briefly so the app can hear the room. This uses the dry, gained mic even if the analyzer's wet tap is selected. The status indicates when a path has been learned. It only changes practice scoring, not the speakers, recorder, tuner, calibration or analyzer. It is off by default; leave it off for DI/headphones. Use the normal practice latency calibration for pad/mic timing.
 
-Paired bass accuracy: clean 167/260 → 260/260; distorted 171/260 → 260/260. Each set includes correct pitches, ±1 and ±12 semitones. On two synthetic drum trains, all 46 played attacks (42 chart strokes, four extras) detected per train; six of 48 targets intentionally omitted. Held-out onset F1 1.000, mean absolute detection error 0.168 ms; target-scoring F1 0.894, signed feedback MAE 0.181 ms. No real hardware testing yet. Workspace reproduction commands, UI evidence, bleed evaluation and final status to follow.
+## How it works / merge notes
+
+- `frontend/lib/practice_bass.rs`: 8 periods of the lowest expected pitch, clamped to 50–200 ms, cut short at the next onset. Open E1 gets ~194 ms instead of 64 ms. Averaged decimation, harmonic/neighbor checks, and a waveform-period comparison at the expected and adjacent octaves for single notes. For double stops, look for exclusive odd harmonics. Windows follow actual sample anchors during speed changes and across loop tails.
+- `frontend/lib/practice_drums.rs`: expand GP percussion fret keys in timeline order, merge simultaneous voices/repeat occurrences; GM 35/36 kick, 37/38/40 snare, 42/44/46 hi-hat, otherwise Other. A broadband/high-passed energy-rise detector with hysteresis and 30 ms hold detects mic attacks. Mic latency is removed; key/touch timestamps do not include mic latency. Adjacent target windows split at their midpoints; matched attacks are consumed once. Results report **real** milliseconds even when the score is slowed down. Existing note marks, history and loop trainer are reused. Drum hit accuracy in the panel counts groups, not how many GM keys are in a group.
+- `backend/practice_tap.rs`: lazily allocated bounded queue of fixed-size blocks (128 frames, max 256 queued blocks). `capture.rs` copies gained pre-pedal samples alongside the very same `SongPlayer` output supplied to the mixer, including effective master/mute, in both CPAL and `OfflineOutput`. No callback-side filter, allocation, wait or second per-sample send. A generation invalidates discontinuous audio on overrun, toggle or output rebuild. No changes to the public visualizer channel or playback/recording sample format.
+- `frontend/lib/practice_bleed.rs`: a prewhitened correlation search over 0–200 ms requires agreement in two windows, so it does not model an unrelated player or guess a lag from a single sustained pitch. Around that lag, selected-coordinate block NLMS fits a ~20 ms early-reflection FIR (max 1,536 taps); a proposed update must improve error on fresh audio. Incomplete ~10 ms blocks are carried between repaints; `practice_inputs::PracticeMic` compensates their time before feeding the existing scorer, and discards partial history on a discontinuity. No offline room training, model, repository audio, or new crate.
+- Shared edits for merge: small hooks for the two scorers in `frontend/lib/practice.rs` (coordinate with **timing**); practice session/controls in `frontend/ui/tab_player.rs`; one settings subsection in `frontend/ui/settings_page.rs` that syncs via `frontend/gui.rs`; a serde-defaulted substructure in `shared/settings.rs`; one playback tap in `backend/{capture,song_player}.rs`. Most new behavior/UI and tests are in new files. No changes to transcription, GP import or other agents' worktrees.
+
+## Measurements — synthetic, same inputs on/off
+
+Run from this worktree (the laptop has its ALSA development files here):
+
+```bash
+export PKG_CONFIG_PATH="$HOME/.local/alsa-dev/usr/lib/x86_64-linux-gnu/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+export CARGO_BUILD_JOBS=4
+cargo test --release --locked --offline --workspace --exclude guitar_android practice -- --nocapture --test-threads=2
+```
+
+The command includes each measured test below; replace `practice` with its test name for just one. No ignored test or external dataset is required.
+
+| Bass (`bass_held_out_paired_fret_grid`) | 64 ms guitar scorer | Bass scorer |
+|---|---:|---:|
+| Clean, correct decisions | 167/260 | 260/260 |
+| Distorted, correct decisions | 171/260 | 260/260 |
+| Correct notes accepted, pooled | 104/104 | 104/104 |
+| Neighboring frets rejected, pooled | 208/208 | 208/208 |
+| Octave below / octave above rejected | 25/104 · 1/104 | 104/104 · 104/104 |
+
+4 strings × frets 0–12 × performed offsets `[0,-1,+1,-12,+12]`, at 48 kHz. Deterministic seven-partial plucks with varied phases, strength, ±16 cents of detuning, pick attack, noise and ±18 ms onset jitter. Driven arm uses `0.55*tanh(9*x)` of the exact clean take. Holdout base seed `0x8f2519dc`. Identical PCM fed in batches to two actual sessions; balanced comparisons by case, not a claim about real instruments.
+
+Drums (`generated_noisy_jittered_train_onset_f1_and_timing_error`): 48 targets, 120 BPM eighths at 1.25×; 73 ms input latency, ±25 ms jitter, varying kick/snare/hat gain, noise + 60 Hz hum, 6 intentional omissions and 4 extras 90 ms off-grid. Compare the detected stream to **all physical attacks** (one-to-one 10 ms collar), and separately compare to the chart (45 ms tolerance). On both seeds: onset TP/FP/FN **46/0/0**, F1 **1.000**; chart **42/4/6**, F1 **0.894**. The former pitch-only scorer did not judge percussion. Held-out seeds `0x243f6a88`, `0x85a308d3`: onset mean/max absolute error **0.168/0.938 ms**; reported signed delta MAE **0.181 ms**. Synthetic performance annotated to the sample; not a keyboard/display/hardware latency specification.
+
+Bleed (`musical_room_a_improves_practice_marks`, `musical_room_b_held_out`): the actual scorer receives the same continuous mix of generated melody/bass/percussion + six-tap speaker path + independent guitar and mic noise. 12 correct, 6 wrong, 6 deliberately unplayed targets. Bypass ERLE = 0 dB. ERLE = 10 log10(mic power / residual power) in 250 ms windows of *unplayed* notes; no isolated-echo retraining or resetting mid-take. Also measure error relative to the known live guitar during played notes so simply muting the mic cannot win.
+
+| Room | Correct decisions, off → on | TP/FP/TN/FN off → on | ERLE after 1.92 s intro (incl. intro) | Played guitar SNR, off → on |
+|---|---:|---|---:|---:|
+| A: 48 kHz, 2,267-sample delay, quiet intro, `0x2dd092f3` | 10/24 → 22/24 | 6/8/4/6 → 12/2/10/0 | 32.69 dB (10.62) | −6.49 → 28.38 dB |
+| B: held out; 44.1 kHz, 6,049-sample delay, inverted path, 3× noise, player present in half the intro, `0x98bcd607` | 11/24 → 20/24 | 7/8/4/5 → 12/4/8/0 | 33.76 dB (11.24) | −5.99 → 12.19 dB |
+
+Played-guitar projection gain: 0.9992 and 0.9646. In B, all six wrong notes are now rejected, but four of six skipped notes still receive credit from weak pitched residue. Not presented as isolation.
+
+## Verification / resume
+
+Independent small optimized Rust harnesses passed the engine, queue and OfflineOutput tests. Initial workspace check found `alsa.pc` missing from the default search path; the local path above fixed it. Final integrated release tests and screenshots in progress. Output directory: `~/gva_agents/bassdrums-out/` (logs and generated evidence only; no media committed).
+
+```bash
+# After tests; render an original GP5 study, real app, real OfflineOutput:
+export CARGO_TARGET_DIR="$PWD/target"
+cargo build --release --locked --offline --manifest-path tools/ui_snapshots/Cargo.toml
+for lang in en pt; do GVA_SNAPSHOT_LANG="$lang" "$CARGO_TARGET_DIR/release/ui_snapshots" \
+  "$HOME/gva_agents/bassdrums-out/shots-$lang" practice_inputs; done
+# Release gate:
+cargo test --release --locked --offline --workspace --exclude guitar_android
+```
+
+Limits / next step: try a physical bass and a pad through a calibrated interface, especially muted low notes and fast rolls (<30 ms spacing can merge). Keyboard/touch marks are sampled on UI frames while the tab plays. The reference is the app's tab playback only: external music, live monitored guitar, the standalone metronome, nonlinear speaker clipping and very long room tails are not modeled. A written octave pair can make its upper pitch acoustically ambiguous. If mic spill is still high, use headphones or mute the practiced track. No live-hardware validation claimed.
+
+Suggested CHANGELOG lines: “Practice bass in the written octave, or follow a drum track with a pad, microphone, J key or touch. See early/late timing and kick/snare/hi-hat lanes. Microphone users can reduce tab playback leaking from speakers without changing what they hear or record.”
+
+ROADMAP status: bass-register and percussion timing practice, plus experimental speaker-bleed reduction implemented. Follow up with measured hardware sessions and more acoustic rooms, not a threshold change on these held-out synthetic cases.
+
+Suggested promo scene: open the original *Pocket Study* drum tab; hit kick+hat, play snare slightly late, leave one beat empty; show the signed lane grid and tab marks. Cut to the bass part, play one line an octave high, then correctly; turn on speaker-bleed reduction and show its learned-path status.

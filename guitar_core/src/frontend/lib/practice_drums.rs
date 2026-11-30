@@ -77,6 +77,17 @@ impl DrumLane {
     }
 }
 
+fn expected_lanes(beat: &ExpectedBeat) -> Vec<DrumLane> {
+    let mut lanes: Vec<_> = beat
+        .notes
+        .iter()
+        .map(|&(_, gm)| DrumLane::from_gm(gm))
+        .collect();
+    lanes.sort_unstable();
+    lanes.dedup();
+    lanes
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct HitResult {
     /// Target position on the expanded score, not the input timestamp.
@@ -96,8 +107,28 @@ impl PracticeSession {
         settings: PracticeSettings,
     ) -> Self {
         let mut session = Self::new(hits, sample_rate, settings);
-        session.drums = Some(Box::new(DrumState::new(session.sample_rate)));
+        let mut state = DrumState::new(session.sample_rate);
+        for (_, key) in session.beats.iter().flat_map(|b| &b.notes) {
+            let lane = DrumLane::from_gm(*key);
+            if !state.lanes.contains(&lane) {
+                state.lanes.push(lane);
+            }
+        }
+        state.lanes.sort_unstable();
+        session.drums = Some(Box::new(state));
         session
+    }
+
+    /// Lanes provided by this score, including before the first hit is judged.
+    pub fn drum_lanes(&self) -> &[DrumLane] {
+        self.drums.as_ref().map_or(&[], |d| d.lanes.as_slice())
+    }
+
+    /// Next kit group in the written part, for a cue before the player hits it.
+    pub fn next_drum_lanes(&self, score_secs: f64) -> Option<Vec<DrumLane>> {
+        self.drums.as_ref()?;
+        let next = self.beats.partition_point(|b| b.secs < score_secs);
+        self.beats.get(next).map(expected_lanes)
     }
 
     pub fn is_drums(&self) -> bool {
@@ -220,6 +251,7 @@ struct Target {
 }
 
 pub(super) struct DrumState {
+    lanes: Vec<DrumLane>,
     detector: Detector,
     speed: f64,
     last_score: Option<f64>,
@@ -240,6 +272,7 @@ pub(super) struct DrumState {
 impl DrumState {
     fn new(rate: f64) -> Self {
         Self {
+            lanes: Vec::new(),
             detector: Detector::new(rate),
             speed: 1.0,
             last_score: None,
@@ -406,13 +439,7 @@ impl DrumState {
             self.targets.pop_front();
             self.previous_target = Some(t.when);
             let beat = s.beats[t.index].clone();
-            let mut lanes: Vec<_> = beat
-                .notes
-                .iter()
-                .map(|&(_, key)| DrumLane::from_gm(key))
-                .collect();
-            lanes.sort_unstable();
-            lanes.dedup();
+            let lanes = expected_lanes(&beat);
             if self.results.len() == RECENT_RESULTS {
                 self.results.pop_front();
             }

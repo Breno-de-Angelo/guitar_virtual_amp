@@ -354,6 +354,9 @@ impl PracticeSession {
         }
     }
 
+    /// Sample clock used by the scorer (rebuild it if the output rate changes).
+    pub fn sample_rate(&self) -> f64 { self.sample_rate }
+
     pub fn beat_count(&self) -> usize {
         self.beats.len()
     }

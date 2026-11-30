@@ -1,0 +1,263 @@
+//! Instrument and microphone options shared by the Practice card and Settings.
+
+use eframe::egui::{self, Key, RichText, Ui};
+
+use crate::backend::song_player::SongPlayer;
+use crate::frontend::lib::practice::{PracticeSession, bass, drums::DrumLane};
+use crate::frontend::lib::practice_bleed::BleedCanceller;
+use crate::frontend::style::Palette;
+use crate::shared::i18n::tr;
+use crate::shared::settings::PracticeInputPrefs;
+use crate::shared::tab::model::ScoreTrack;
+use crate::trf;
+
+/// In Settings, show all three options. On the tab, show only the options
+/// that apply to the selected instrument, including how to turn them back on.
+pub(super) fn options(
+    ui: &mut Ui,
+    prefs: &mut PracticeInputPrefs,
+    track: Option<&ScoreTrack>,
+) -> bool {
+    let mut changed = false;
+    ui.horizontal_wrapped(|ui| {
+        ui.strong(tr("Practice input", "Entrada da prática"));
+        if track.is_none_or(bass::is_bass_track) {
+            changed |= ui.checkbox(&mut prefs.bass_register, tr("Check bass octaves", "Conferir oitavas do baixo"))
+                .on_hover_text(tr("Listen longer on low bass notes and require the written octave.",
+                    "Ouve por mais tempo as notas graves do baixo e exige a oitava escrita." )).changed();
+        }
+        if track.is_none_or(|t| t.percussion) {
+            changed |= ui.checkbox(&mut prefs.drum_hits, tr("Judge drum hits", "Avaliar batidas"))
+                .on_hover_text(tr("Follow the kit part using any pad, a microphone or the J key. Pitch doesn't matter.",
+                    "Acompanhe a bateria com um pad, um microfone ou a tecla J. A altura do som não importa." )).changed();
+        }
+        changed |= ui.checkbox(&mut prefs.reduce_bleed, tr("Reduce speaker bleed", "Reduzir vazamento das caixas"))
+            .on_hover_text(tr("For a microphone near speakers: remove tab playback from the dry mic for scoring only. Leave off with headphones or a direct input.",
+                "Para microfone perto das caixas: reduz o áudio da tab no sinal seco só para a avaliação. Deixe desligado com fones ou entrada direta." )).changed();
+    });
+    changed
+}
+
+/// The paired tap has its own clock, so we never zip two independently drained
+/// channels. The ordinary analysis feed still goes unchanged to every other tool.
+#[derive(Default)]
+pub(super) struct PracticeMic {
+    filter: Option<(u32, BleedCanceller)>,
+    mic: Vec<f32>,
+    reference: Vec<f32>,
+    clean: Vec<f32>,
+    /// Hold the reference indicator through rests shorter than a second.
+    reference_hold: usize,
+}
+
+impl PracticeMic {
+    pub(super) fn disarm(&mut self, player: &SongPlayer) {
+        player.practice_tap.set_enabled(false);
+        self.filter = None;
+    }
+
+    /// Feed the scorer at the time of the last *emitted* sample, not the end
+    /// of the filter's incomplete 10 ms block. A gap clears input history but
+    /// keeps the player's marks, streak and previously judged hits.
+    pub(super) fn feed(
+        &mut self,
+        session: &mut PracticeSession,
+        player: &SongPlayer,
+        raw: &[f32],
+        enable: bool,
+        speed: f64,
+    ) {
+        let status = player.status();
+        let (score_secs, playing) = (
+            status.score_secs(),
+            status.playing() && !status.counting_in(),
+        );
+        if !enable {
+            if self.filter.is_some() {
+                session.feed(&[], score_secs, false);
+            }
+            self.disarm(player);
+            session.feed(raw, score_secs, playing);
+            return;
+        }
+        player.practice_tap.set_enabled(true);
+        let gap = player
+            .practice_tap
+            .drain(&mut self.mic, &mut self.reference);
+        let rate = session.sample_rate() as u32;
+        let fresh = gap || self.filter.as_ref().is_none_or(|(r, _)| *r != rate);
+        if fresh {
+            self.filter = Some((rate, BleedCanceller::new(rate)));
+            self.reference_hold = 0;
+            session.feed(&[], score_secs, false);
+        }
+        self.reference_hold = if self.reference.iter().any(|v| v.abs() > 1e-5) {
+            rate as usize
+        } else {
+            self.reference_hold.saturating_sub(self.reference.len())
+        };
+        if let Some((_, filter)) = &mut self.filter {
+            self.clean.clear();
+            filter.process(&self.mic, &self.reference, &mut self.clean);
+            let pending = filter.pending_samples() as f64 / f64::from(rate) * speed;
+            session.feed(&self.clean, score_secs - pending, playing);
+        }
+    }
+
+    pub(super) fn status(&self, ui: &mut Ui, playing: bool) {
+        let text = if playing && self.reference_hold == 0 {
+            tr(
+                "No tab audio at the output. Check the backing or synth volume.",
+                "Sem som da tab na saída. Confira o volume do acompanhamento ou do sintetizador.",
+            )
+        } else if self.filter.as_ref().is_some_and(|(_, dsp)| dsp.has_path()) {
+            tr(
+                "Speaker path learned · filtering the practice mic only.",
+                "Som das caixas identificado · filtrando só o microfone da prática.",
+            )
+        } else if playing {
+            tr(
+                "Listening for tab audio in the mic. Let the backing play briefly without playing along.",
+                "Buscando o som da tab no microfone. Deixe o acompanhamento tocar um pouco antes de tocar junto.",
+            )
+        } else {
+            tr(
+                "Play the tab to learn the speaker sound. Only practice scoring is filtered.",
+                "Toque a tab para identificar o som das caixas. O filtro afeta só a avaliação.",
+            )
+        };
+        ui.small(text);
+    }
+}
+
+fn lane_label(lane: DrumLane) -> &'static str {
+    match lane {
+        DrumLane::Kick => tr("Kick", "Bumbo"),
+        DrumLane::Snare => tr("Snare", "Caixa"),
+        DrumLane::Hat => tr("Hi-hat", "Chimbal"),
+        DrumLane::Other => tr("Other", "Outros"),
+    }
+}
+
+fn timing(delta: Option<f64>) -> String {
+    match delta.map(f64::round) {
+        Some(ms) if ms < 0.0 => trf!("{:.0} ms early", "{:.0} ms antes", -ms),
+        Some(ms) if ms > 0.0 => trf!("{ms:.0} ms late", "{ms:.0} ms depois"),
+        Some(_) => tr("On time", "No tempo").into(),
+        None => tr("Miss", "Erro").into(),
+    }
+}
+
+fn hit_key(egui_event: &egui::Event) -> bool {
+    matches!(egui_event, egui::Event::Key {key: Key::J, pressed: true, repeat: false, modifiers, ..} if modifiers.is_none())
+}
+
+pub(super) fn drum_feedback(ui: &mut Ui, session: &mut PracticeSession, player: &SongPlayer) {
+    let palette = Palette::of(ui.ctx());
+    let status = player.status();
+    let active = status.playing() && !status.counting_in();
+    ui.horizontal_wrapped(|ui| {
+        let pad = ui
+            .add_enabled(active, egui::Button::new(tr("Tap hit (J)", "Bater (J)")))
+            .on_disabled_hover_text(tr(
+                "Start playback to tap along",
+                "Inicie a reprodução para acompanhar",
+            ));
+        // Time the downstroke, not the release of a held finger. Still support
+        // a keyboard/accessibility activation of the focused button.
+        let pressed = pad.is_pointer_button_down_on() && ui.input(|i| i.pointer.primary_pressed());
+        let activated = pad.clicked() && !ui.input(|i| i.pointer.primary_released());
+        let key = (!ui.ctx().wants_keyboard_input() || pad.has_focus())
+            && ui.input(|i| i.events.iter().any(hit_key));
+        if active && (key || pressed || activated) {
+            session.tap_drum(status.score_secs());
+        }
+        if let Some(hit) = session.drum_results().next_back() {
+            let lanes = hit
+                .lanes
+                .iter()
+                .map(|&l| lane_label(l))
+                .collect::<Vec<_>>()
+                .join(" + ");
+            ui.label(RichText::new(format!("{lanes} · {}", timing(hit.delta_ms))).strong());
+        } else {
+            ui.label(tr(
+                "Play a pad, tap near the mic, or press J.",
+                "Toque um pad, bata perto do microfone ou pressione J.",
+            ));
+        }
+        if let Some(lanes) = session.next_drum_lanes(status.score_secs()) {
+            let next = lanes
+                .into_iter()
+                .map(lane_label)
+                .collect::<Vec<_>>()
+                .join(" + ");
+            ui.label(trf!("Next: {next}", "A seguir: {next}"));
+        }
+    });
+    if session.drum_lanes().is_empty() {
+        return;
+    }
+    ui.small(tr("Recent hits in ms: − early, + late. One tap plays all kit lanes at that instant.",
+                "Últimas batidas em ms: − antes, + depois. Uma batida vale para todas as peças naquele instante."));
+    let columns = if ui.available_width() < 460.0 { 4 } else { 8 };
+    let hits: Vec<_> = session.drum_results().rev().take(columns).collect();
+    egui::Grid::new("practice_kit_lanes")
+        .spacing([6.0, 1.0])
+        .min_col_width(20.0)
+        .show(ui, |ui| {
+            for &lane in session.drum_lanes() {
+                ui.label(lane_label(lane));
+                for _ in hits.len()..columns {
+                    ui.weak("·");
+                }
+                for hit in hits.iter().rev() {
+                    if !hit.lanes.contains(&lane) {
+                        ui.weak("·");
+                        continue;
+                    }
+                    let (label, color) = match hit.delta_ms {
+                        Some(ms) => (format!("{:+}", ms.round() as i32), palette.ok),
+                        None => (tr("Miss", "Erro").into(), palette.danger),
+                    };
+                    ui.label(RichText::new(label).monospace().color(color))
+                        .on_hover_text(format!(
+                            "{:.2} s · {} · {}",
+                            hit.score_secs,
+                            lane_label(lane),
+                            timing(hit.delta_ms)
+                        ));
+                }
+                ui.end_row();
+            }
+        });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn practice_input_hit_text_has_a_direction_and_distinguishes_misses() {
+        assert_eq!(timing(Some(-16.8)), "17 ms early");
+        assert_eq!(timing(Some(-0.4)), "On time");
+        assert_eq!(timing(Some(10.2)), "10 ms late");
+        assert_eq!(timing(None), "Miss");
+        assert_eq!(lane_label(DrumLane::Hat), "Hi-hat");
+    }
+
+    #[test]
+    fn practice_input_key_requires_one_plain_physical_press() {
+        let key = |pressed, repeat, modifiers| egui::Event::Key {
+            key: Key::J,
+            physical_key: None,
+            pressed,
+            repeat,
+            modifiers,
+        };
+        assert!(hit_key(&key(true, false, egui::Modifiers::NONE)));
+        assert!(!hit_key(&key(true, true, egui::Modifiers::NONE)));
+        assert!(!hit_key(&key(false, false, egui::Modifiers::NONE)));
+        assert!(!hit_key(&key(true, false, egui::Modifiers::CTRL)));
+    }
+}
