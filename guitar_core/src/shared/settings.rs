@@ -245,25 +245,51 @@ pub fn load_settings() -> AppSettings {
 /// silently ignored since losing "remember last device" state isn't worth
 /// surfacing an error to the user over.
 pub fn save_settings(settings: &AppSettings) {
+    let _ = try_save_settings(settings);
+}
+
+/// A newly learned live controller mapping should report a failed save, not silently
+/// disappear at the next gig. Use the same atomic settings writer as the other panels.
+pub(crate) fn try_save_settings(settings: &AppSettings) -> std::io::Result<()> {
     let Some(path) = settings_path() else {
-        return;
+        if cfg!(test) { return Ok(()); } // Never write the developer's settings in a UI test.
+        return Err(std::io::Error::other(crate::shared::i18n::tr("No settings folder", "Sem pasta de ajustes")));
     };
-    if let Some(parent) = path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    if let Ok(json) = serde_json::to_string_pretty(settings) {
-        // Write then rename, so a crash mid-write can't leave a truncated
-        // file (which would reset every setting on the next launch).
-        let tmp = path.with_extension("json.tmp");
-        if fs::write(&tmp, json).is_ok() {
-            let _ = fs::rename(&tmp, &path);
-        }
-    }
+    write_settings_at(settings, &path)
+}
+
+fn write_settings_at(settings: &AppSettings, path: &std::path::Path) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() { fs::create_dir_all(parent)?; }
+    let json = serde_json::to_vec_pretty(settings).map_err(std::io::Error::other)?;
+    let tmp = path.with_extension("json.tmp");
+    fs::write(&tmp, json)?;
+    fs::rename(tmp, path)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn midi_profile_is_written_to_disk_and_write_errors_do_not_replace_the_settings_file() {
+        use crate::shared::midi::{MidiAction, MidiTrigger};
+        let tmp = std::env::temp_dir().join(format!("gva-midi-prefs-{}-{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        fs::create_dir(&tmp).unwrap();
+        let path = tmp.join("settings.json");
+        let mut prefs = AppSettings::default();
+        prefs.ui.midi.input_port = Some("Test board".into());
+        prefs.ui.midi.profile_mut().bind(MidiTrigger::Note { channel: 3, note: 64 }, MidiAction::TapTempo);
+        write_settings_at(&prefs, &path).unwrap();
+        let saved = fs::read(&path).unwrap();
+        let restored: AppSettings = serde_json::from_slice(&saved).unwrap();
+        assert_eq!(restored.ui.midi, prefs.ui.midi);
+        // The existing file can't also be the directory of another save.
+        assert!(write_settings_at(&prefs, &path.join("settings.json")).is_err());
+        assert_eq!(fs::read(&path).unwrap(), saved);
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(tmp).unwrap();
+    }
 
     #[test]
     fn round_trips_through_json() {

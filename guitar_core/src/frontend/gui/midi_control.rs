@@ -67,6 +67,9 @@ impl AudioApp {
                 changed |= self.apply_midi(command, now);
             }
         }
+        if edited {
+            self.save_midi_profile();
+        }
         let division = self.settings.ui.midi.profile().sync;
         if division != self.midi_rig.division {
             self.midi_rig.division = division;
@@ -88,25 +91,40 @@ impl AudioApp {
         changed
     }
 
+    /// Clock/expression traffic can keep the continuous-control debounce active indefinitely.
+    /// Commit deliberate profile edits immediately; a failed write must be visible on stage.
+    fn save_midi_profile(&mut self) {
+        match crate::shared::settings::try_save_settings(&self.settings) {
+            Ok(()) => self.save_due = None,
+            Err(e) => self.toast(
+                trf!(
+                    "MIDI profile not saved: {e}",
+                    "Não foi possível salvar o perfil MIDI: {e}"
+                ),
+                true,
+            ),
+        }
+    }
+
     fn apply_midi(&mut self, command: Command, now: Instant) -> bool {
         match command {
             Command::Learned(action, trigger) => {
                 self.settings.ui.midi.profile_mut().bind(trigger, action);
                 self.settings_page.midi.learning = None;
-                self.save_soon();
                 self.toast(
                     trf!("Mapped {} to {}", "{} vinculado a {}", trigger.label(), action.label()),
                     false,
                 );
+                self.save_midi_profile();
             }
             Command::Mapped(address, slot) => {
                 self.settings.ui.midi.profile_mut().map_program(address, slot);
                 self.settings_page.midi.learning = None;
-                self.save_soon();
                 self.toast(
                     trf!("{}: slot {}", "{}: item {}", address.label(), slot.saturating_add(1)),
                     false,
                 );
+                self.save_midi_profile();
             }
             Command::LoadSlot(slot) => {
                 let order = preset_order(&self.settings.ui, self.preset_panel.user_presets());
@@ -134,7 +152,13 @@ impl AudioApp {
                 MidiAction::ToggleMute => self.set_muted(!self.user_muted),
                 _ => {} // The router emits a typed command for continuous controls, slots and tap.
             },
-            Command::Gate(action, on) => return self.midi_gate(action, on),
+            Command::Gate(action, on) => {
+                // A shared trigger can also load a preset earlier in this batch. That load
+                // retired positional holds: don't engage a now-untracked pedal on its patch.
+                if !on || self.midi_rig.router.is_held(action) {
+                    return self.midi_gate(action, on);
+                }
+            }
             Command::Value(action, target, ms) => return self.midi_expression(action, target, ms, now),
             Command::Tempo(bpm) => {
                 self.midi_rig.ramps.retain(|r| r.action != MidiAction::Tempo);
@@ -379,6 +403,64 @@ mod tests {
     }
 
     #[test]
+    fn midi_rendered_expression_limits_gain_steps_and_reaches_the_same_endpoint() {
+        use crate::backend::capture::OfflineOutput;
+        fn measure(smoothing_ms: u16) -> (f32, f32) {
+            let (tx, rx) = crossbeam::channel::bounded(32);
+            let setup = AudioSetup::without_audio(tx);
+            let input = setup.input_tx.clone();
+            let chain = vec![PedalInstance::new(PedalDescription::Amp(Default::default()))];
+            let mut output = OfflineOutput::new(&setup, chain.clone());
+            let mut app = AudioApp::new(rx, setup, AppSettings::default());
+            app.pedal_chain = chain;
+            let profile = app.settings.ui.midi.profile_mut();
+            profile.bind(
+                cc(11),
+                MidiAction::PedalKnob {
+                    slot: 0,
+                    knob: PedalKnob::AmpGain,
+                },
+            );
+            profile.bindings[0].expression = Some(Expression {
+                min: 1.0,
+                max: 3.0,
+                curve: Curve::Linear,
+                smoothing_ms,
+            });
+            let (mut peak_step, mut previous) = (0.0_f32, None::<f32>);
+            let start = Instant::now();
+            for block in 0..=11 {
+                if block == 1 {
+                    packet(&app, 10_000, &[0xb0, 11, 127]);
+                }
+                let before = app.pedal_chain.clone();
+                let changed = app.poll_midi_at(start + Duration::from_millis(block * 10));
+                app.finish_frame(&before, changed);
+                // Identical synthetic held level; one UI update and callback every 10 ms.
+                for _ in 0..480 {
+                    input.try_send(2048).unwrap();
+                }
+                for &sample in output.render(480) {
+                    let pcm = sample * f32::from(i16::MAX);
+                    if let Some(last) = previous {
+                        peak_step = peak_step.max((pcm - last).abs());
+                    }
+                    previous = Some(pcm);
+                }
+            }
+            (peak_step, previous.unwrap())
+        }
+        let instant = measure(0);
+        let ramped = measure(100);
+        eprintln!(
+            "48 kHz gain 1..3, 10 ms frames: max PCM step {:.0} immediate vs {:.0} over 100 ms; end {:.0} / {:.0}",
+            instant.0, ramped.0, instant.1, ramped.1
+        );
+        assert!(instant.0 > 4000.0 && ramped.0 < 415.0);
+        assert!((instant.1 - 6144.0).abs() <= 2.0 && (ramped.1 - instant.1).abs() <= 2.0);
+    }
+
+    #[test]
     fn midi_banked_patch_change_is_undoable_and_does_not_move_a_hold_to_the_new_preset() {
         let mut app = app();
         app.settings.ui.setlist = ["Clean Jazz", "Rock Lead"].map(|p| PresetRef::Factory(p.into())).into();
@@ -462,6 +544,27 @@ mod tests {
         app.poll_midi();
         assert_eq!(app.settings.ui.metronome_bpm, 300.0);
         assert_eq!(app.midi_value(time), Some(150.0));
+    }
+
+    #[test]
+    fn midi_shared_switch_cannot_reengage_a_pedal_hold_retired_by_a_patch_change() {
+        let mut app = app();
+        let pedal = MidiAction::TogglePedal(0);
+        let p = app.settings.ui.midi.profile_mut();
+        p.bind(cc(1), MidiAction::NextPreset);
+        p.bind(cc(1), pedal);
+        p.bindings[1].mode = SwitchMode::Momentary;
+        let cmds = app.midi_rig.router.route(p, 0, MidiEvent::Input(cc(1), 127), None);
+        assert_eq!(
+            cmds,
+            [Command::Fire(MidiAction::NextPreset), Command::Gate(pedal, true)]
+        );
+        let now = Instant::now();
+        app.apply_midi(cmds[0], now);
+        assert!(!app.midi_rig.router.is_held(pedal));
+        app.pedal_chain[0].enabled = false; // Bypassed in the incoming patch.
+        assert!(!app.apply_midi(cmds[1], now));
+        assert!(!app.pedal_chain[0].enabled);
     }
 
     #[test]

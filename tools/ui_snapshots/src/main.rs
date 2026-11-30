@@ -156,6 +156,10 @@ mod midi_fixture {
                     h.run_steps(2);
                     let mapped = tr("Mapped controls (3)", "Controles mapeados (3)");
                     assert!(h.query_by_label(mapped).is_some());
+                    // Read the real scratch settings file before idle debounce or app exit.
+                    // A continuous external clock must not postpone learning indefinitely.
+                    let saved = guitar_core::shared::settings::load_settings();
+                    assert!(saved.ui.midi.profile().bindings.iter().any(|b| b.action == MidiAction::OutputVolume && b.trigger == cc(11)));
                     assert!(h.query_by_label(tr("Cancel learn", "Cancelar aprendizado")).is_none());
                     assert_eq!(h.query_all_by_label(tr("Shared trigger: 2 destinations", "Controle compartilhado: 2 destinos")).count(), 2);
 

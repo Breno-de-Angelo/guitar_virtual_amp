@@ -116,6 +116,10 @@ impl MidiRouter {
             .collect()
     }
 
+    pub(crate) fn is_held(&self, action: MidiAction) -> bool {
+        self.held.iter().any(|h| h.binding.action == action)
+    }
+
     /// A held mute (or click) belongs to the rig, not the old patch. Only release positional
     /// pedal gates before replacing that chain; their eventual note-off must not bypass a new pedal.
     pub fn release_pedals(&mut self) -> Vec<Command> {
@@ -183,15 +187,22 @@ impl MidiRouter {
         match event {
             MidiEvent::Input(trigger, value) => self.input(p, micros, trigger, value, learn, &mut out),
             MidiEvent::Clock => self.tick(micros, p.follow_clock && learn.is_none(), &mut out),
-            MidiEvent::Start | MidiEvent::Continue if p.follow_clock && learn.is_none() && !self.transport => {
+            MidiEvent::Start | MidiEvent::Continue if p.follow_clock && learn.is_none() => {
+                // Transport messages set a level, never toggle. Reassert it even if a local
+                // button changed the click between two Starts, without disturbing clock lock.
+                if !self.transport {
+                    self.clear_clock();
+                }
                 self.transport = true;
-                self.clear_clock();
                 out.push(Command::Transport(true));
             }
-            MidiEvent::Stop if self.transport => {
-                // Honor the release even during Learn. A redundant Stop cannot stop a local click.
+            MidiEvent::Stop if self.transport || (p.follow_clock && learn.is_none()) => {
+                // Stop works even when the click was started locally. During Learn, only
+                // finish a transport already started by this connection.
+                if self.transport {
+                    self.clear_clock();
+                }
                 self.transport = false;
-                self.clear_clock();
                 out.push(Command::Transport(false));
             }
             MidiEvent::Start | MidiEvent::Continue | MidiEvent::Stop => {}
@@ -230,12 +241,10 @@ impl MidiRouter {
         }
 
         let pressed = down(trigger, value);
+        // Consume the teaching press, including its physical edge: repeated high CCs from
+        // a switch still held after Learn must not engage its new assignment.
+        let rising = self.switches.rising(trigger, pressed);
         if let Some(learn) = learn {
-            // A teaching gesture is not a performance press. Do re-arm switches released
-            // while listening so an earlier performance press can't swallow the next one.
-            if !pressed {
-                self.switches.rising(trigger, false);
-            }
             match learn {
                 Learn::Program { slot } => {
                     if let Some(a) = address {
@@ -252,7 +261,6 @@ impl MidiRouter {
             return;
         }
 
-        let rising = self.switches.rising(trigger, pressed);
         if let Some(map) = address.and_then(|a| p.programs.iter().find(|m| m.address == a)) {
             out.push(Command::LoadSlot(map.slot));
             return;
@@ -572,7 +580,11 @@ mod tests {
             port.send(&p, 5, &[0xB0, 7, 127, 0x90, 1, 10, 0xC2, 99], slot),
             [Learned(SetlistSlot, pc(2))]
         );
-        assert_eq!(port.send(&p, 6, &[0xB0, 7, 127], None), [Fire(LooperCycle)]);
+        assert!(
+            port.send(&p, 6, &[0xB0, 7, 127], None).is_empty(),
+            "the switch is still held from Learn"
+        );
+        assert_eq!(port.send(&p, 7, &[7, 0, 7, 127], None), [Fire(LooperCycle)]);
         assert!(port.router.reset().is_empty());
     }
 
@@ -696,7 +708,7 @@ mod tests {
         port.decoder = MidiDecoder::default(); // The connection owner replaces its decoder too.
         assert_eq!(
             port.send(&p, 500_000, &[0xFC, 0xF8, 0x90, 1, 1, 0xC0, 2, 0xB0, 5, 64], None),
-            [LoadSlot(2), Gate(pedal, true)]
+            [Transport(false), LoadSlot(2), Gate(pedal, true)]
         );
         assert_eq!(port.router.monitor.bpm, None);
         assert_eq!(port.router.reset(), [Gate(pedal, false)]);
@@ -714,13 +726,13 @@ mod tests {
         p.follow_clock = true;
         assert_eq!(
             port.send(&p, 700_000, &[0xFC, 0xFA, 0xFA, 0xFB], None),
-            [Transport(true)]
+            [Transport(false), Transport(true), Transport(true), Transport(true)]
         );
         assert_eq!(port.router.monitor.bpm, None);
         for i in 0..=28 {
             port.send(&p, 700_000 + clock_us(i, 120), &[0xF8], None);
         }
-        assert!(port.send(&p, 1_300_000, &[0xFB], None).is_empty());
+        assert_eq!(port.send(&p, 1_300_000, &[0xFB], None), [Transport(true)]);
         assert_eq!(
             port.router.monitor.bpm,
             Some(120.0),
@@ -734,7 +746,10 @@ mod tests {
         for i in 0..=28 {
             assert!(port.send(&p, 1_400_000 + clock_us(i, 90), &[0xF8], learn).is_empty());
         }
-        assert_eq!(port.send(&p, 2_300_000, &[0xFB, 0xFA, 0xFB], None), [Transport(true)]);
+        assert_eq!(
+            port.send(&p, 2_300_000, &[0xFB, 0xFA, 0xFB], None),
+            [Transport(true); 3]
+        );
         p.follow_clock = false;
         assert_eq!(port.send(&p, 2_400_000, &[0xF8, 0xFC], None), [Transport(false)]);
         assert!(port.router.reset().is_empty());
