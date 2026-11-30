@@ -15,6 +15,7 @@ GVA_SNAPSHOT_TAB=/path/song.gp5 cargo run -- snapshots tabs_loaded   # tab, nota
 GVA_SNAPSHOT_LANG=pt cargo run -- /tmp/shots_pt          # in Portuguese (default English)
 cargo run -- /tmp/matrix_en matrix                       # 7 pages × 2 themes × 2 sizes
 GVA_SNAPSHOT_LANG=pt cargo run -- /tmp/matrix_pt matrix   # the same 28 page states in Portuguese
+cargo run -- /tmp/dense tabs_dense                       # original 16th-note GP5, 2 themes × 2 sizes
 cargo run -- /tmp/site_en site            # the download page's screenshots (see docs/releasing.md)
 GVA_SNAPSHOT_YOUTUBE="metallica one" GVA_YTDLP=/path/to/yt-dlp cargo run -- snapshots transcribe_youtube  # network
 ```
