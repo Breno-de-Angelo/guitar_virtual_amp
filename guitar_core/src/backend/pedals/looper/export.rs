@@ -83,6 +83,36 @@ impl LooperSession {
     /// fractional part of the layer mix/fade before the live PCM16 rounding.
     /// Never overwrites an existing path. No changes to transport/playhead.
     pub fn export_wav(&self, path: impl AsRef<Path>, bits: u16) -> Result<(), String> {
+        self.export_with(bits, |spec| {
+            let file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(path.as_ref())
+                .map_err(|err| {
+                    if err.kind() == ErrorKind::AlreadyExists {
+                        tr(
+                            "The export file already exists. Choose a new name.",
+                            "O arquivo de exportação já existe. Escolha outro nome.",
+                        )
+                        .to_owned()
+                    } else {
+                        crate::trf!(
+                            "Could not create the loop WAV: {err}",
+                            "Não foi possível criar o WAV do loop: {err}"
+                        )
+                    }
+                })?;
+            hound::WavWriter::new(BufWriter::new(file), spec).map_err(|e| e.to_string())
+        })
+    }
+
+    /// Caller owns the new file. The library uses its normal staging writer
+    /// so that a failed exclusive open can never claim a foreign file for cleanup.
+    pub(crate) fn export_with<W: std::io::Write + std::io::Seek>(
+        &self,
+        bits: u16,
+        open: impl FnOnce(hound::WavSpec) -> Result<hound::WavWriter<W>, String>,
+    ) -> Result<(), String> {
         if !matches!(bits, 16 | 24) {
             return Err(tr(
                 "Choose 16-bit or 24-bit PCM for loop export.",
@@ -91,36 +121,16 @@ impl LooperSession {
             .into());
         }
         let ticket = Ticket::new(self)?;
-        // The last generation check in render seals a private copy before any
-        // file is opened. Edits during later disk I/O cannot affect that copy.
+        // The last generation check seals a private copy before any file is
+        // opened. Edits during later disk I/O cannot affect that copy.
         let samples = ticket.render(bits)?;
-        let path = path.as_ref();
-        let file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(path)
-            .map_err(|err| {
-                if err.kind() == ErrorKind::AlreadyExists {
-                    tr(
-                        "The export file already exists. Choose a new name.",
-                        "O arquivo de exportação já existe. Escolha outro nome.",
-                    )
-                    .to_owned()
-                } else {
-                    crate::trf!(
-                        "Could not create the loop WAV: {err}",
-                        "Não foi possível criar o WAV do loop: {err}"
-                    )
-                }
-            })?;
+        let mut wav = open(hound::WavSpec {
+            channels: 1,
+            sample_rate: ticket.view.status.sample_rate,
+            bits_per_sample: bits,
+            sample_format: hound::SampleFormat::Int,
+        })?;
         let write = || -> Result<(), hound::Error> {
-            let spec = hound::WavSpec {
-                channels: 1,
-                sample_rate: ticket.view.status.sample_rate,
-                bits_per_sample: bits,
-                sample_format: hound::SampleFormat::Int,
-            };
-            let mut wav = hound::WavWriter::new(BufWriter::new(file), spec)?;
             for x in samples {
                 if bits == 16 {
                     wav.write_sample(x as i16)?;

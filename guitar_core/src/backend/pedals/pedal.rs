@@ -102,25 +102,32 @@ impl PedalChain {
     /// transport/parameters. Falls back to a full rebuild (`from_description`)
     /// if the chain's length changed (a pedal was added/removed/reordered),
     /// since positions no longer line up 1:1 with the previous chain.
-    pub fn apply_description(&mut self, description: Vec<PedalInstance>) {
+    pub fn apply_description(&mut self, mut description: Vec<PedalInstance>) {
+        self.exchange_description(&mut description);
+    }
+
+    /// As `apply_description`, but leave replaced descriptions and the Vec's
+    /// allocation with the caller. A live stream returns them to the sender
+    /// instead of invoking the allocator's free path on a transport edit.
+    pub fn exchange_description(&mut self, description: &mut Vec<PedalInstance>) {
         if description.len() != self.pedals.len() {
-            *self = Self::build(description, self.live_loopers);
+            *self = Self::build(std::mem::take(description), self.live_loopers);
             return;
         }
 
         for (entry, instance) in self.pedals.iter_mut().zip(description) {
             entry.enabled = instance.enabled;
-            let next = instance.description;
+            let next = &mut instance.description;
             // Looper's transport edges are deliberately not preset parameters.
-            if !matches!(next, PedalDescription::Looper(_)) && entry.description == next {
+            if !matches!(next, PedalDescription::Looper(_)) && entry.description == *next {
                 continue;
             }
-            if std::mem::discriminant(&next) != std::mem::discriminant(&entry.description)
-                || !entry.pedal.update_in_place(&next)
+            if std::mem::discriminant(next) != std::mem::discriminant(&entry.description)
+                || !entry.pedal.update_in_place(next)
             {
                 entry.pedal = Self::build_pedal(next.clone(), self.live_loopers);
             }
-            entry.description = next;
+            std::mem::swap(&mut entry.description, next);
         }
     }
 
@@ -216,19 +223,13 @@ pub struct MultiChannelPedalChain {
 impl MultiChannelPedalChain {
     /// Builds `channel_count` independent chains, each freshly constructed from a
     /// clone of `description`. `channel_count` is clamped to at least 1.
-    /// There is no per-channel looper session in a single mono description.
-    /// Pass that pedal through rather than letting N callbacks record into one
-    /// live take (or allocate N isolated, minute-long stores in the callback).
-    pub fn from_description(mut description: Vec<PedalInstance>, channel_count: usize) -> Self {
+    /// `from_description` creates isolated DSP, including a private loop per
+    /// channel; it cannot attach to the UI's mono recording session.
+    pub fn from_description(description: Vec<PedalInstance>, channel_count: usize) -> Self {
         let channel_count = channel_count.max(1);
-        for instance in &mut description {
-            if let PedalDescription::Looper(p) = &mut instance.description {
-                p.session = None;
-            }
-        }
         MultiChannelPedalChain {
             channels: (0..channel_count)
-                .map(|_| PedalChain::from_live_description(description.clone()))
+                .map(|_| PedalChain::from_description(description.clone()))
                 .collect(),
         }
     }
@@ -379,6 +380,15 @@ mod tests {
         a.set_transport(LooperCommand::Play);
         chain.apply_description(vec![pedal(&a)]);
         assert_eq!([chain.process_sample(0), chain.process_sample(0)], [111, 222]);
+    }
+
+    #[test]
+    fn isolated_multichannel_loopers_record_and_wrap_independent_pcm() {
+        let p = LooperParams { max_loop_seconds: 0.002, command: LooperCommand::Record, timing: (1000, 120.0, 4), ..Default::default() };
+        let mut multi = MultiChannelPedalChain::from_description(vec![PedalInstance::new(PedalDescription::Looper(p))], 2);
+        for frame in [[100, -300], [200, -400]] { assert_eq!(multi.process_frame(&frame), frame); }
+        assert_eq!(multi.process_frame(&[0, 0]), [100, -300]);
+        assert_eq!(multi.process_frame(&[0, 0]), [200, -400]);
     }
 
     #[test]

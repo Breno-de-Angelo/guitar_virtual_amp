@@ -258,8 +258,7 @@ impl PendingTake {
     /// The stage was exclusively created by this reservation. Let the loop
     /// snapshot writer create its WAV there, out of view of the take list.
     pub(super) fn write_loop(&mut self, session: &crate::shared::pedals::LooperSession, bits: u16) -> Result<(), String> {
-        self.wrote_processed = true;
-        session.export_wav(self.stage.join(PROCESSED), bits)
+        session.export_with(bits, |spec| self.writer(false, spec))
     }
 
     fn check_available(&self) -> Result<(), String> {
@@ -405,6 +404,24 @@ mod tests {
         assert_eq!(pcm(&archive.path).1, [77]);
         delete_take(archive).unwrap();
         assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn failed_loop_export_does_not_claim_an_existing_staged_file() {
+        use crate::{backend::pedals::pedal::PedalChain, shared::pedals::{LooperCommand, LooperParams, PedalDescription, PedalInstance}};
+        let dir = TestDir::new();
+        let mut p = LooperParams { max_loop_seconds: 0.002, timing: (1000, 120.0, 4), ..Default::default() };
+        p.press_transport(LooperCommand::Record).unwrap();
+        let session = p.session.clone().unwrap();
+        let mut chain = PedalChain::from_live_description(vec![PedalInstance::new(PedalDescription::Looper(p))]);
+        chain.process_block(&mut [10, -10]);
+        let mut pending = PendingTake::reserve(&dir.0, "loop", false, false).unwrap();
+        let other = pending.stage.join(PROCESSED);
+        fs::write(&other, b"another file").unwrap();
+        assert!(pending.write_loop(&session, 24).is_err());
+        drop(pending);
+        assert_eq!(fs::read(other).unwrap(), b"another file");
+        assert!(!dir.0.join("loop.wav").exists());
     }
 
     #[test]

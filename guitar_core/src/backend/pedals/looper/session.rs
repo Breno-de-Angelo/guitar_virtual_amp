@@ -372,7 +372,7 @@ impl LooperSession {
         }
         // No UI or live owner, but identical transport/mixing rules. Allocate
         // on explicit offline Record setup, never inside apply_effect.
-        Self::allocate((p.timing.0 * LOOPER_MAX_SECONDS) as usize).ok()
+        Self::allocate(super::recording_target(p).ok()?).ok()
     }
 
     /// UI thread. Retry only a tiny metadata publication, never a take/sample copy.

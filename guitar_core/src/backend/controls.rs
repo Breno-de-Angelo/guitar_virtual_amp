@@ -1,7 +1,8 @@
 //! Live controls and meters shared by the UI thread and the realtime output
 //! callback (`backend::capture`).
 //!
-//! Everything here is a plain atomic: the audio thread reads the controls
+//! Controls are atomics; a bounded lock-free queue returns old board messages
+//! for disposal on the UI thread. The audio thread reads the controls
 //! once per callback and publishes peak levels, the UI writes the controls
 //! and reads (and resets) the peaks once per frame. Floats are stored as
 //! `f32::to_bits`. Peaks are non-negative, and for non-negative floats the
@@ -38,6 +39,10 @@ pub struct AudioControls {
     metronome_clicks: AtomicU32,
     input_peak: AtomicU32,
     output_peak: AtomicU32,
+    /// Producer opts in to reclaiming control messages outside the callback.
+    /// Raw/headless channel users need not install a return consumer.
+    pub(crate) defer_board_drops: AtomicBool,
+    pub(crate) retired_boards: crossbeam::queue::ArrayQueue<Vec<crate::shared::pedals::PedalInstance>>,
     /// Generation in the high bits. Low two: off, guitar, mix, or owned but
     /// disarmed (a worker is being prepared or its final drain is in progress).
     record_state: AtomicU64,
@@ -66,6 +71,10 @@ impl Default for AudioControls {
             metronome_clicks: AtomicU32::new(0),
             input_peak: AtomicU32::new(0),
             output_peak: AtomicU32::new(0),
+            defer_board_drops: AtomicBool::new(false),
+            // Input holds at most eight board updates; the UI reclaims the
+            // previous batch on every send and each frame.
+            retired_boards: crossbeam::queue::ArrayQueue::new(16),
             record_state: AtomicU64::new(0),
             record_callbacks: AtomicU32::new(0),
             record_overflow: AtomicBool::new(false),
@@ -86,6 +95,14 @@ fn store_f32(atomic: &AtomicU32, value: f32) {
 }
 
 impl AudioControls {
+    /// Non-audio producer only: opt in to bounded control-message returns
+    /// and retire previously consumed boards on this thread. The GUI calls
+    /// this every frame and before sending; no allocator lock on a punch.
+    pub fn reclaim_board_updates(&self) {
+        self.defer_board_drops.store(true, Ordering::Relaxed);
+        while self.retired_boards.pop().is_some() {}
+    }
+
     /// Master output volume, linear (1.0 = unity).
     pub fn output_volume(&self) -> f32 {
         load_f32(&self.output_volume)

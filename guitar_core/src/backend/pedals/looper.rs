@@ -390,9 +390,14 @@ impl Looper {
     }
 
     fn configure(&mut self) {
-        if !self.live && self.session.is_none() && self.params.command == Cmd::Record {
-            // Isolated/offline construction only. Preset enumeration and idle
-            // offline renders don't materialize minutes of unused silence.
+        if !self.live && self.params.command == Cmd::Record
+            && self.engine.as_ref().is_none_or(|e| e.last_transport != Some((Cmd::Record, self.params.transport_id)))
+            && let Ok(frames) = recording_target(&self.params)
+            && self.session.as_ref().is_none_or(|s| s.0.capacity < frames)
+        {
+            // Offline Record setup only; reserve the requested take, not a
+            // minute for every render/channel. Never resize in apply_effect.
+            self.detach();
             self.session = LooperSession::isolated(&self.params);
         }
         self.attach();
