@@ -39,6 +39,10 @@ Actual live Cabinet (WAV loaded into `PedalChain`, original i16 pre-cab samples,
 
 Reproduce on Spark: from `~/gva_agents/tone/structure`, run `bash probe.sh dev cabinet && bash probe.sh techs cabinet && python3 cab_summary.py dev-cabinet.tsv techs-cabinet.tsv`. This also reports max-frequency-gain (passive) and stand-in-peak trims, which still hit the rails on unknown DIs. The independent test `a_saved_match_plays_the_fitted_filter_without_clipping` exercises identity and a signed, overlapping FIR on a full-scale player signal through the real Cabinet. Release build and workspace tests passed on Spark with this fix (426 non-ignored core tests in the isolated checkout).
 
+## Resumed investigation (18:08 BRT)
+
+The baseline and development dumps above are complete; the untracked `structure.rs` was present on resumption. Do not tune on the 12 standard items. Continue from the cached fits, not another copy of the unchanged baseline. Two distinct hypotheses: (1) estimate the final cabinet from mean **band amplitudes** rather than mean dB (averaging dB overweights near-silent tails); (2) use the notes and the wet recording together to better constrain an editable chain, rather than simply adding more pedal knobs. For any learnt excitation or response prior, fit only on Guitar-TECHS P1/P2; reserve P3 as a cross-player development check. Experiment scripts and intermediates for this continuation go under `tone-out/transfer/` and the Spark's `tone/transfer/`. Only a frozen recipe goes to the standard EGDB 12, with the legacy preset + match comparator unchanged.
+
 ## Execution
 
 The Spark has both manifests and all referenced audio/labels. Rust 1.100.0 (AArch64, official distribution SHA-256 verified), Cargo's locked registry artifacts, and Ubuntu's `libasound2-dev=1.2.11-1build2` headers/linker symlink are private under `~/gva_agents/tone`; no administrator changes or GPU use. `source ~/gva_agents/tone/env-tone.sh` sets the private paths and enters `repo/`; `CARGO_BUILD_JOBS=6`.
