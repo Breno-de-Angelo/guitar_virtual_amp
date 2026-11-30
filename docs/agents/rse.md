@@ -20,6 +20,14 @@ Independent XML census of the GP6 originals (first rail of first variation only)
 
 Environment: the stable rustup proxy updated from 1.100.0 to 1.100.1 during an isolated parser check. No project data was uploaded. To reuse 1.100.0 artifacts without changing the shared default, the matching toolchain was installed under `~/gva_agents/rse-out/rustup`; Cargo dependency resolution is offline and all heavy commands use the supplied wrapper.
 
-## Planned verification
+## Verification protocol
 
-Generated GP6/7/8 fixtures, normalized knob and bypass tests, actual board application and fallback, real-file coverage counted through the Rust importer, offline synthetic audio, and bilingual offscreen UI checks. Final results, commands, limits and proposed release copy below when verified.
+The ignored `rse_local_coverage` test walks `.gp` and `.gpx` originals only (case-insensitive, skips symlinks). It counts *actionable file boards* as at least one enabled mapped opening slot; a bypassed slot stays off, unsupported slots don't become no-op pedals. For the same in-memory bytes it compares the pre-RSE importer with this importer, alternating order and timing parsing/conversion only. It checks the complete playback-event vector, bar occurrences, tuning, capo, drum flag, sync anchors and backing bytes, while allowing explicit GP7/8 Sound MIDI programs to replace guesses. No per-song data is printed. The synthetic render uses the same GM 27 guitar and a 110 Hz sine, 48 kHz/−20 dBFS RMS; it measures the 330 Hz harmonic relative to the fundamental over the settled last half-second.
+
+## Release notes / promo
+
+- CHANGELOG: On Tabs, apply a GP6–8 track's amp and effect settings to the live pedalboard. Inspect the mapped gear and skipped effects, or save your own song preset; opening the tab never changes the board automatically.
+- ROADMAP: “Tone from the tab file” — opening sound implemented; not a Guitar Pro plug-in emulator. GP6 uses the first variation/rail; GP7/8 resolves the start-of-score sound, not later automation. No channel-strip, master bus, parallel routing, pickups, proprietary cabinet IRs or external models are loaded. Simple named speaker sizes use an explicit Low Pass approximation. An effect-only drum or bass track can also offer its *explicit* settings; non-guitar tracks do not get a fabricated GM suggestion.
+- Promo scene to add: Open the original `Soundcheck` fixture; choose Guitar; inspect Stage amp (including the bypassed Screamer and skipped CustomEcho), apply, then cut to the pedalboard with the four editable slots. Show Undo or Save As. Use the `file_tone` snapshot scenario for framing.
+
+Final command results to follow after the shared build queue.

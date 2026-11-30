@@ -1,5 +1,5 @@
 use super::*;
-use crate::shared::tab::import::{load_score_bytes, load_score_file};
+use crate::shared::tab::import::{load_score_bytes, pre_rse_score};
 use std::collections::BTreeMap;
 use std::io::{Cursor, Write};
 use std::path::PathBuf;
@@ -260,11 +260,54 @@ fn rse_local_coverage() {
     let (mut guitar_bass, mut guitar_bass_available) = (0, 0);
     let mut names = BTreeMap::new();
     let mut unknown = BTreeMap::new();
-    for p in &files {
-        let Ok(score) = load_score_file(p) else {
+    let (mut paired, mut events, mut program_changes) = (0, 0, 0);
+    let (mut old_time, mut new_time) = (std::time::Duration::ZERO, std::time::Duration::ZERO);
+    for (i, p) in files.iter().enumerate() {
+        let bytes = std::fs::read(p).unwrap();
+        let ext = p.extension().and_then(|e| e.to_str());
+        // Same bytes in memory, alternate order to avoid always warming the
+        // allocator/caches for the same side. Exclude disk and timeline build.
+        let read = |old| {
+            let start = std::time::Instant::now();
+            let score = if old {
+                pre_rse_score(&bytes, ext)
+            } else {
+                load_score_bytes(&bytes, ext).ok()
+            };
+            (score, start.elapsed())
+        };
+        let (baseline, current) = if i % 2 == 0 {
+            (read(true), read(false))
+        } else {
+            let current = read(false);
+            (read(true), current)
+        };
+        let Some(score) = current.0 else {
             errors += 1;
             continue;
         };
+        if let Some(old) = baseline.0 {
+            use crate::shared::tab::timeline::Timeline;
+            assert!(old.tracks.iter().all(|t| t.file_tone.is_none()));
+            assert!(
+                old.sync_points == score.sync_points && old.backing_audio == score.backing_audio
+            );
+            assert_eq!(old.tracks.len(), score.tracks.len());
+            for (a, b) in old.tracks.iter().zip(&score.tracks) {
+                assert!(a.tuning == b.tuning && a.capo == b.capo && a.percussion == b.percussion);
+                program_changes += usize::from(a.program != b.program);
+            }
+            let a = Timeline::build(&old);
+            let b = Timeline::build(&score);
+            assert!(
+                a.occurrences == b.occurrences && a.events == b.events,
+                "playback events changed"
+            );
+            events += a.events.len();
+            paired += 1;
+            old_time += baseline.1;
+            new_time += current.1;
+        }
         for track in score.tracks {
             tracks += 1;
             let strings = !track.percussion && (24..=39).contains(&track.program);
@@ -293,6 +336,11 @@ fn rse_local_coverage() {
         files.len(),
         names.len(),
         unknown.len()
+    );
+    eprintln!(
+        "RSE paired files={paired}, identical playback events={events}, MIDI programs from file replacing guesses={program_changes}, in-memory load totals old={:.1}ms new={:.1}ms",
+        old_time.as_secs_f64() * 1000.0,
+        new_time.as_secs_f64() * 1000.0
     );
     let mut unknown: Vec<_> = unknown.into_iter().collect();
     unknown.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
