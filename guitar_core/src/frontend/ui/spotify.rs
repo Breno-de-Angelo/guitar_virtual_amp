@@ -64,7 +64,7 @@ fn cover(ui: &mut Ui, image: Option<&str>, side: f32) {
         let (rect, _) = ui.allocate_exact_size(Vec2::splat(side), egui::Sense::hover());
         let paint = ui.painter();
         paint.rect_filled(rect, 3.0, p.control);
-        paint.circle_stroke(rect.center(), side * 0.33, egui::Stroke::new(1.5, p.text_dim));
+        paint.circle_stroke(rect.center(), side * 0.33, egui::Stroke::new(1.5_f32, p.text_dim));
         paint.circle_filled(rect.center(), side * 0.08, p.text_dim);
     }
 }
@@ -192,15 +192,19 @@ enum Job {
     Library(Vec<PathBuf>, LibraryIndex),
 }
 
-fn open_external(url: &str) {
-    if let Err(e) = webbrowser::open(url) {
-        log::warn!("could not open {url}: {e}");
-    }
-}
+const LINK_FAILURE: &str = "spotify_browser_failure";
 
 fn link(ui: &mut Ui, text: impl Into<egui::WidgetText>, url: &str) {
     if ui.link(text).on_hover_text(url).clicked() {
-        open_external(url);
+        let ctx = ui.ctx().clone();
+        let url = url.to_owned();
+        std::thread::spawn(move || {
+            if webbrowser::open(&url).is_err() {
+                // This can be the OAuth sign-in URL: never write it to a log.
+                ctx.data_mut(|d| d.insert_temp(egui::Id::new(LINK_FAILURE), true));
+                ctx.request_repaint();
+            }
+        });
     }
 }
 
@@ -410,6 +414,7 @@ impl SpotifyPanel {
             self.scanning = false;
         }
         self.started = false;
+        self.offline_scene = false;
     }
 
     fn start_sign_in(&mut self) {
@@ -458,6 +463,9 @@ impl SpotifyPanel {
         &mut self,
         job: impl FnOnce(&SpotifyClient) -> Result<(), SpotifyError> + Send + 'static,
     ) {
+        // Connect does not guarantee ordering across player endpoints. Do
+        // not send a play/skip to the old destination during a transfer.
+        if self.browse.transferring || self.cooldown().is_some() { return; }
         self.spawn(move |c| Job::Command(job(&c)));
     }
 
@@ -733,6 +741,9 @@ impl SpotifyPanel {
 
     pub fn ui(&mut self, ui: &mut Ui, settings: &mut AppSettings) -> Option<SpotifyAction> {
         self.process_jobs();
+        if ui.ctx().data_mut(|d| d.remove_temp::<bool>(egui::Id::new(LINK_FAILURE))).is_some() {
+            self.set_message(tr("Could not open the link. Check your default browser and try again.", "Não foi possível abrir o link. Confira o navegador padrão e tente de novo."), true);
+        }
         if let Some(warning) = self.client.as_ref().and_then(SpotifyClient::take_storage_notice) {
             self.set_message(warning, true);
         }
@@ -789,7 +800,9 @@ impl SpotifyPanel {
         self.account_row(ui, settings);
         if !self.started { return None; }
         if self.browse.devices_open { self.devices_ui(ui); }
-        ui.collapsing(tr("Local tab library", "Biblioteca de tabs locais"), |ui| self.library_row(ui, settings));
+        if ui.available_width() >= style::NARROW_WIDTH {
+            ui.collapsing(tr("Local tab library", "Biblioteca de tabs locais"), |ui| self.library_row(ui, settings));
+        }
         let mut action = self.now_playing(ui, settings);
         ui.add_space(style::space::S);
         let available = (viewport_height - (ui.cursor().top() - top) - 38.0).max(200.0);
@@ -892,40 +905,62 @@ impl SpotifyPanel {
     }
 
     fn account_row(&mut self, ui: &mut Ui, settings: &mut AppSettings) {
+        let compact = ui.available_width() < style::NARROW_WIDTH;
+        let name = self.user.as_ref().map(|u| u.display_name.as_deref().unwrap_or(&u.id)).unwrap_or("...").to_owned();
         ui.horizontal_wrapped(|ui| {
-            let name = self
-                .user
-                .as_ref()
-                .map(|u| u.display_name.clone().unwrap_or_else(|| u.id.clone()))
-                .unwrap_or_else(|| "...".into());
-            ui.label(trf!("Connected as {name}", "Conectado como {name}"));
+            if !compact { ui.label(trf!("Connected as {name}", "Conectado como {name}")); }
             if ui.selectable_label(self.browse.devices_open, tr("Devices", "Aparelhos")).clicked() {
                 self.browse.devices_open = !self.browse.devices_open;
                 if self.browse.devices_open { self.load_devices(); }
             }
-            if ui.add_enabled(self.cooldown().is_none() && !self.loading_playlists, egui::Button::new(tr("Refresh", "Atualizar"))).clicked() {
-                self.load_account();
-                if let Some(view) = self.view.clone() {
-                    self.reload_view(view);
-                }
-            }
-            if ui
-                .button(tr("Disconnect", "Desconectar"))
-                .on_hover_text(tr(
-                    "Forgets the session and saved Spotify tab links, not your tab files. Revoke access at spotify.com/account/apps.",
-                    "Esquece a sessão e as associações do Spotify, sem apagar seus arquivos de tab. Revogue o acesso em spotify.com/account/apps.",
-                ))
-                .clicked()
-            {
-                if let Some(client) = &self.client { client.sign_out(); }
-                self.forget_account();
-                self.set_message(tr("Disconnected from Spotify.", "Desconectado do Spotify."), false);
-                if !settings.spotify_tab_links.is_empty() {
-                    settings.spotify_tab_links.clear();
-                    self.save_links(settings);
-                }
+            if compact {
+                ui.menu_button(tr("Local tabs", "Tabs locais"), |ui| {
+                    ui.set_max_width(280.0);
+                    self.library_row(ui, settings);
+                });
+                ui.menu_button(tr("Account", "Conta"), |ui| {
+                    ui.label(trf!("Connected as {name}", "Conectado como {name}"));
+                    self.account_controls(ui, settings, true);
+                });
+            } else {
+                self.account_controls(ui, settings, false);
             }
         });
+        if self.browse.confirm_disconnect {
+            ui.horizontal_wrapped(|ui| {
+                let n = settings.spotify_tab_links.len();
+                ui.label(trf!("Disconnect and forget {n} tab links? Your Guitar Pro files stay on disk.", "Desconectar e esquecer {n} associações? Seus arquivos Guitar Pro continuarão no disco."));
+                if ui.button(tr("Disconnect and forget links", "Desconectar e esquecer associações")).clicked() { self.disconnect(settings); }
+                if ui.button(tr("Cancel", "Cancelar")).clicked() { self.browse.confirm_disconnect = false; }
+            });
+        }
+    }
+
+    fn account_controls(&mut self, ui: &mut Ui, settings: &mut AppSettings, in_menu: bool) {
+        let ready = self.cooldown().is_none() && !self.loading_playlists;
+        if ui.add_enabled(ready, egui::Button::new(tr("Refresh", "Atualizar"))).clicked() {
+            self.load_account();
+            if let Some(view) = self.view.clone() { self.reload_view(view); }
+            if in_menu { ui.close(); }
+        }
+        if ui.button(tr("Disconnect", "Desconectar")).on_hover_text(tr(
+            "Forgets the session and saved Spotify tab links, not your tab files. Revoke access at spotify.com/account/apps.",
+            "Esquece a sessão e as associações do Spotify, sem apagar seus arquivos de tab. Revogue o acesso em spotify.com/account/apps.",
+        )).clicked() {
+            if settings.spotify_tab_links.is_empty() { self.disconnect(settings); }
+            else { self.browse.confirm_disconnect = true; }
+            if in_menu { ui.close(); }
+        }
+    }
+
+    fn disconnect(&mut self, settings: &mut AppSettings) {
+        if let Some(client) = &self.client { client.sign_out(); }
+        self.forget_account();
+        self.set_message(tr("Disconnected from Spotify.", "Desconectado do Spotify."), false);
+        if !settings.spotify_tab_links.is_empty() {
+            settings.spotify_tab_links.clear();
+            self.save_links(settings);
+        }
     }
 
     fn library_row(&mut self, ui: &mut Ui, settings: &mut AppSettings) {
@@ -992,7 +1027,7 @@ impl SpotifyPanel {
                 });
             });
             ui.horizontal_wrapped(|ui| {
-                ui.add_enabled_ui(self.cooldown().is_none(), |ui| {
+                ui.add_enabled_ui(self.cooldown().is_none() && !self.browse.transferring, |ui| {
                     if ui.button("⏮").on_hover_text(tr("Previous", "Anterior")).clicked() { self.command(SpotifyClient::previous); }
                     if ui.button(if state.is_playing { "⏸" } else { "▶" }).on_hover_text(tr("Play / pause", "Tocar / pausar")).clicked() {
                         if state.is_playing { self.command(SpotifyClient::pause); } else { self.command(SpotifyClient::resume); }
@@ -1314,7 +1349,7 @@ impl SpotifyPanel {
                     let track = &entry.track;
                     ui.horizontal(|ui| {
                         ui.set_height(ROW_HEIGHT - 4.0);
-                        if ui.button("▶").on_hover_text(tr("Play on Spotify", "Tocar no Spotify")).clicked() {
+                        if ui.add_enabled(self.cooldown().is_none() && !self.browse.transferring, egui::Button::new("▶")).on_hover_text(tr("Play on Spotify", "Tocar no Spotify")).clicked() {
                             let context = entry.context.clone();
                             let uri = track.uri.clone();
                             self.command(move |c| c.play_track(context.as_deref(), &uri));

@@ -330,6 +330,34 @@ fn an_expired_session_drops_results_and_shows_a_real_sign_in_action() {
 }
 
 #[test]
+fn disconnect_warns_before_forgetting_manual_links_and_never_deletes_tabs() {
+    let mut p = scene("liked");
+    let mut settings = AppSettings::default();
+    let tag = crate::tone3000::client::random_token(12).unwrap();
+    let path = std::env::temp_dir().join(format!("spotify-owned-tab-{tag}.gp5"));
+    std::fs::File::create_new(&path).unwrap();
+    settings
+        .spotify_tab_links
+        .insert("demo1".into(), path.clone());
+    let h = Frame::new();
+    let frame = h.draw(&mut p, &mut settings, vec![]);
+    let prompt = h.click(&mut p, &mut settings, frame.label("Disconnect").unwrap());
+    assert!(p.started && settings.spotify_tab_links.contains_key("demo1"));
+    h.click(&mut p, &mut settings, prompt.label("Cancel").unwrap());
+    assert!(!p.browse.confirm_disconnect && p.started);
+    let frame = h.draw(&mut p, &mut settings, vec![]);
+    let prompt = h.click(&mut p, &mut settings, frame.label("Disconnect").unwrap());
+    h.click(
+        &mut p,
+        &mut settings,
+        prompt.label("Disconnect and forget links").unwrap(),
+    );
+    assert!(settings.spotify_tab_links.is_empty() && !p.started);
+    assert!(path.is_file());
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
 fn disconnect_drops_remote_state_and_ignores_late_account_jobs() {
     let mut p = scene("devices");
     let old = p.tx.clone();

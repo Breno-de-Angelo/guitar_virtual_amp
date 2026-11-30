@@ -18,6 +18,7 @@ pub(super) struct Browse {
     pub(super) submitted: Option<String>,
     pub(super) results: Option<SearchResults>,
     pub(super) devices_open: bool,
+    pub(super) confirm_disconnect: bool,
     pub(super) devices: Option<Vec<Device>>,
     pub(super) loading_devices: bool,
     pub(super) transferring: bool,
@@ -35,6 +36,7 @@ impl Default for Browse {
             submitted: None,
             results: None,
             devices_open: false,
+            confirm_disconnect: false,
             devices: None,
             loading_devices: false,
             transferring: false,
@@ -379,7 +381,7 @@ impl SpotifyPanel {
         let mut action = None;
         let buttons = |ui: &mut Ui| {
             if ui
-                .add_enabled(ready, egui::Button::new(tr("Play", "Tocar")))
+                .add_enabled(ready && !self.browse.transferring, egui::Button::new(tr("Play", "Tocar")))
                 .on_hover_text(tr("Play on Spotify", "Tocar no Spotify"))
                 .clicked()
             {
@@ -417,7 +419,7 @@ impl SpotifyPanel {
             pick_image(&artist.images, 48),
             |ui| {
                 if ui
-                    .add_enabled(ready, egui::Button::new(tr("Play", "Tocar")))
+                    .add_enabled(ready && !self.browse.transferring, egui::Button::new(tr("Play", "Tocar")))
                     .on_hover_text(tr(
                         "Play this artist on Spotify",
                         "Tocar este artista no Spotify",

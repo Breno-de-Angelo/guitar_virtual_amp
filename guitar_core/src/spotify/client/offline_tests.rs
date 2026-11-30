@@ -464,6 +464,32 @@ fn late_refresh_cannot_unlink_a_new_login_and_late_login_cannot_undo_disconnect(
 }
 
 #[test]
+fn a_storage_failure_warns_without_leaking_tokens_or_blocking_sign_out() {
+    let mut m = Mock::new(Session {
+        expires_at: 0,
+        ..session()
+    });
+    let file = SessionFile::attach(&mut m.client);
+    // A directory is not a writable/removable session file, on all platforms.
+    Arc::get_mut(&mut m.client.inner).unwrap().session_path = file.0.parent().map(Into::into);
+    let job = m.job(SpotifyClient::playback);
+    m.refresh().json(json!({"access_token":FRESH}));
+    m.expect("GET", "/v1/me/player", Some(FRESH)).reply(204, "");
+    assert_eq!(job.join().unwrap(), Ok(None));
+    let warning = m.client.take_storage_notice().unwrap();
+    assert!(warning.contains("could not be saved") && !warning.contains(FRESH));
+    m.client.sign_out();
+    assert!(!m.client.is_signed_in());
+    assert!(
+        m.client
+            .take_storage_notice()
+            .unwrap()
+            .contains("spotify.com/account/apps")
+    );
+    assert!(m.client.take_storage_notice().is_none());
+}
+
+#[test]
 fn revoked_grant_signs_out_but_missing_scope_and_refresh_throttling_do_not() {
     let m = Mock::new(Session {
         expires_at: 0,

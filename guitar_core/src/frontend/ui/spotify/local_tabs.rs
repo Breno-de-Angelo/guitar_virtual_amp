@@ -70,7 +70,7 @@ impl SpotifyPanel {
                 return Some(SpotifyAction::OpenTab(path));
             }
             if ui
-                .small_button("…")
+                .button(tr("Change", "Trocar"))
                 .on_hover_text(tr(
                     "Change this song's local tab",
                     "Trocar a tab local desta música",
@@ -190,7 +190,14 @@ impl SpotifyPanel {
                     }
                 });
                 if lookup.choices.is_empty() {
-                    ui.weak(if self.library.is_empty() { tr("No files indexed. Set a folder under Local tab library.", "Nenhum arquivo indexado. Defina uma pasta em Biblioteca de tabs locais.") } else { tr("No filenames match this filter.", "Nenhum arquivo corresponde ao filtro.") });
+                    let text = if !self.library.is_empty() {
+                        tr("No filenames match this filter.", "Nenhum arquivo corresponde ao filtro.")
+                    } else if cfg!(target_os = "android") {
+                        tr("No indexed files yet. Tabs saved by this app will appear here.", "Nenhum arquivo indexado ainda. As tabs salvas pelo app aparecerão aqui.")
+                    } else {
+                        tr("No indexed files. Choose a file below or set a local tab folder.", "Nenhum arquivo indexado. Escolha um arquivo abaixo ou defina uma pasta de tabs.")
+                    };
+                    ui.weak(text);
                 } else if lookup.choices.len() > PICKER_LIMIT {
                     ui.weak(tr("First 40 files shown. Type to narrow the list.", "Mostrando os primeiros 40 arquivos. Digite para filtrar."));
                 }
