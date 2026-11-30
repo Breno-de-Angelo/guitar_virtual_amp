@@ -1,8 +1,8 @@
 # Spotify extras — agent/spotify
 
-Scope: remote control of Spotify Connect and opt-in lookup of a player's own Guitar Pro files. No Spotify audio enters the app. No playback cursor sync, audio analysis, downloaded tablature or forced navigation is being added. No new crates or client secrets.
+Scope: remote control of Spotify Connect and opt-in lookup of a player's own Guitar Pro files. No Spotify audio enters the app. No playback cursor sync, audio analysis, downloaded tablature, forced navigation, new crates or client secrets.
 
-## Progress
+## What shipped
 
 - Baseline (319ac4c): playlists, queue, recent, current device name, transport and a filename/metadata-based local library index existed. No Liked Songs endpoint/view, catalog search or transfer command/picker. The old session check took the same mutex as a blocking token refresh. The current-track tab button had no way to link a file unless the song was also in a list.
 - Web API: one 50-slot Liked Songs page per request, read-only `user-library-read` consent, typed track/artist search (10 per submission), one-device transfers preserving paused/playing state. A 429 immediately returns the wait to the caller and gates requests from all client clones. A refresh never holds the UI-facing session mutex over HTTP.
@@ -26,8 +26,9 @@ cargo test --release --workspace --exclude guitar_android spotify_library_lookup
 - Two concurrent rejected tokens cause one refresh. After a second rejection the saved mock session is gone; disconnect while a refresh is held cannot recreate it. A 429 with an 8 s wait causes zero subsequent HTTP calls from two other operations; an omitted/invalid wait defaults to 30 s. Five egui frames complete while the mock holds a search response open; releasing a 429 produces the visible countdown and suppresses further poll workers.
 - The committed performance test was also run directly from the just-built test executable with `--exact shared::tab::library::tests::spotify_library_lookup_latency --ignored --nocapture --test-threads=1`: 20/20 exact matches in **14.596 ms** median (20k cached file paths, index construction excluded). This test measures our local file matching, not Spotify or a user's listening activity.
 - Android dependency resolution: `cargo metadata --locked --offline --format-version 1 --filter-platform aarch64-linux-android`; a traversal from `guitar_android` reached 376 packages, including core and neither `rfd` nor `midir`. The native file dialog is desktop-gated; the in-app indexed-file selector isn't. No Android SDK/NDK or `cargo-apk` on this host; no APK/device run claimed.
-- Workspace release build passed. Full suite: `RUST_TEST_THREADS=4 cargo test --release --locked --workspace --exclude guitar_android`: 447 passed / 0 failed / 16 ignored, with all desktop targets and doc tests completing. The targeted benchmark above is one of the 16.
-- Both locale runs of the offscreen harness passed, including a scratch settings reload after linking a file and opening the generated original GP5 in the real Tabs page. Rendered 40 PNGs outside git: five scenes (`liked`, `search`, `devices`, `lookup`, `permission`) × 2 locales × 2 themes × 2 sizes (1280×820 and 390×844). The harness checks each scene's action is in the viewport, wide Play buttons share a column, and phone search/lookup inputs have at least a 44-point touch height. In the first English dark desktop Liked shot the four Play buttons drifted across 20 px; the aligned version has 0 px spread. Final palette recheck in progress.
+- Workspace release build passed on the shipping source (`d437e0a`). Full suite: `RUST_TEST_THREADS=4 cargo test --release --locked --workspace --exclude guitar_android`: 447 passed / 0 failed / 16 ignored (2.83 s of core test execution), with all desktop targets and doc tests completing. The targeted benchmark above is one of the 16.
+- Both locale runs of the offscreen harness passed, including a scratch settings reload after linking a file and opening the generated original GP5 in the real Tabs page. Rendered 40 PNGs outside git: five scenes (`liked`, `search`, `devices`, `lookup`, `permission`) × 2 locales × 2 themes × 2 sizes (1280×820 and 390×844). The harness checks each scene's action is in the viewport, wide Play buttons share a column, and phone search/lookup inputs have at least a 44-point touch height. The final PNGs were read and inspected, checked for exact dimensions/nonblank pixels, and had 40 distinct SHA-256 values.
+- Pixel protocol (Pillow, English desktop Liked scene): in the dark image, take the first horizontal run of 10 button-fill pixels `(58,58,64)` at `x >= 475` on `y = 400,454,508,562`. The four Play buttons went from `[492,504,512,492]` (20 px drift) to `[797,797,797,797]` (0 px). For the first artist/detail line, crop `(392,398,485,413)`, take the modal RGB as background and the strongest contrasting glyph pixel using the WCAG sRGB luminance ratio. The dark sample improved from 2.70:1 to 7.30:1; the final light sample is 5.28:1. These are checks of this text sample, not a whole-app accessibility certification.
 
 ```sh
 export CARGO_TARGET_DIR="$PWD/target" CARGO_BUILD_JOBS=6
@@ -63,6 +64,11 @@ for rev in ['319ac4c','1a98515']:
         print(rev,subprocess.check_output([exe],text=True).strip())
 PY
 ```
+
+## Handoff / next checks
+
+- Evidence on this machine: `~/gva_agents/spotify-out/shots/{en,pt}/`, `before-layout/`, and `verify-contact-{en,pt}.jpg`; final build/suite logs are `ship-build.log` and `ship-tests.log`. Nothing was pushed and no image, binary or recording is in the commits.
+- No remaining offline implementation task. On an allow-listed Premium account, the useful follow-up is a real OAuth/Connect smoke test: open Liked Songs from an old login, grant the library scope directly (no disconnect needed), transfer a paused track between two devices, and choose a tab as the track changes. On an Android SDK/NDK host, run `cargo apk build -p guitar_android`. Neither real-account behavior nor an APK was exercised here.
 
 ## Release / merge notes
 
