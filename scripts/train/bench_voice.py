@@ -6,6 +6,8 @@
       --model-type mel_band_roformer --config karaoke.yaml --ckpt karaoke.ckpt --stem karaoke
   python bench_voice.py ... --name aufr_direct --target lead --input mix --total sw ...
   python bench_voice.py ... --name avg --target vocals --ensemble first second
+  python bench_voice.py ... --name direct_other_total --target lead --input mix \
+      --reuse-direct-lead aufr_direct --total other_vocal_estimate
 
 INPUT is mix, oracle (isolated vocals; diagnostic only), or an all-vocal
 estimate row. For a one-target karaoke model on the mix specify --total:
@@ -130,6 +132,7 @@ def main():
     p.add_argument('--input', default='mix', type=token)
     p.add_argument('--total', type=token, help='all-vocal estimate for backing residual when running on the mix')
     p.add_argument('--ensemble', nargs='+', type=token, help='waveform-average completed rows')
+    p.add_argument('--reuse-direct-lead', type=token, help='reuse a completed direct-on-mix lead; change only the estimated total for the backing residual')
     for k in ('msst','config','ckpt'):
         p.add_argument('--'+k, type=Path)
     p.add_argument('--model-type', default='bs_roformer')
@@ -142,7 +145,18 @@ def main():
     p.add_argument('--invert', action='store_true')
     a = p.parse_args()
     roles = ['vocals'] if a.target == 'vocals' else ['lead','backing']
-    if a.ensemble:
+    if a.reuse_direct_lead:
+        if (a.target != 'lead' or a.input != 'mix' or a.total in (None, 'mix', 'oracle')
+                or a.name in (a.total, a.reuse_direct_lead) or a.ensemble or a.backing_stem
+                or any((a.msst, a.config, a.ckpt, a.stem, a.invert, a.tta, a.overlap, a.batch_size))):
+            p.error('--reuse-direct-lead needs a direct lead and an estimated --total, not new model settings')
+        source = a.runs / a.reuse_direct_lead
+        original = json.loads((source / 'settings.json').read_text())
+        if not (original['target'] == 'lead' and original['input'] == 'mix' and original.get('ckpt_sha256')):
+            p.error('--reuse-direct-lead requires an original model run on the mix')
+        if json.loads((a.runs / a.total / 'settings.json').read_text())['target'] != 'vocals':
+            p.error('--total must be an all-vocal estimate')
+    elif a.ensemble:
         if len(set(a.ensemble)) < 2 or len(set(a.ensemble)) != len(a.ensemble) or a.name in a.ensemble:
             p.error('use at least two distinct ensemble members other than --name')
     else:
@@ -157,11 +171,13 @@ def main():
     row = a.runs / a.name
     row.mkdir(parents=True, exist_ok=True)
     (row / 'items').mkdir(exist_ok=True)
-    model = None if a.ensemble else Model(a)
-    upstream_rows = a.ensemble or [n for n in (a.input,a.total) if n and n not in ('mix','oracle')]
+    model = None if a.ensemble or a.reuse_direct_lead else Model(a)
+    upstream_rows = a.ensemble or [n for n in (a.input,a.total,a.reuse_direct_lead) if n and n not in ('mix','oracle')]
     settings = {'version': 1, 'target': a.target, 'input': a.input, 'total': a.total,
                 'ensemble': a.ensemble, 'upstream': {r: sha(a.runs/r/'settings.json') for r in upstream_rows},
                 **(model.settings if model else {})}
+    if a.reuse_direct_lead:
+        settings['reuse_direct_lead'] = a.reuse_direct_lead
     settings_path = row / 'settings.json'
     if settings_path.exists() and settings != json.loads(settings_path.read_text()):
         p.error(f'{settings_path} already has other settings; use a new row name')
@@ -177,14 +193,26 @@ def main():
             paths = [upstream(a.data, a.runs, a.input, song)]
             if a.total:
                 paths.append(upstream(a.data, a.runs, a.total, song))
+            if a.reuse_direct_lead:
+                paths.append(output(source, song, 'lead'))
         sources = [sha(path) for path in paths]
+        if a.reuse_direct_lead:
+            original_receipt = json.loads((source / 'items' / (song + '.json')).read_text())
+            if original_receipt['song'] != song or original_receipt['inputs'][0] != sources[0]:
+                raise ValueError(f'{source}/{song}: direct lead was not inferred on this mix')
         if receipt.is_file():
             old = json.loads(receipt.read_text())
             if old['inputs'] != sources:
                 raise ValueError(f'{receipt}: input changed; use a new row')
             if all(output(row, song, k).exists() for k in roles):
                 continue
-        if a.ensemble:
+        if a.reuse_direct_lead:
+            # The network saw the same mix. No second GPU pass or new lead estimate.
+            x = load(paths[1])
+            lead = compatible(load(paths[2]), x)
+            estimates = {'lead': lead, 'backing': x - lead}
+            timing = {'wall_s': None, 'peak_mib': None, 'reserved_mib': None}
+        elif a.ensemble:
             estimates = {}
             for k in roles:
                 ys = [load(output(a.runs/r, song, k)) for r in a.ensemble]

@@ -275,6 +275,31 @@ class BenchVoiceTests(FileCase):
             np.testing.assert_array_equal(y, expected)
 
 
+    def test_rebase_reuses_exact_direct_lead_and_a_new_estimated_total(self):
+        lead = self.mix / 4
+        self.complete('old', self.mix)
+        self.complete('new', self.mix / 2)
+        args = [str(x) for x in ('bench_voice.py', *self.direct_args(), '--total', 'old')]
+        with patch.object(bench_voice, 'Model') as model, patch.object(sys, 'argv', args), redirect_stdout(io.StringIO()):
+            model.return_value.settings = {'ckpt_sha256': 'fixture'}
+            model.return_value.run.return_value = ({'lead': lead.T}, {'wall_s': 1., 'peak_mib': None})
+            bench_voice.main()
+        args = (*self.common, '--name', 'reused', '--target', 'lead', '--reuse-direct-lead', 'direct', '--total', 'new')
+        self.cli('bench_voice.py', *args)
+        for role, expected in [('lead', lead), ('backing', self.mix / 2 - lead)]:
+            got, _ = sf.read(self.runs / 'reused' / f'song__{role}.wav', dtype='float32')
+            np.testing.assert_array_equal(got, expected)
+        settings = json.loads((self.runs / 'reused/settings.json').read_text())
+        self.assertEqual(set(settings['upstream']), {'direct', 'new'})
+        self.assertEqual(settings['reuse_direct_lead'], 'direct')
+        receipt = json.loads((self.runs / 'reused/items/song.json').read_text())
+        self.assertIsNone(receipt['wall_s'])
+        self.cli('bench_voice.py', *args, '--total', 'mix', error='estimated --total')
+        self.cli('bench_voice.py', *args, '--reuse-direct-lead', 'old', error='original model run')
+        sf.write(self.mix_path, self.mix[::-1], RATE, subtype='PCM_24')
+        self.cli('bench_voice.py', *args, error='not inferred on this mix')
+
+
 class VerifyAssetTests(FileCase):
     def test_git_blob_and_lfs_use_their_own_digest_and_size(self):
         path = self.root / 'asset'
