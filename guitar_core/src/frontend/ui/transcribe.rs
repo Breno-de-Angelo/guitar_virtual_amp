@@ -14,7 +14,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use crossbeam::channel::{Receiver, unbounded};
+use crossbeam::channel::{Receiver, TryRecvError, unbounded};
 use eframe::egui::{self, Color32, Key, RichText, Ui, Vec2};
 
 use crate::backend::audio_file::{AUDIO_EXTENSIONS, DecodedAudio, decode_file};
@@ -499,6 +499,9 @@ impl TranscribePanel {
     /// Closes the form, deleting the preview downloads.
     fn close(&mut self) {
         self.open = false;
+        // Closing returns to the page-level search without erasing its text.
+        self.searching = None;
+        self.pending_search = false;
         let had_preview = self.has_preview();
         self.stop_preview();
         if (had_preview || !self.results.is_empty())
@@ -630,14 +633,14 @@ impl TranscribePanel {
 
     fn poll_preview(&mut self) {
         let Some(load) = &mut self.preview_load else { return };
-        let mut ready = None;
-        for msg in load.rx.try_iter() {
-            match msg {
-                PreviewMsg::Progress(p) => load.progress = p,
-                PreviewMsg::Ready(result) => ready = Some(result),
+        let result = loop {
+            match load.rx.try_recv() {
+                Ok(PreviewMsg::Progress(p)) => load.progress = p,
+                Ok(PreviewMsg::Ready(result)) => break result,
+                Err(TryRecvError::Empty) => return,
+                Err(TryRecvError::Disconnected) => break Err(tr("The preview stopped unexpectedly. Try again.", "A prévia parou inesperadamente. Tente de novo.").into()),
             }
-        }
-        let Some(result) = ready else { return };
+        };
         let id = load.id.clone();
         self.preview_load = None;
         match result {
@@ -672,7 +675,11 @@ impl TranscribePanel {
 
     fn poll_search(&mut self) {
         let Some(search) = &self.searching else { return };
-        let Ok(result) = search.rx.try_recv() else { return };
+        let result = match search.rx.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => Err(tr("The search stopped unexpectedly. Try searching again.", "A busca parou inesperadamente. Tente buscar de novo.").into()),
+        };
         let append = search.append;
         self.searching = None;
         match result {
@@ -786,14 +793,18 @@ impl TranscribePanel {
     /// Polls the running job; returns the finished transcription once.
     fn poll(&mut self) -> Option<Output> {
         let job = self.job.as_mut()?;
-        let mut done = None;
-        for msg in job.rx.try_iter() {
-            match msg {
-                Msg::Progress(p) => job.progress = Some(p),
-                Msg::Done(result) => done = Some(result),
+        let done = loop {
+            match job.rx.try_recv() {
+                Ok(Msg::Progress(p)) => job.progress = Some(p),
+                Ok(Msg::Done(result)) => break *result,
+                Err(TryRecvError::Empty) => return None,
+                Err(TryRecvError::Disconnected) => break Err(tr(
+                    "Transcription stopped unexpectedly. You can try again.",
+                    "A transcrição parou inesperadamente. Você pode tentar de novo.",
+                ).into()),
             }
-        }
-        match *done? {
+        };
+        match done {
             Ok(output) => {
                 self.job = None;
                 self.open = false;
@@ -844,17 +855,19 @@ impl TranscribePanel {
         }
         if let Some(job) = &self.job {
             ui.group(|ui| {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.spinner();
-                    let label = job
-                        .progress
-                        .map(|p| p.stage.label())
-                        .unwrap_or(tr("Preparing", "Preparando"));
+                    let stopping = job.cancel.load(Ordering::Relaxed);
+                    let label = if stopping {
+                        tr("Stopping…", "Parando…")
+                    } else {
+                        job.progress.map(|p| p.stage.label()).unwrap_or(tr("Preparing", "Preparando"))
+                    };
                     ui.label(
                         RichText::new(trf!("Transcribing \"{}\": {label}...", "Transcrevendo \"{}\": {label}...", job.title))
                             .strong(),
                     );
-                    if ui.button(tr("Cancel", "Cancelar")).clicked() {
+                    if ui.add_enabled(!stopping, egui::Button::new(tr("Cancel", "Cancelar"))).clicked() {
                         job.cancel.store(true, Ordering::Relaxed);
                     }
                 });
@@ -1439,6 +1452,32 @@ mod tests {
                 });
             });
         }
+    }
+
+    #[test]
+    fn disconnected_workers_are_retriable_without_losing_the_request() {
+        let mut panel = new_panel();
+        panel.open = true;
+        panel.set_audio("Artist - Song.wav".into());
+        let (tx, rx) = unbounded();
+        panel.job = Some(Job { rx, title: "Song".into(), progress: None, cancel: Arc::default() });
+        assert!(panel.poll().is_none() && panel.is_running(), "an empty but connected channel is not a failure");
+        drop(tx);
+        assert!(panel.poll().is_none() && !panel.is_running() && panel.ready());
+        assert!(panel.error.take().is_some());
+
+        let (tx, rx) = unbounded();
+        panel.searching = Some(Search { rx, append: false });
+        drop(tx);
+        panel.poll_search();
+        assert!(panel.searching.is_none() && panel.error.take().is_some());
+
+        let (tx, rx) = unbounded();
+        tx.send(PreviewMsg::Progress(0.5)).unwrap();
+        panel.preview_load = Some(PreviewLoad { id: "aaaaaaaaaaa".into(), rx, cancel: Arc::default(), progress: 0.0 });
+        drop(tx);
+        panel.poll_preview();
+        assert!(!panel.has_preview() && panel.error.is_some());
     }
 
     #[test]
