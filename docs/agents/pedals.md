@@ -11,7 +11,7 @@ Open Pedals → Add pedal, or load one of the three new Factory presets. No down
 | Harmonic Tremolo (Modulation) | Bass gets louder while treble gets quieter and vice versa. Rate (0.2–12 Hz), Depth and Split (150–2400 Hz). At zero Depth the bands recombine to the dry sample. |
 | Tape Echo (Delay & Reverb) | Set Time (35–650 ms), Feedback, Wow, Drive and Mix. A moving read head gives slow wow and fast flutter. Each repeat loses treble and the record stage rounds off loud hits. Turning Time glides the head instead of throwing away the recording. Mix at zero is dry but still feeds the tape. |
 
-Factory boards: **Velvet Fuzz** (High gain: Fuzz → Tape Echo), **Touch Funk** (Funk & wah: Envelope Filter → clean Amp), **Tidal Tremolo** (Ambient & effects: Harmonic Tremolo → Tape Echo). The metronome's existing note-value sync sets Tape Echo time and Harmonic Tremolo rate, clamped to their supported ranges. No existing preset was renamed or overwritten.
+Factory boards: **Velvet Fuzz** (High gain: Fuzz → Tape Echo), **Touch Funk** (Funk & wah: Envelope Filter → clean Amp), **Tidal Tremolo** (Ambient & effects: Harmonic Tremolo → Tape Echo). The metronome's existing note-value sync sets Tape Echo time and Harmonic Tremolo rate, clamped to their supported ranges. No existing preset was renamed or overwritten: “Funk Envelope” keeps its legacy LFO sound; choose “Touch Funk” for pick sensitivity.
 
 ## Sound and real-time behavior
 
@@ -57,11 +57,13 @@ for trial in 1 2 3 4 5; do taskset -c 0 target/release/bench_pedal_chain --palet
 | All four in series | **8.02** | **15.86** |
 | Time to play the block | **1333.33** | **2666.67** |
 
-The four-pedal chain used about **0.60%** of either period on this host. Raw measurements: `$OUT/bench-palette.log`.
+The four-pedal chain used about **0.60%** of either period on this host. Raw measurements: `$OUT/bench-palette.log`. The default benchmark still works: one separate `env -u NAM_MODEL taskset -c 0 target/release/bench_pedal_chain` run measured 0.01 / 3.86 / 57.98 µs per 128 frames for empty / Amp / legacy 17-pedal chain (`$OUT/bench-legacy.log`; smoke check, not a cross-version comparison).
 
-## Remaining evidence / resume
+## Evidence / resume
 
-The desktop release compile, filtered DSP tests, generator parity and reset/allocation checks passed. The offscreen renderer is queued behind the shared Cargo gate; WAVs, visual inspection and the full workspace suite are next. No Android APK or physical interface has been tested.
+The release DSP tests, generator parity, reset/allocation checks and 24 filtered audio/UI integration tests passed. The offscreen build and visual inspection are complete; WAVs and the full workspace suite are next. No Android APK or physical interface has been tested.
+
+Visual proof: `$OUT/boards/{en,pt}/{Velvet Fuzz,Touch Funk,Tidal Tremolo}/{wide,phone}_{dark,light}.png`, 24 original PNGs. The three boards were restored through the app's normal factory-preset loading path, at 1280 × 820 and 390 × 844. In the four inspected overview sheets (`$OUT/board-overviews/`), the desktop cards show their knobs in rows, phone cards stack, all pedal and knob names fit, and both footswitches are visible on every board. The family stripe/knob colors follow the chosen theme; the surrounding UI switches language and gear labels remain English.
 
 ```sh
 cargo run --release --locked --offline -p guitar_desktop --example render_pedal_palette -- --out "$OUT/plucks"
@@ -69,6 +71,7 @@ CARGO_TARGET_DIR="$PWD/target" cargo build --release --locked --offline --manife
 for lang in en pt; do
   for preset in 'Velvet Fuzz' 'Touch Funk' 'Tidal Tremolo'; do
     GVA_SNAPSHOT_LANG="$lang" VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json \
+      LIBGL_ALWAYS_SOFTWARE=1 LP_NUM_THREADS=2 \
       target/release/ui_snapshots "$OUT/boards/$lang/$preset" preset_board "$preset"
   done
 done

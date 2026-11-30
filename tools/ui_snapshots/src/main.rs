@@ -5,7 +5,9 @@
 //! it. `GVA_SNAPSHOT_TAB=<file.gp5>` adds a Tabs page shot with that tab
 //! open and the Loop and Practice toggles clicked. `GVA_SNAPSHOT_LANG=pt`
 //! renders in Portuguese (default English). The `site` filter renders
-//! the download page's screenshots instead (`site_shots`).
+//! the download page's screenshots instead (`site_shots`). Use
+//! `OUT_DIR preset_board "Factory name"` for a single board at desktop
+//! and phone sizes in both themes.
 //!
 //! The app runs without audio devices (`AudioSetup::without_audio`), and
 //! `XDG_CONFIG_HOME`/`XDG_DATA_HOME` point at a scratch folder so it never
@@ -475,6 +477,19 @@ fn main() {
     let mut args = std::env::args().skip(1);
     let dir = PathBuf::from(args.next().unwrap_or_else(|| "snapshots".into()));
     let filter = args.next().unwrap_or_default();
+    // A named factory board, at both form factors and in both themes. This
+    // lets new pedal cards be checked without changing the site screenshots.
+    let board = if filter == "preset_board" {
+        let Some(name) = args.next() else {
+            eprintln!("usage: ui_snapshots OUT_DIR preset_board \"Factory preset name\"");
+            std::process::exit(2);
+        };
+        let Some(preset) = guitar_core::backend::offline::factory_preset(&name) else {
+            eprintln!("Unknown factory preset: {name}");
+            std::process::exit(2);
+        };
+        Some(preset.name)
+    } else { None };
     std::fs::create_dir_all(&dir).expect("create output dir");
     let scratch = std::env::temp_dir().join(format!("gva_ui_snapshots_{}", std::process::id()));
     // SAFETY: single-threaded here, before the app (and any thread) starts.
@@ -483,6 +498,20 @@ fn main() {
         std::env::set_var("XDG_DATA_HOME", scratch.join("data"));
     }
 
+    if let Some(name) = board {
+        for (size, layout) in [(WIDE, "wide"), (PHONE, "phone")] {
+            for (theme, palette) in [(ThemePref::Dark, "dark"), (ThemePref::Light, "light")] {
+                let mut settings = AppSettings::default();
+                settings.ui.theme = theme;
+                settings.last_preset = Some(PresetRef::Factory(name.clone()));
+                let (mut harness, _tx) = harness_with(settings, size, Some(Page::Pedalboard), 1.0, true);
+                harness.run_steps(6);
+                save(&mut harness, &dir, &format!("{layout}_{palette}"));
+            }
+        }
+        let _ = std::fs::remove_dir_all(&scratch);
+        return;
+    }
     if filter == "site" {
         site_shots(&dir, &scratch);
         let _ = std::fs::remove_dir_all(&scratch);
