@@ -255,6 +255,13 @@ impl Target {
         self.len == 0
     }
 
+    /// Fine-frequency analysis already computed for this excerpt: frames,
+    /// band centres (Hz), and frame interval (seconds).
+    pub(super) fn fine_bands(&self) -> (&Spectrogram, &[f32], f32) {
+        let r = &self.resolutions[0];
+        (&r.spec, &r.bands.centers, r.hop as f32 / self.rate as f32)
+    }
+
     /// Final cabinet match `(eq_db, eq_hz)` for one aligned render, not a search score.
     /// Take the target/render ratio of mean band amplitudes on the same target-active
     /// frames of the finest FFT. Pooling before the log gives loud notes more weight

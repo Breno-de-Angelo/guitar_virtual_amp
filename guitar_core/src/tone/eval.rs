@@ -41,20 +41,20 @@
 use super::cmaes::Rng;
 use super::template::{PARAMS, Settings};
 use super::sampler::Sampler;
-use super::{Options, estimate, features, matching, pluck};
+use super::{DrySource, Options, estimate, features, fit as fit_tone, matching, pluck};
 use crate::backend::offline::{RENDER_RATE, render_at};
 use crate::shared::pedals::AmpVoicing;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-fn load_48k(path: &Path) -> Vec<f32> {
+pub(super) fn load_48k(path: &Path) -> Vec<f32> {
     let a =
         crate::backend::audio_file::decode_file(path).unwrap_or_else(|e| panic!("{path:?}: {e}"));
     crate::transcribe::resample::resample(&a.samples, a.sample_rate, RENDER_RATE)
 }
 
-fn load_notes(path: &Path) -> Vec<pluck::Note> {
+pub(super) fn load_notes(path: &Path) -> Vec<pluck::Note> {
     super::sampler::read_notes(&std::fs::read_to_string(path).unwrap_or_default())
 }
 
@@ -799,7 +799,7 @@ fn eval_tone() {
             };
             for (name, dry) in &drys {
                 let start = Instant::now();
-                let est = estimate(&case.seen, dry, &opts);
+                let est = fit_tone(&case.seen, dry, &opts, DrySource::StandIn);
                 let elapsed = start.elapsed();
                 if *name == "pluck" {
                     *pluck_elapsed.entry(case.group.clone()).or_default() += elapsed;
