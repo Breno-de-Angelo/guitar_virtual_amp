@@ -40,8 +40,8 @@ fn palm_mute_ratio(track: &ScoreTrack) -> f64 {
     }
 }
 
-/// Picks a factory preset for a guitar track. `None` for tracks that aren't
-/// guitar (drums, bass, keys...).
+/// Factory fallback for a guitar track without an actionable file rig. Other
+/// instruments don't get a guessed guitar sound.
 pub fn guess_tone(track: &ScoreTrack) -> Option<ToneGuess> {
     let guitar_program = (24..=31).contains(&track.program);
     if track.percussion || !guitar_program || track.file_tone.as_ref().is_some_and(|rig| rig.has_active_pedals()) {

@@ -63,7 +63,10 @@ fn read_zip(data: &[u8]) -> Result<Contents, String> {
             .and_then(Result::ok)
             .is_some_and(|n| n.starts_with("Content/Assets/") && n.ends_with(".mp3"));
         if is_mp3 && let Ok(file) = zip.by_index(i) {
-            backing_audio = zip_bytes(file, MAX_AUDIO).ok();
+            // A long, already-compressed MP3 can legitimately exceed the
+            // usual audio budget; bound it against the input we actually hold.
+            let limit = MAX_AUDIO.max(data.len().saturating_mul(2));
+            backing_audio = zip_bytes(file, limit).ok();
             break;
         }
     }
