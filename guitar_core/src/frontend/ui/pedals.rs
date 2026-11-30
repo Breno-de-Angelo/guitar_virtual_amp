@@ -208,6 +208,7 @@ fn reset_to_defaults(description: &mut PedalDescription) {
         PedalDescription::PitchShift(p) => *p = PitchShifterParams::default(),
         PedalDescription::Looper(p) => {
             let d = LooperParams::default();
+            p.next_bar = d.next_bar;
             (p.max_loop_seconds, p.bars, p.half_speed, p.reverse, p.levels, p.muted) =
                 (d.max_loop_seconds, d.bars, d.half_speed, d.reverse, d.levels, d.muted);
         }

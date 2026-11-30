@@ -283,6 +283,78 @@ fn playback_direction_interpolation_and_explicit_unsupported_punch() {
 }
 
 #[test]
+fn next_bar_cancel_or_clock_change_keeps_the_previous_loop_even_when_the_bank_grows() {
+    use crate::backend::pedals::pedal::PedalChain;
+    let mut p = LooperParams {
+        max_loop_seconds: 0.004,
+        timing: (1000, 120.0, 4),
+        ..Default::default()
+    };
+    let board = |p: &LooperParams| {
+        vec![crate::shared::pedals::PedalInstance::new(
+            PedalDescription::Looper(p.clone()),
+        )]
+    };
+    p.press_transport(Cmd::Record).unwrap();
+    let mut chain = PedalChain::from_live_description(board(&p));
+    chain.process_block(&mut [10, 20, 30, 40]);
+    let original = p.current_session().unwrap().clone();
+    p.bars = 1;
+    p.next_bar = true;
+    for cancel in [true, false] {
+        p.press_transport(Cmd::Record).unwrap();
+        assert_ne!(p.session.as_ref(), Some(&original)); // the armed take is much longer
+        chain.apply_description(board(&p));
+        let mut preroll = [0; 4];
+        chain.process_block(&mut preroll);
+        assert_eq!(preroll, [10, 20, 30, 40]);
+        assert!(p.current_session().unwrap().status().armed);
+        if cancel {
+            p.press_transport(Cmd::Stop).unwrap();
+            chain.apply_description(board(&p));
+            chain.downbeat(crate::backend::pedals::pedal::Downbeat {
+                rate: 1000,
+                bpm: 120.0,
+                beats: 4,
+                residual: 0.0,
+            });
+        } else {
+            chain.downbeat(crate::backend::pedals::pedal::Downbeat {
+                rate: 1000,
+                bpm: 121.0,
+                beats: 4,
+                residual: 0.0,
+            });
+            assert_eq!(original.status().issue, Some(LooperIssue::ClockChanged));
+        }
+        assert!(!original.status().armed);
+        let mut old = [0; 4];
+        chain.process_block(&mut old);
+        assert_eq!(old, preroll);
+    }
+    p.press_transport(Cmd::Record).unwrap();
+    chain.apply_description(board(&p));
+    chain.downbeat(crate::backend::pedals::pedal::Downbeat {
+        rate: 1000,
+        bpm: 120.0,
+        beats: 4,
+        residual: 0.0,
+    });
+    chain.process_block(&mut [456; 2000]);
+    let s = p.current_session().unwrap().status();
+    assert_eq!(
+        (s.command, s.length_samples, s.layers, s.armed),
+        (Cmd::Play, 2000, 1, false)
+    );
+    let mut recorded = [0; 16];
+    chain.process_block(&mut recorded);
+    assert_eq!(recorded[10], 456);
+    p.press_transport(Cmd::Stop).unwrap();
+    chain.apply_description(board(&p));
+    assert_eq!(chain.process_sample(-321), -321);
+}
+
+#[test]
 fn past_board_snapshots_do_not_replay_a_record_or_undo_edge() {
     let mut r = Rig::new(1000);
     r.command(Cmd::Record);
@@ -330,6 +402,7 @@ fn old_presets_are_cheap_and_runtime_audio_and_edges_never_roundtrip() {
     let old: LooperParams =
         serde_json::from_str(r#"{"max_loop_seconds":12.0,"command":"Stop"}"#).unwrap();
     assert!(old.session.is_none());
+    assert!(!old.next_bar);
     assert_eq!(old.levels, [1.0; 4]);
     assert_eq!(
         (old.bars, old.reverse, old.half_speed, old.command),
@@ -343,6 +416,7 @@ fn old_presets_are_cheap_and_runtime_audio_and_edges_never_roundtrip() {
     r.params.reverse = true;
     r.params.levels = [0.5, 0.25, 0.75, 1.0];
     r.params.muted[2] = true;
+    r.params.next_bar = true;
     let json = serde_json::to_value(&r.params).unwrap();
     for name in [
         "command",

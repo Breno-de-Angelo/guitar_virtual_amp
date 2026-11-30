@@ -71,13 +71,21 @@ fn export(ctx: &Context, session: LooperSession, bits: u16) {
 pub(crate) fn ui(ui: &mut Ui, p: &mut LooperParams, color: Color32) -> bool {
     let palette = Palette::of(ui.ctx());
     let status = p
-        .session
-        .as_ref()
+        .current_session()
         .map(LooperSession::status)
         .unwrap_or_default();
+    let waiting_audio = status.issue.is_none()
+        && status.sample_rate == 0
+        && p.session.is_some()
+        && p.command == Cmd::Record
+        && !status.armed;
     let mut changed = false;
     let mut request = None;
     let (state, ink) = match status.command {
+        _ if status.armed => (
+            tr("Armed · next bar", "Pronto · próximo compasso"),
+            palette.warn,
+        ),
         Cmd::Record => (tr("Recording", "Gravando"), palette.danger),
         Cmd::Overdub => (tr("Overdubbing", "Sobrepondo"), palette.warn),
         Cmd::Play => (tr("Playing", "Tocando"), palette.ok),
@@ -102,9 +110,15 @@ pub(crate) fn ui(ui: &mut Ui, p: &mut LooperParams, color: Color32) -> bool {
                 .desired_width(ui.available_width()),
         );
     }
+    if status.armed {
+        ui.small(tr(
+            "Leave the metronome running, or press K to start it.",
+            "Deixe o metrônomo ligado ou pressione K para iniciá-lo.",
+        ));
+    }
     if let Some(issue) = status.issue {
         ui.colored_label(palette.warn, issue.message());
-    } else if p.command == Cmd::Record && status.sample_rate == 0 && p.session.is_some() {
+    } else if waiting_audio {
         ui.small(tr("Waiting for audio…", "Aguardando o áudio…"));
     }
 
@@ -114,11 +128,16 @@ pub(crate) fn ui(ui: &mut Ui, p: &mut LooperParams, color: Color32) -> bool {
     ui.horizontal_wrapped(|ui| {
         let record = if has_audio {
             tr("New loop", "Novo loop")
+        } else if p.next_bar && p.bars > 0 {
+            tr("Arm loop", "Armar loop")
         } else {
             tr("Record", "Gravar")
         };
         if ui
-            .add_enabled(!status.is_writing(), egui::Button::new(record))
+            .add_enabled(
+                !status.is_writing() && !waiting_audio,
+                egui::Button::new(record),
+            )
             .clicked()
         {
             if has_audio {
@@ -127,7 +146,7 @@ pub(crate) fn ui(ui: &mut Ui, p: &mut LooperParams, color: Color32) -> bool {
                 request = Some(Cmd::Record);
             }
         }
-        let finish = status.is_writing();
+        let finish = status.is_writing() && !status.armed;
         let play = if finish {
             tr("Finish", "Concluir")
         } else {
@@ -140,7 +159,7 @@ pub(crate) fn ui(ui: &mut Ui, p: &mut LooperParams, color: Color32) -> bool {
         };
         if ui
             .add_enabled(
-                can_play && status.command != Cmd::Play,
+                can_play && !status.armed && status.command != Cmd::Play,
                 egui::Button::new(play),
             )
             .on_disabled_hover_text(tr(
@@ -170,8 +189,12 @@ pub(crate) fn ui(ui: &mut Ui, p: &mut LooperParams, color: Color32) -> bool {
         }
         if ui
             .add_enabled(
-                status.is_writing() || status.command == Cmd::Play,
-                egui::Button::new(tr("Stop", "Parar")),
+                status.is_writing() || status.command == Cmd::Play || waiting_audio,
+                egui::Button::new(if status.armed || waiting_audio {
+                    tr("Cancel arm", "Cancelar espera")
+                } else {
+                    tr("Stop", "Parar")
+                }),
             )
             .on_hover_text(tr(
                 "Stop playback. An unfinished fixed-bar take is cancelled.",
@@ -223,7 +246,7 @@ pub(crate) fn ui(ui: &mut Ui, p: &mut LooperParams, color: Color32) -> bool {
         );
         ui.horizontal_wrapped(|ui| {
             let yes = if action == Cmd::Record {
-                tr("Replace & record", "Substituir e gravar")
+                tr("Confirm new loop", "Confirmar novo loop")
             } else {
                 tr("Clear loop", "Apagar loop")
             };
@@ -293,10 +316,19 @@ pub(crate) fn ui(ui: &mut Ui, p: &mut LooperParams, color: Color32) -> bool {
                 .changed();
         });
     } else {
-        ui.small(tr(
-            "Uses the metronome tempo and beats per bar at Record.",
-            "Usa o andamento e os tempos por compasso do metrônomo ao gravar.",
-        ));
+        changed |= ui
+            .add_enabled(
+                !status.is_writing(),
+                egui::Checkbox::new(
+                    &mut p.next_bar,
+                    tr("Start on next bar", "Iniciar no próximo compasso"),
+                ),
+            )
+            .on_hover_text(tr(
+                "Arm now; recording starts on beat one of the metronome.",
+                "Arme agora; a gravação começa no primeiro tempo do metrônomo.",
+            ))
+            .changed();
     }
     ui.horizontal_wrapped(|ui| {
         changed |= ui
@@ -388,7 +420,7 @@ pub(crate) fn ui(ui: &mut Ui, p: &mut LooperParams, color: Color32) -> bool {
                 "Salve uma volta, sem a entrada ao vivo, em Ajustes > Gravações.",
             ))
             .clicked()
-            && let Some(s) = p.session.clone()
+            && let Some(s) = p.current_session().cloned()
         {
             export(ui.ctx(), s, bits);
         }

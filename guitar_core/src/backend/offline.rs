@@ -60,6 +60,7 @@ impl OfflineChain {
         for pedal in &mut pedals {
             if let PedalDescription::Looper(params) = &mut pedal.description {
                 params.session = None;
+                params.take_session = None;
                 params.command = crate::shared::pedals::LooperCommand::Idle;
             }
         }

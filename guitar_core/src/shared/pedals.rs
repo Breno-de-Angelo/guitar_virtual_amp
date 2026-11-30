@@ -383,6 +383,9 @@ pub struct LooperParams {
     pub command: LooperCommand,
     /// First-take length: 0 = free, or exactly 1, 2 or 4 whole bars.
     pub bars: u8,
+    /// Arm fixed-length first takes on the metronome's next beat one.
+    #[serde(default)]
+    pub next_bar: bool,
     pub half_speed: bool,
     pub reverse: bool,
     /// Linear playback gains, 0 (mute) through 2; 1 is unity.
@@ -391,6 +394,10 @@ pub struct LooperParams {
     pub muted: [bool; LOOPER_LAYERS],
     #[serde(skip)]
     pub session: Option<LooperSession>,
+    /// The previous audible bank while a larger replacement waits for beat one.
+    #[doc(hidden)]
+    #[serde(skip)]
+    pub take_session: Option<LooperSession>,
     #[doc(hidden)]
     #[serde(skip)]
     pub timing: (u32, f32, u32), // actual stream Hz, metronome BPM and beats/bar
@@ -406,7 +413,7 @@ pub struct LooperParams {
 // editing a layer and attaching its sample bank are not preset edits.
 impl PartialEq for LooperParams {
     fn eq(&self, other: &Self) -> bool {
-        self.max_loop_seconds == other.max_loop_seconds && self.bars == other.bars
+        self.max_loop_seconds == other.max_loop_seconds && self.bars == other.bars && self.next_bar == other.next_bar
             && self.reverse == other.reverse && self.half_speed == other.half_speed
             && self.levels == other.levels && self.muted == other.muted
     }
@@ -426,11 +433,13 @@ impl Default for LooperParams {
             max_loop_seconds: 30.0,
             command: LooperCommand::Idle,
             bars: 0,
+            next_bar: false,
             half_speed: false,
             reverse: false,
             levels: [1.0; LOOPER_LAYERS],
             muted: [false; LOOPER_LAYERS],
             session: None,
+            take_session: None,
             timing: (crate::shared::config::GLOBAL_CONFIG.sample_rate as u32, 120.0, 4),
             transport_id: 0,
             edit: (0, false),
@@ -439,16 +448,30 @@ impl Default for LooperParams {
 }
 
 impl LooperParams {
-    /// UI thread, before sending a live chain. Reuse the session on ordinary edits;
-    /// set `session = None` before preparing a *duplicate* for an independent pedal.
+    /// Read current sample rate, BPM and meter when the next take is armed.
+    /// Ordinary edits reuse the session. Duplicates must clear both bank handles.
     pub fn prepare_live(&mut self, sample_rate: u32, bpm: f32, beats_per_bar: u32) -> Result<(), &'static str> {
-        LooperSession::prepare(self, sample_rate, bpm, beats_per_bar)
+        LooperSession::prepare(self, sample_rate, bpm, beats_per_bar)?;
+        self.take_session = self.session.clone();
+        Ok(())
+    }
+
+    /// The bank which actually owns the audible take, including a larger
+    /// replacement that has just punched in (before the next UI edit).
+    pub fn current_session(&self) -> Option<&LooperSession> {
+        match &self.session {
+            Some(next) if next.punched() => Some(next),
+            _ => self.take_session.as_ref(),
+        }
     }
 
     /// Arm a first take on the UI thread. Only allocate what this take could
     /// actually use; an idle pedal or a preset in the browser needs no bank.
     pub fn arm_take(&mut self, rate: u32, bpm: f32, beats: u32) -> Result<(), &'static str> {
-        LooperSession::arm(self, rate, bpm, beats)
+        let old = self.current_session().cloned();
+        LooperSession::arm(self, rate, bpm, beats)?;
+        self.take_session = if self.next_bar && self.bars > 0 { old.or_else(|| self.session.clone()) } else { self.session.clone() };
+        Ok(())
     }
 
     /// Also works for repeated requests for the same command, e.g. Record after
@@ -463,6 +486,11 @@ impl LooperParams {
     }
 
     pub fn set_transport(&mut self, command: LooperCommand) {
+        if command != LooperCommand::Record {
+            let current = self.current_session().cloned();
+            self.session = current.clone();
+            self.take_session = current;
+        }
         self.command = command;
         if command == LooperCommand::Record { self.edit = (0, false); }
         self.transport_id = next_loop_action();

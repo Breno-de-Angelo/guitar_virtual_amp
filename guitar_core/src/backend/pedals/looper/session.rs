@@ -24,6 +24,7 @@ pub enum LooperIssue {
     Full,
     Writing,
     NoRedo,
+    ClockChanged,
 }
 
 impl LooperIssue {
@@ -62,6 +63,10 @@ impl LooperIssue {
                 "Finish recording or overdubbing first.",
                 "Termine a gravação ou a sobreposição primeiro.",
             ),
+            Self::ClockChanged => tr(
+                "Tempo or meter changed. Arm the loop again.",
+                "O andamento ou a métrica mudou. Arme o loop de novo.",
+            ),
             Self::NoRedo => tr("There is no layer to redo.", "Não há camada para refazer."),
         }
     }
@@ -73,6 +78,8 @@ impl LooperIssue {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LooperStatus {
     pub command: LooperCommand,
+    /// The existing transport still runs; the new punch hasn't captured any audio.
+    pub armed: bool,
     pub layers: usize,
     pub redo_layers: usize,
     pub length_samples: usize,
@@ -92,6 +99,7 @@ impl Default for LooperStatus {
     fn default() -> Self {
         Self {
             command: LooperCommand::Idle,
+            armed: false,
             layers: 0,
             redo_layers: 0,
             length_samples: 0,
@@ -110,7 +118,7 @@ impl Default for LooperStatus {
 
 impl LooperStatus {
     pub fn is_writing(self) -> bool {
-        matches!(self.command, LooperCommand::Record | LooperCommand::Overdub)
+        self.armed || matches!(self.command, LooperCommand::Record | LooperCommand::Overdub)
     }
     pub fn can_undo(self) -> bool {
         self.layers > 0 && !self.is_writing()
@@ -144,6 +152,7 @@ const _: () = {
 #[derive(Default)]
 struct Published {
     command: AtomicCell<LooperCommand>,
+    armed: AtomicCell<bool>,
     layers: AtomicCell<usize>,
     redo: AtomicCell<usize>,
     len: AtomicCell<usize>,
@@ -165,6 +174,7 @@ impl Published {
     fn store(&self, view: &View) {
         let s = &view.status;
         self.command.store(s.command);
+        self.armed.store(s.armed);
         self.layers.store(s.layers);
         self.redo.store(s.redo_layers);
         self.len.store(s.length_samples);
@@ -188,6 +198,7 @@ impl Published {
         View {
             status: LooperStatus {
                 command: self.command.load(),
+                armed: self.armed.load(),
                 layers: self.layers.load(),
                 redo_layers: self.redo.load(),
                 length_samples: self.len.load(),
@@ -336,7 +347,12 @@ impl LooperSession {
             return Err(LooperIssue::SampleRate.message());
         }
         p.timing = (rate, bpm, beats);
-        let capacity = super::recording_target(p).map_err(LooperIssue::message)?;
+        let mut capacity = super::recording_target(p).map_err(LooperIssue::message)?;
+        if p.bars > 0 && p.next_bar {
+            // Rounding two actual downbeats can yield one more frame than
+            // rounding an isolated bar length. No allocation at beat one.
+            capacity = (capacity + 1).min((rate * LOOPER_MAX_SECONDS) as usize);
+        }
         if p.session.as_ref().is_none_or(|s| s.0.capacity < capacity) {
             Self::reserve(p, capacity)?;
         }
@@ -373,6 +389,12 @@ impl LooperSession {
         // No UI or live owner, but identical transport/mixing rules. Allocate
         // on explicit offline Record setup, never inside apply_effect.
         Self::allocate(super::recording_target(p).ok()?).ok()
+    }
+
+    /// Whether this bank has ever accepted a punch. A waiting replacement
+    /// uses this to choose the audible bank without acquiring the DSP writer.
+    pub(crate) fn punched(&self) -> bool {
+        self.0.published.rate.load() > 0
     }
 
     /// UI thread. Retry only a tiny metadata publication, never a take/sample copy.

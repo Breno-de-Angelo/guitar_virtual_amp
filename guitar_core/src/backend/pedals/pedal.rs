@@ -10,6 +10,16 @@ use crate::{
 
 pub use super::looper::{LooperIssue, LooperSession, LooperStatus};
 
+/// An actual metronome beat-one sample, not a frame-rate/UI prediction.
+#[derive(Clone, Copy)]
+pub struct Downbeat {
+    pub(crate) rate: u32,
+    pub(crate) bpm: f32,
+    pub(crate) beats: u32,
+    /// Fractional ideal frame minus the frame at which this click was emitted.
+    pub(crate) residual: f64,
+}
+
 pub trait Pedal: Send {
     fn apply_effect(&mut self, input: i16) -> i16;
 
@@ -22,6 +32,10 @@ pub trait Pedal: Send {
             *sample = self.apply_effect(*sample);
         }
     }
+
+    /// At the first sample of a metronome bar, start a queued punch.
+    /// Other pedals have no clocked transport.
+    fn downbeat(&mut self, _beat: Downbeat) {}
 
     /// Attempts to apply `description`'s params to this pedal in place,
     /// preserving internal DSP state (delay lines, loop buffers, LFO phase,
@@ -184,6 +198,10 @@ impl PedalChain {
             }
             PedalDescription::Nam(params) => Box::new(NamPedal::new(params)) as Box<dyn Pedal>,
         }
+    }
+
+    pub(crate) fn downbeat(&mut self, beat: Downbeat) {
+        for entry in self.pedals.iter_mut().filter(|e| e.enabled) { entry.pedal.downbeat(beat); }
     }
 
     pub fn process_sample(&mut self, mut sample: i16) -> i16 {

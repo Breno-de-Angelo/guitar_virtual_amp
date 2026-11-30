@@ -567,10 +567,11 @@ impl AudioApp {
         for pedal in &mut self.pedal_chain {
             if let PedalDescription::Looper(params) = &mut pedal.description {
                 use crate::shared::pedals::LooperCommand as Cmd;
-                let status = params.session.as_ref().map(|s| s.status()).unwrap_or_default();
+                let status = params.current_session().map(|s| s.status()).unwrap_or_default();
                 // A stopped loop resumes; a footswitch must not silently replace
                 // the player's layers. Fixed-bar recording can auto-enter Play.
                 let next = match status.command {
+                    _ if status.armed => Cmd::Stop, // cancel before the downbeat
                     Cmd::Stop if status.layers > 0 => Cmd::Play,
                     Cmd::Play if !status.can_overdub() => Cmd::Stop,
                     other => looper_cycle(other),

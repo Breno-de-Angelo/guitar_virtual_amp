@@ -361,6 +361,7 @@ impl PedalboardPage {
                     if let PedalDescription::Looper(p) = &mut copy.description {
                         // Copy the controls, not an active writer or an old punch.
                         p.session = None;
+                        p.take_session = None;
                         p.set_transport(crate::shared::pedals::LooperCommand::Idle);
                         p.edit = (0, false);
                     }

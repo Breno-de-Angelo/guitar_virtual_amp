@@ -111,9 +111,17 @@ impl View {
     }
 }
 
+#[derive(Clone, Copy)]
+struct Punch {
+    timing: (u32, f32, u32),
+    bars: u8,
+    frames: usize,
+}
+
 #[derive(Default)]
 struct Engine {
     view: View,
+    pending: Option<Punch>,
     phase: usize,
     last_transport: Option<(Cmd, u64)>,
     last_edit: u64,
@@ -171,6 +179,17 @@ impl Engine {
         self.phase = self.view.first_phase();
     }
 
+    fn begin_take(&mut self, punch: Punch) {
+        self.reset_audio();
+        self.view.status.armed = false;
+        let s = &mut self.view.status;
+        (s.sample_rate, s.bpm, s.beats_per_bar) = punch.timing;
+        s.target_samples = punch.frames;
+        s.bars = punch.bars;
+        s.command = Cmd::Record;
+        s.issue = None;
+    }
+
     fn transport(
         &mut self,
         next: Cmd,
@@ -185,13 +204,27 @@ impl Engine {
             if target > capacity {
                 return Err(LooperIssue::Capacity);
             }
-            self.reset_audio();
-            let s = &mut self.view.status;
-            (s.sample_rate, s.bpm, s.beats_per_bar) = p.timing;
-            s.target_samples = target;
-            s.bars = p.bars;
-            s.command = Cmd::Record;
+            let punch = Punch {
+                timing: p.timing,
+                bars: p.bars,
+                frames: target,
+            };
+            if p.bars != 0 && p.next_bar {
+                // Do not consume pre-roll or erase an existing bank just to arm.
+                self.pending = Some(punch);
+                self.view.status.armed = true;
+            } else {
+                self.pending = None;
+                self.begin_take(punch);
+            }
             return Ok(());
+        }
+        if self.pending.take().is_some() {
+            self.view.status.armed = false;
+            // Stop while armed is Cancel: leave the previous transport alone.
+            if next == Cmd::Stop {
+                return Ok(());
+            }
         }
         if next == Cmd::Clear {
             self.reset_audio();
@@ -286,7 +319,13 @@ impl Engine {
         let new_edit = p.edit.0 > self.last_edit;
         let levels = std::array::from_fn(|i| {
             let x = p.levels[i];
-            if p.muted[i] { 0.0 } else if x.is_finite() { x.clamp(0.0, 2.0) } else { 1.0 }
+            if p.muted[i] {
+                0.0
+            } else if x.is_finite() {
+                x.clamp(0.0, 2.0)
+            } else {
+                1.0
+            }
         });
         let s = &self.view.status;
         if !new_transport
@@ -312,7 +351,12 @@ impl Engine {
         }
         if new_transport {
             self.last_transport = Some(transport);
-            let result = self.transport(p.command, p, store.capacity);
+            let capacity = if p.next_bar && p.bars > 0 {
+                p.session.as_ref().map_or(store.capacity, |s| s.0.capacity)
+            } else {
+                store.capacity
+            };
+            let result = self.transport(p.command, p, capacity);
             self.view.status.issue = result.err();
         }
         if new_edit {
@@ -377,8 +421,17 @@ impl Looper {
     pub(super) fn new(mut params: LooperParams, live: bool) -> Self {
         if !live {
             params.session = None;
+            params.take_session = None;
+            params.next_bar = false; // an isolated/offline chain has no metronome
         }
-        let session = params.session.clone();
+        let session = if live {
+            params
+                .current_session()
+                .or(params.session.as_ref())
+                .cloned()
+        } else {
+            None
+        };
         let mut this = Self {
             params,
             session,
@@ -390,8 +443,12 @@ impl Looper {
     }
 
     fn configure(&mut self) {
-        if !self.live && self.params.command == Cmd::Record
-            && self.engine.as_ref().is_none_or(|e| e.last_transport != Some((Cmd::Record, self.params.transport_id)))
+        if !self.live
+            && self.params.command == Cmd::Record
+            && self
+                .engine
+                .as_ref()
+                .is_none_or(|e| e.last_transport != Some((Cmd::Record, self.params.transport_id)))
             && let Ok(frames) = recording_target(&self.params)
             && self.session.as_ref().is_none_or(|s| s.0.capacity < frames)
         {
@@ -428,10 +485,60 @@ impl Looper {
 }
 
 impl Drop for Looper {
-    fn drop(&mut self) { self.detach(); }
+    fn drop(&mut self) {
+        self.detach();
+    }
 }
 
 impl Pedal for Looper {
+    fn downbeat(&mut self, beat: crate::backend::pedals::pedal::Downbeat) {
+        let crate::backend::pedals::pedal::Downbeat {
+            rate,
+            bpm,
+            beats,
+            residual,
+        } = beat;
+        self.attach();
+        if self.params.next_bar && self.params.bars > 0 && self.session != self.params.session {
+            // New storage was prepared off-thread for a longer replacement.
+            // Keep the previous writer (and audio) right up to this sample;
+            // only transfer to the larger bank if the punch is accepted.
+            if let (Some(engine), Some(old)) = (&mut self.engine, &self.session)
+                && engine
+                    .pending
+                    .is_some_and(|p| p.timing == (rate, bpm, beats))
+            {
+                old.0.begin_edit();
+                engine.pending = None;
+                engine.view.status.armed = false;
+                old.0.finish_edit(&engine.view);
+                self.detach();
+                self.session = self.params.session.clone();
+                self.attach();
+            }
+        }
+        let (Some(engine), Some(session)) = (&mut self.engine, &self.session) else {
+            return;
+        };
+        let Some(mut punch) = engine.pending.take() else {
+            return;
+        };
+        let store = &session.0;
+        store.begin_edit();
+        if (rate, bpm, beats) == punch.timing {
+            let exact =
+                f64::from(rate) * 60.0 * f64::from(beats) * f64::from(punch.bars) / f64::from(bpm);
+            punch.frames = (exact + residual).round().clamp(1.0, store.capacity as f64) as usize;
+            engine.begin_take(punch);
+        } else {
+            // Prepared storage and displayed bar count referred to another clock.
+            // Never silently start a clipped or differently timed replacement.
+            engine.view.status.armed = false;
+            engine.view.status.issue = Some(LooperIssue::ClockChanged);
+        }
+        store.finish_edit(&engine.view);
+    }
+
     fn apply_effect(&mut self, input: i16) -> i16 {
         if self.engine.is_none() {
             self.attach();
@@ -446,10 +553,21 @@ impl Pedal for Looper {
         // Transport can change only at a description boundary, except for
         // Record automatically sealing during a block. Idle/bypassed banks
         // need no per-frame branch or atomic read at all.
-        if self.engine.is_none() { self.attach(); }
-        let (Some(engine), Some(session)) = (&mut self.engine, &self.session) else { return };
-        if matches!(engine.view.status.command, Cmd::Idle | Cmd::Stop | Cmd::Clear) { return; }
-        for sample in block { *sample = engine.sample(*sample, &session.0); }
+        if self.engine.is_none() {
+            self.attach();
+        }
+        let (Some(engine), Some(session)) = (&mut self.engine, &self.session) else {
+            return;
+        };
+        if matches!(
+            engine.view.status.command,
+            Cmd::Idle | Cmd::Stop | Cmd::Clear
+        ) {
+            return;
+        }
+        for sample in block {
+            *sample = engine.sample(*sample, &session.0);
+        }
     }
 
     fn update_in_place(&mut self, description: &PedalDescription) -> bool {
@@ -457,15 +575,18 @@ impl Pedal for Looper {
             return false;
         };
         // Same discriminant at the same index does not imply the same pedal.
-        if self.live && p.session != self.params.session {
+        let target_session = p.current_session().or(p.session.as_ref());
+        if self.live && target_session != self.session.as_ref() {
             // Arming/growing the bank or swapping two loopers doesn't require
             // a new boxed pedal in the callback. Take the prepared writer.
             self.detach();
-            self.session = p.session.clone();
+            self.session = target_session.cloned();
         }
         self.params = p.clone();
         if !self.live {
             self.params.session = None;
+            self.params.take_session = None;
+            self.params.next_bar = false;
         }
         self.configure();
         true
