@@ -40,6 +40,7 @@ fn reinstalling_a_palette_pedal_clears_its_audio_state() {
         D::HarmonicTremolo(Default::default()),
         D::TapeEcho(Default::default()),
         D::SpringReverb(Default::default()),
+        D::ParametricEq(Default::default()),
     ] {
         let board = vec![PedalInstance::new(pedal)];
         let mut live = PedalChain::from_description(board.clone());
@@ -68,6 +69,7 @@ fn pedal_palette_audio_blocks_and_live_knob_edits_do_not_allocate() {
         D::HarmonicTremolo(Default::default()),
         D::TapeEcho(Default::default()),
         D::SpringReverb(Default::default()),
+        D::ParametricEq(Default::default()),
         // An untouched legacy delay must not be reconstructed either.
         D::Delay(Default::default()),
     ]
@@ -75,13 +77,14 @@ fn pedal_palette_audio_blocks_and_live_knob_edits_do_not_allocate() {
     .into();
     let mut chain = PedalChain::from_description(board.clone());
     let mut edits = Vec::new();
-    for i in 0..5 {
+    for i in 0..6 {
         match &mut board[i].description {
             D::EnvelopeFilter(p) => p.sensitivity = 0.85,
             D::Fuzz(p) => p.bias = -0.7,
             D::HarmonicTremolo(p) => p.crossover_hz = 350.0,
             D::TapeEcho(p) => p.time_ms = 600.0,
             D::SpringReverb(p) => p.drip = 0.97,
+            D::ParametricEq(p) => p.bands[1].gain_db = -7.0,
             _ => unreachable!(),
         }
         edits.push(board.clone());

@@ -110,6 +110,10 @@ fn main() -> Result<(), Box<dyn Error>> {
     std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
 
     use PedalDescription::{EnvelopeFilter, Fuzz, HarmonicTremolo, Reverb, SpringReverb, TapeEcho};
+    let carve = guitar_core::backend::offline::factory_preset("Presence Carve")
+        .and_then(|p| p.pedals.into_iter().next())
+        .ok_or("Presence Carve is missing")?
+        .description;
     let dry = dry_samples();
     let muted = muted_picks(&dry);
     let mix = SpringReverbParams::default().mix;
@@ -129,6 +133,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     };
     for (name, input, pedal) in [
         ("dry", &dry, None),
+        ("presence_carve", &dry, Some(carve)),
         ("fuzz", &dry, Some(Fuzz(Default::default()))),
         (
             "envelope_filter",

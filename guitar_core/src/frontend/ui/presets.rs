@@ -983,7 +983,7 @@ enum PresetGroup {
 const FACTORY_GROUPS: &[(PresetGroup, &[&str])] = &[
     (
         PresetGroup::Clean,
-        &["Clean Jazz", "Pop Clean", "Country Twang", "Acoustic Simulation", "Surf Rock", "Rockabilly Slapback", "Reggae Skank", "Surf Tank"],
+        &["Clean Jazz", "Pop Clean", "Country Twang", "Acoustic Simulation", "Surf Rock", "Rockabilly Slapback", "Reggae Skank", "Surf Tank", "Presence Carve"],
     ),
     (PresetGroup::Funk, &["Funk Wah", "Funk Envelope", "Touch Funk"]),
     (PresetGroup::Crunch, &["Blues Crunch", "Classic Rock Rhythm", "Rock Lead"]),

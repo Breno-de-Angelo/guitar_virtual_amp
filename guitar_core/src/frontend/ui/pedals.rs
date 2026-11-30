@@ -4,6 +4,7 @@
 //! the pedalboard (`frontend::ui::pedalboard`) applies it to the chain.
 
 mod analog;
+mod parametric;
 
 use eframe::egui::{self, Color32, Response, RichText, Sense, Ui, vec2};
 
@@ -213,6 +214,7 @@ fn reset_to_defaults(description: &mut PedalDescription) {
         PedalDescription::Fuzz(p) => *p = Default::default(),
         PedalDescription::HarmonicTremolo(p) => *p = Default::default(),
         PedalDescription::SpringReverb(p) => *p = Default::default(),
+        PedalDescription::ParametricEq(p) => *p = Default::default(),
         PedalDescription::Nam(p) => {
             let d = NamParams::default();
             p.input_gain_db = d.input_gain_db;
@@ -252,6 +254,7 @@ pub fn pedal_controls(
         PedalDescription::Fuzz(p) => analog::fuzz(ui, p, color),
         PedalDescription::HarmonicTremolo(p) => analog::harmonic_tremolo(ui, p, color),
         PedalDescription::SpringReverb(p) => analog::spring_reverb(ui, p, color),
+        PedalDescription::ParametricEq(p) => parametric::controls(ui, p, color),
         PedalDescription::Cabinet(params) => {
             let (updated, cabinet_request) = cabinet_ui(ui, params, color);
             request = cabinet_request;

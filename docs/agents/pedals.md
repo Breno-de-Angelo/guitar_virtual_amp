@@ -1,8 +1,8 @@
-# Five new pedals — `agent/pedals`
+# Six new pedals — `agent/pedals`
 
 ## What a player can do
 
-Open Pedals → Add pedal, or load one of the four new Factory presets. No downloads, captures, external IRs or new dependencies. The cards use the existing family colors, gear labels, bypass, undo and knob reset; the menu descriptions are in English and Brazilian Portuguese.
+Open Pedals → Add pedal, or load one of the five new Factory presets. No downloads, captures, external IRs or new dependencies. The cards use the existing family colors, gear labels, bypass, undo and knob reset; the menu descriptions are in English and Brazilian Portuguese.
 
 | Pedal (family) | How to play it |
 | --- | --- |
@@ -11,8 +11,9 @@ Open Pedals → Add pedal, or load one of the four new Factory presets. No downl
 | Harmonic Tremolo (Modulation) | Bass gets louder while treble gets quieter and vice versa. Rate (0.2–12 Hz), Depth and Split (150–2400 Hz). At zero Depth the bands recombine to the dry sample. |
 | Tape Echo (Delay & Reverb) | Set Time (35–650 ms), Feedback, Wow, Drive and Mix. A moving read head gives slow wow and fast flutter. Each repeat loses treble and the record stage rounds off loud hits. Turning Time glides the head instead of throwing away the recording. Mix at zero is dry but still feeds the tape. |
 | Spring Reverb (Delay & Reverb) | Pick a short muted note and turn up Drip to hear the bright attack before the lower spring return. Decay sets nominal bass ring time; Tone and Mix adjust the splash. |
+| Parametric EQ (Filter & EQ) | Drag either numbered bell to cut or boost a specific frequency. Q narrows or widens it; the line shows the sum of both bands. |
 
-Factory boards: **Surf Tank** (Clean: bright clean Amp → Spring Reverb), **Velvet Fuzz** (High gain: Fuzz → Tape Echo), **Touch Funk** (Funk & wah: Envelope Filter → clean Amp), **Tidal Tremolo** (Ambient & effects: Harmonic Tremolo → Tape Echo). The metronome's existing note-value sync sets Tape Echo time and Harmonic Tremolo rate, clamped to their supported ranges. No existing preset was renamed or overwritten: “Funk Envelope” keeps its legacy LFO sound; choose “Touch Funk” for pick sensitivity.
+Factory boards: **Presence Carve** (Clean: two-band cut/boost), **Surf Tank** (Clean: bright clean Amp → Spring Reverb), **Velvet Fuzz** (High gain: Fuzz → Tape Echo), **Touch Funk** (Funk & wah: Envelope Filter → clean Amp), **Tidal Tremolo** (Ambient & effects: Harmonic Tremolo → Tape Echo). The metronome's existing note-value sync sets Tape Echo time and Harmonic Tremolo rate, clamped to their supported ranges. No existing preset was renamed or overwritten: “Funk Envelope” keeps its legacy LFO sound; choose “Touch Funk” for pick sensitivity.
 
 ## Sound and real-time behavior
 
@@ -114,6 +115,10 @@ For a quick listening comparison, play `$OUT/tank-audition/muted_dry.wav`, `mute
 ```sh
 cargo run --release --locked --offline -p guitar_desktop --example render_pedal_palette -- --out "$OUT/tank-audition-new"
 ```
+
+## Sixth pedal: Parametric EQ
+
+Add Parametric EQ from Filter & EQ, or load **Presence Carve** (320 Hz, −9 dB, Q 4; 2.4 kHz, +5 dB, Q 1). Both bells are initially flat when added manually. Drag the numbered points to move frequency and gain, or choose Band 1/2 then edit Freq, Gain and Q; Values exposes numeric entry. The line is the combined steady-state response, not an input spectrum. Bell coefficients ramp for 10 ms and preserve state on sweeps. Compare with the original fixed three-band EQ via `cargo test --release --locked --offline -p guitar_desktop --test parametric_response -- --nocapture`. Verification is underway; the previous five pedals' measurements remain above.
 
 ## Merge and release notes
 

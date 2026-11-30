@@ -32,6 +32,7 @@ const FACTORY_PRESET_JSON: &[&str] = &[
     include_str!("../../assets/presets/factory/touch_funk.json"),
     include_str!("../../assets/presets/factory/tidal_tremolo.json"),
     include_str!("../../assets/presets/factory/surf_tank.json"),
+    include_str!("../../assets/presets/factory/presence_carve.json"),
 ];
 
 /// Parses every embedded factory preset. Malformed entries are skipped rather

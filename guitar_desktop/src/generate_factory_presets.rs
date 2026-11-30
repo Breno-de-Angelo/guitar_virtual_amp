@@ -17,7 +17,7 @@ use guitar_core::shared::preset::{sanitize_file_stem, save_to_file, Preset};
 fn pedal_palette_matches_the_embedded_factory_pack() {
     let embedded = guitar_core::shared::factory_presets::factory_presets();
     let generated = factory_presets();
-    for name in ["Velvet Fuzz", "Touch Funk", "Tidal Tremolo", "Surf Tank"] {
+    for name in ["Velvet Fuzz", "Touch Funk", "Tidal Tremolo", "Surf Tank", "Presence Carve"] {
         let source = generated.iter().find(|p| p.name == name).expect("generator recipe");
         assert_eq!(embedded.iter().find(|p| p.name == name), Some(source), "{name}");
     }
@@ -508,6 +508,15 @@ fn factory_presets() -> Vec<Preset> {
                 PedalDescription::EnvelopeFilter(EnvelopeFilterParams { sensitivity: 0.82, base_hz: 230.0, resonance: 2.2, release_ms: 95.0, mix: 0.76 }),
                 PedalDescription::Amp(AmpParams { gain: 1.2, mid: 1.5, treble: 0.5, ..Default::default() }),
             ],
+        ),
+        preset(
+            "Presence Carve", &["clean", "eq"], None, None,
+            vec![PedalDescription::ParametricEq(guitar_core::shared::pedals::ParametricEqParams {
+                bands: [
+                    guitar_core::shared::pedals::EqBandParams { frequency_hz: 320.0, gain_db: -9.0, q: 4.0 },
+                    guitar_core::shared::pedals::EqBandParams { frequency_hz: 2400.0, gain_db: 5.0, q: 1.0 },
+                ],
+            })],
         ),
         preset(
             "Surf Tank", &["surf", "spring-reverb"], None, None,

@@ -174,6 +174,7 @@ impl PedalChain {
             PedalDescription::Fuzz(params) => Box::new(Fuzz::new(params)),
             PedalDescription::HarmonicTremolo(params) => Box::new(HarmonicTremolo::new(params)),
             PedalDescription::SpringReverb(params) => Box::new(super::spring_reverb::SpringReverb::new(params)),
+            PedalDescription::ParametricEq(p) => Box::new(super::parametric_eq::ParametricEq::new(p)),
         }
     }
 

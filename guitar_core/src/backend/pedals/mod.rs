@@ -23,3 +23,4 @@ mod tape_echo;
 mod fuzz;
 mod harmonic_tremolo;
 mod spring_reverb;
+mod parametric_eq;

@@ -3,6 +3,8 @@ use strum_macros::EnumIter;
 
 use crate::shared::i18n::tr;
 
+mod parametric;
+pub use parametric::{EqBandParams, ParametricEqParams};
 mod analog;
 pub use analog::{EnvelopeFilterParams, FuzzParams, HarmonicTremoloParams, SpringReverbParams, TapeEchoParams};
 
@@ -31,6 +33,7 @@ pub enum PedalDescription {
     Fuzz(FuzzParams),
     HarmonicTremolo(HarmonicTremoloParams),
     SpringReverb(SpringReverbParams),
+    ParametricEq(ParametricEqParams),
 }
 
 /// One entry in a pedal chain: a [`PedalDescription`] plus whether it's
@@ -94,6 +97,7 @@ impl PedalDescription {
             PedalDescription::Fuzz(_) => "Fuzz",
             PedalDescription::HarmonicTremolo(_) => "Harmonic Tremolo",
             PedalDescription::SpringReverb(_) => "Spring Reverb",
+            PedalDescription::ParametricEq(_) => "Parametric EQ",
         }
     }
 
@@ -116,7 +120,7 @@ impl PedalDescription {
             PedalDescription::Octaver(_) | PedalDescription::PitchShift(_) => PedalCategory::Pitch,
             PedalDescription::Delay(_) | PedalDescription::Reverb(_) => PedalCategory::Time,
             PedalDescription::Looper(_) => PedalCategory::Utility,
-            PedalDescription::EnvelopeFilter(_) => PedalCategory::Filter,
+            PedalDescription::EnvelopeFilter(_) | PedalDescription::ParametricEq(_) => PedalCategory::Filter,
             PedalDescription::TapeEcho(_) | PedalDescription::SpringReverb(_) => PedalCategory::Time,
             PedalDescription::Fuzz(_) => PedalCategory::Drive,
             PedalDescription::HarmonicTremolo(_) => PedalCategory::Modulation,
@@ -160,6 +164,7 @@ impl PedalDescription {
                 "Encorpa o som com uma cópia desafinada",
             ),
             PedalDescription::Eq(_) => tr("Three-band equalizer", "Equalizador de três bandas"),
+            PedalDescription::ParametricEq(_) => tr("Cut a resonance or boost presence with two sweepable bells", "Corte uma ressonância ou realce a presença com duas bandas ajustáveis"),
             PedalDescription::Phaser(_) => tr(
                 "Swirling notches from all-pass filters",
                 "Ondulação de filtros passa-tudo",

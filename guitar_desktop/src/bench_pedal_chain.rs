@@ -8,7 +8,7 @@
 //! With no arguments, measure empty, Amp and a fixed legacy 17-pedal chain
 //! at 128 frames. Set `NAM_MODEL=/path/to/capture.nam` to also time cached
 //! rebuilds, NAM alone and the legacy chain with NAM. `--palette` instead
-//! measures empty, five individual default pedals and their chain at 64 and
+//! measures empty, six individual default pedals and their chain at 64 and
 //! 128 frames, plus the original room Reverb as a reference. These are benchmark block sizes, not device defaults.
 //!
 //! Each case starts with a fresh mono chain. Feed a repeating i16 square wave
@@ -90,6 +90,7 @@ fn bench_palette() {
         PedalDescription::HarmonicTremolo(HarmonicTremoloParams::default()),
         PedalDescription::TapeEcho(TapeEchoParams::default()),
         PedalDescription::SpringReverb(Default::default()),
+        PedalDescription::ParametricEq(Default::default()),
     ]
     .map(PedalInstance::new);
     for frames in [64, 128] {
@@ -97,7 +98,7 @@ fn bench_palette() {
         for pedal in &pedals {
             bench(pedal.description.name(), vec![pedal.clone()], frames);
         }
-        bench("palette chain (5 pedals)", pedals.to_vec(), frames);
+        bench("palette chain (6 pedals)", pedals.to_vec(), frames);
         bench(
             "Room Reverb (reference)",
             vec![PedalDescription::Reverb(Default::default()).into()],
