@@ -390,7 +390,7 @@ impl Onboarding {
                             && io.chain.iter().any(|p| matches!(p.description, PedalDescription::Looper(_)));
                         let protected = has_loop || io.recording;
                         if protected && matches!(self.step, Step::Devices | Step::Buffer | Step::Tone) {
-                            ui.colored_label(palette.warn, tr("Your recording or Looper is protected. Finish recording and remove the Looper before changing streams or replacing the chain.", "Sua gravação ou Looper está protegido. Conclua a gravação e remova o Looper antes de trocar dispositivos ou substituir a cadeia."));
+                            ui.colored_label(palette.warn, tr("Your recording or Looper is protected. Restarting the output or replacing the board can erase a live loop; you can skip this check.", "Sua gravação ou Looper está protegido. Reiniciar a saída ou substituir a pedaleira pode apagar um loop ativo; você pode pular este teste."));
                         }
                         match self.step {
                             Step::Devices => self.devices_ui(ui, &mut io, protected, &mut out),

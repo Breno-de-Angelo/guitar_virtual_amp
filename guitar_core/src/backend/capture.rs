@@ -62,6 +62,8 @@
 //!   allocation) and safe to read from any thread.
 
 mod output_probe;
+mod stream_issues;
+pub(crate) use stream_issues::StreamIssues;
 pub use output_probe::OutputTelemetrySnapshot;
 use output_probe::{OutputProbe, TestTone};
 
@@ -402,6 +404,7 @@ fn build_typed_input_stream<T>(
     config: cpal::StreamConfig,
     channels: u16,
     input_tx: Sender<i16>,
+    report: impl FnMut(cpal::Error) + Send + 'static,
 ) -> Result<cpal::Stream, cpal::Error>
 where
     T: cpal::SizedSample + Send + 'static,
@@ -419,7 +422,7 @@ where
                 }
             }
         },
-        |err| eprintln!("Erro no input stream: {}", err),
+        report,
         None,
     )
 }
@@ -433,21 +436,22 @@ fn build_converted_input_stream(
     format: cpal::SampleFormat,
     channels: u16,
     input_tx: Sender<i16>,
+    report: impl FnMut(cpal::Error) + Send + 'static,
 ) -> Result<cpal::Stream, Box<dyn std::error::Error>> {
     use cpal::SampleFormat as F;
     let stream = match format {
-        F::I8 => build_typed_input_stream::<i8>(device, config, channels, input_tx)?,
-        F::I16 => build_typed_input_stream::<i16>(device, config, channels, input_tx)?,
-        F::I24 => build_typed_input_stream::<cpal::I24>(device, config, channels, input_tx)?,
-        F::I32 => build_typed_input_stream::<i32>(device, config, channels, input_tx)?,
-        F::I64 => build_typed_input_stream::<i64>(device, config, channels, input_tx)?,
-        F::U8 => build_typed_input_stream::<u8>(device, config, channels, input_tx)?,
-        F::U16 => build_typed_input_stream::<u16>(device, config, channels, input_tx)?,
-        F::U24 => build_typed_input_stream::<cpal::U24>(device, config, channels, input_tx)?,
-        F::U32 => build_typed_input_stream::<u32>(device, config, channels, input_tx)?,
-        F::U64 => build_typed_input_stream::<u64>(device, config, channels, input_tx)?,
-        F::F32 => build_typed_input_stream::<f32>(device, config, channels, input_tx)?,
-        F::F64 => build_typed_input_stream::<f64>(device, config, channels, input_tx)?,
+        F::I8 => build_typed_input_stream::<i8>(device, config, channels, input_tx, report)?,
+        F::I16 => build_typed_input_stream::<i16>(device, config, channels, input_tx, report)?,
+        F::I24 => build_typed_input_stream::<cpal::I24>(device, config, channels, input_tx, report)?,
+        F::I32 => build_typed_input_stream::<i32>(device, config, channels, input_tx, report)?,
+        F::I64 => build_typed_input_stream::<i64>(device, config, channels, input_tx, report)?,
+        F::U8 => build_typed_input_stream::<u8>(device, config, channels, input_tx, report)?,
+        F::U16 => build_typed_input_stream::<u16>(device, config, channels, input_tx, report)?,
+        F::U24 => build_typed_input_stream::<cpal::U24>(device, config, channels, input_tx, report)?,
+        F::U32 => build_typed_input_stream::<u32>(device, config, channels, input_tx, report)?,
+        F::U64 => build_typed_input_stream::<u64>(device, config, channels, input_tx, report)?,
+        F::F32 => build_typed_input_stream::<f32>(device, config, channels, input_tx, report)?,
+        F::F64 => build_typed_input_stream::<f64>(device, config, channels, input_tx, report)?,
         other => {
             return Err(crate::trf!("Unsupported input sample format: {other:?}", "Formato de amostra de entrada não suportado: {other:?}").into());
         }
@@ -496,7 +500,7 @@ pub struct OutputStream {
     pub(crate) nominal_period_secs: f32,
     probe: Arc<OutputProbe>,
     // Move (don't format/log) a pending non-xrun diagnostic to the UI.
-    errors: Arc<crossbeam::queue::ArrayQueue<cpal::Error>>,
+    errors: Arc<StreamIssues>,
 }
 
 // Keep CPAL's usual stream operations (play, pause, etc.) available without
@@ -519,8 +523,10 @@ impl OutputStream {
         self.probe.snapshot()
     }
 
+    pub(crate) fn available(&self) -> bool { self.errors.available() }
+
     pub(crate) fn take_error(&self) -> Option<cpal::Error> {
-        self.errors.pop()
+        self.errors.take()
     }
 }
 
@@ -697,6 +703,7 @@ pub fn start_audio_processing_with_devices(
             other,
             input_channels,
             input_tx_clone,
+            |err| eprintln!("Erro no input stream: {err}"),
         )?,
     };
 
@@ -774,7 +781,7 @@ fn build_output_stream(
     let probe = Arc::new(OutputProbe::new(rate));
     let callback_probe = probe.clone();
     let error_probe = probe.clone();
-    let errors = Arc::new(crossbeam::queue::ArrayQueue::new(1));
+    let errors = Arc::new(StreamIssues::default());
     let callback_errors = errors.clone();
     let on_error = move |err: cpal::Error| {
         // The error callback may itself be realtime. Keep the first unread
@@ -782,7 +789,7 @@ fn build_output_stream(
         let xrun = matches!(err.kind(), cpal::ErrorKind::Xrun);
         error_probe.record_stream_error(xrun);
         if !xrun {
-            let _ = callback_errors.push(err);
+            callback_errors.report(err);
         }
     };
     let mut tone = TestTone::new(rate);
@@ -938,7 +945,8 @@ pub fn switch_input_device(
     buffer_frames: u32,
     input_tx: Sender<i16>,
 ) -> Result<cpal::Stream, String> {
-    open_input_with_period(device_name, buffer_frames, input_tx).map(|(stream, _)| stream)
+    open_input_with_period(device_name, buffer_frames, input_tx, |err| eprintln!("Erro no input stream: {err}"))
+        .map(|(stream, _)| stream)
 }
 
 /// Reconnect/startup needs the input side's buffer estimate too: the two
@@ -947,6 +955,7 @@ pub(crate) fn open_input_with_period(
     device_name: &str,
     buffer_frames: u32,
     input_tx: Sender<i16>,
+    report: impl FnMut(cpal::Error) + Send + 'static,
 ) -> Result<(cpal::Stream, f32), String> {
     let host = cpal::default_host();
     let device = match default_device_named(host.default_input_device(), device_name) {
@@ -973,7 +982,7 @@ pub(crate) fn open_input_with_period(
                         }
                     }
                 },
-                |err| eprintln!("Erro no input stream (I16): {}", err),
+                report,
                 None,
             )
             .map_err(|e| e.to_string())?,
@@ -988,11 +997,11 @@ pub(crate) fn open_input_with_period(
                         }
                     }
                 },
-                |err| eprintln!("Erro no input stream (F32): {}", err),
+                report,
                 None,
             )
             .map_err(|e| e.to_string())?,
-        other => build_converted_input_stream(&device, stream_config, other, channels, input_tx)
+        other => build_converted_input_stream(&device, stream_config, other, channels, input_tx, report)
             .map_err(|e| e.to_string())?,
     };
 

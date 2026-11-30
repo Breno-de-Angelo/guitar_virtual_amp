@@ -2,7 +2,7 @@
 //! background threads so the UI never blocks on device negotiation.
 //! Results come back through one-shot channels polled every frame.
 
-use std::sync::atomic::Ordering;
+use std::sync::{Arc, atomic::Ordering};
 
 use cpal::traits::HostTrait;
 use crossbeam::channel::{Receiver, Sender, bounded};
@@ -10,7 +10,7 @@ use eframe::egui::{self, RichText, Ui};
 
 use crate::backend::capture::{
     AudioSetup, INPUT_BACKLOG_SAMPLES, OutputShared, OutputStream, OutputTelemetrySnapshot,
-    open_input_with_period, switch_input_device, switch_output_device,
+    StreamIssues, open_input_with_period, switch_output_device,
 };
 use crate::frontend::style::{self, Palette};
 use crate::shared::i18n::tr;
@@ -220,6 +220,7 @@ pub struct DeviceManager {
     pub available_outputs: Vec<String>,
     pub selected_output: String,
     input_stream: Option<cpal::Stream>,
+    input_issues: Arc<StreamIssues>,
     output_stream: Option<OutputStream>,
     input_tx: Sender<i16>,
     shared: OutputShared,
@@ -259,6 +260,7 @@ impl DeviceManager {
             available_outputs: Vec::new(),
             selected_output,
             input_stream: setup.input_stream.take(),
+            input_issues: Arc::default(),
             output_stream: setup.output_stream.take(),
             input_tx: setup.input_tx.clone(),
             shared: setup.output_shared(),
@@ -310,13 +312,13 @@ impl DeviceManager {
     }
 
     pub fn audio_running(&self) -> bool {
-        self.input_stream.is_some() && self.output_stream.is_some()
+        self.status().is_running()
     }
 
     /// Queue one speaker check on the current output only. False when no
     /// output is installed; no request is saved for a later device.
     pub fn request_test_tone(&self) -> bool {
-        let Some(output) = &self.output_stream else { return false };
+        let Some(output) = self.output_stream.as_ref().filter(|s| s.available()) else { return false };
         output.request_test_tone();
         true
     }
@@ -330,7 +332,11 @@ impl DeviceManager {
     /// What the streams are doing. The top bar shows `short_label()` in
     /// place of the latency and DSP load when it isn't `Running`.
     pub fn status(&self) -> AudioStatus {
-        AudioStatus::from_streams(self.input_stream.is_some(), self.output_stream.is_some(), self.busy())
+        AudioStatus::from_streams(
+            self.input_stream.is_some() && self.input_issues.available(),
+            self.output_stream.as_ref().is_some_and(OutputStream::available),
+            self.busy(),
+        )
     }
 
     pub fn busy(&self) -> bool {
@@ -400,6 +406,9 @@ impl DeviceManager {
                 Err(e) => self.error = Some(e),
             }
         }
+        if !self.busy() && let Some(e) = self.input_issues.take() {
+            self.error = Some(trf!("Input device: {e}", "Dispositivo de entrada: {e}"));
+        }
         if let Some(e) = self.output_stream.as_ref().and_then(OutputStream::take_error) {
             self.error = Some(trf!("Output device: {e}", "Dispositivo de saída: {e}"));
         }
@@ -423,14 +432,21 @@ impl DeviceManager {
         }
     }
 
+    fn new_input_issues(&mut self) -> Arc<StreamIssues> {
+        self.input_issues = Arc::default();
+        self.input_issues.clone()
+    }
+
     fn spawn_input(&mut self) {
+        let issues = self.new_input_issues();
         self.joined_buffer_estimate = None;
         let old = self.input_stream.take();
         let (tx, rx) = bounded(1);
         let (name, frames, input_tx) = (self.selected_input.clone(), self.buffer_frames, self.input_tx.clone());
         std::thread::spawn(move || {
             drop(old);
-            let _ = tx.send(switch_input_device(&name, frames, input_tx));
+            let result = open_input_with_period(&name, frames, input_tx, move |e| issues.report(e));
+            let _ = tx.send(result.map(|(stream, _)| stream));
         });
         self.switching_input = Some(rx);
     }
@@ -446,6 +462,13 @@ impl DeviceManager {
             let _ = tx.send(switch_output_device(&name, frames, shared, chain));
         });
         self.switching_output = Some(rx);
+    }
+
+    /// Reconnect just the guitar input, without rebuilding an output that owns a loop.
+    pub(super) fn retry_input_only(&mut self) {
+        if self.busy() { return; }
+        self.manual_revision = self.manual_revision.wrapping_add(1);
+        self.spawn_input();
     }
 
     pub fn switch_input(&mut self, name: String, settings: &mut AppSettings) {
@@ -503,6 +526,7 @@ impl DeviceManager {
     fn rebuild_both(&mut self, frames: u32, chain: &[PedalInstance], refresh: bool) {
         // Some hosts join their callback thread in Drop. Move both handles to the worker.
         let old = (self.input_stream.take(), self.output_stream.take());
+        let issues = self.new_input_issues();
         let (tx, rx) = bounded(1);
         let (mut input, mut output) = (self.selected_input.clone(), self.selected_output.clone());
         let (input_tx, shared, chain) = (self.input_tx.clone(), self.shared.clone(), chain.to_vec());
@@ -513,7 +537,7 @@ impl DeviceManager {
                 input.clone_from(&i.1);
                 output.clone_from(&o.1);
             }
-            let input = open_input_with_period(&input, frames, input_tx);
+            let input = open_input_with_period(&input, frames, input_tx, move |e| issues.report(e));
             let output = switch_output_device(&output, frames, shared, chain);
             let buffer_estimate = input.as_ref().ok().zip(output.as_ref().ok())
                 .map(|((_, input_period), output)| (frames, input_period + output.nominal_period_secs));
@@ -742,6 +766,24 @@ mod tests {
         devices.remember_buffer(128, 0.002, &mut settings);
         assert_eq!(devices.configured_latency_secs, 0.008);
         assert_eq!(settings.buffer_frames, Some(128));
+    }
+
+    #[test]
+    fn onboarding_live_input_fault_reaches_ui_and_old_stream_cannot_report_into_its_replacement() {
+        let (audio, _rx) = bounded(16);
+        let mut setup = AudioSetup::without_audio(audio);
+        let mut devices = DeviceManager::new(&mut setup, &AppSettings::default());
+        devices.initial_menus = None; // isolate the error queues from host discovery
+        let first = devices.new_input_issues();
+        let replacement = devices.new_input_issues();
+        devices.error = None;
+        first.report(cpal::Error::new(cpal::ErrorKind::DeviceNotAvailable));
+        devices.poll();
+        assert!(devices.error.is_none() && devices.input_issues.available());
+        replacement.report(cpal::Error::with_message(cpal::ErrorKind::StreamInvalidated, "reconnect the fixture"));
+        devices.poll();
+        assert!(!devices.input_issues.available());
+        assert!(devices.error.as_deref().is_some_and(|e| e.contains("Input device") && e.contains("reconnect the fixture")));
     }
 
     #[test]

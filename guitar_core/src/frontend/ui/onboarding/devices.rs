@@ -112,7 +112,7 @@ impl Onboarding {
             };
             let heading = ui.label(RichText::new(label).strong());
             let mut picked = None;
-            ui.add_enabled_ui(!protected && !busy, |ui| {
+            ui.add_enabled_ui(!busy && (!protected || (input && !io.recording)), |ui| {
                 egui::ComboBox::from_id_salt(("setup_device", input))
                     .width(ui.available_width().min(320.0))
                     .selected_text(&selected)
@@ -151,6 +151,16 @@ impl Onboarding {
         } else {
             choose(ui, true);
             choose(ui, false);
+        }
+        if self.view == View::Live && !busy && protected && !io.recording && status == AudioStatus::NoInput {
+            ui.horizontal_wrapped(|ui| {
+                if ui.button(tr("Retry input only", "Tentar só a entrada")).clicked() {
+                    io.devices.retry_input_only();
+                }
+                if ui.button(tr("Refresh inputs", "Atualizar entradas")).clicked() {
+                    io.devices.refresh(true);
+                }
+            });
         }
         if self.view != View::Example && !protected && !busy {
             if !status.is_running() || io.devices.error.is_some() {
