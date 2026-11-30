@@ -1,0 +1,252 @@
+//! The `technique` filter: an original bend study, played through the app's
+//! offline output. Both frets are struck; only the first reaches its target.
+
+use std::f64::consts::TAU;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use crossbeam::channel::bounded;
+use eframe::egui;
+use egui_kittest::{
+    Harness,
+    kittest::{NodeT, Queryable},
+};
+use guitar_core::backend::capture::{AudioSetup, OfflineOutput};
+use guitar_core::frontend::gui::{AudioApp, Page, VISUALIZER_CHANNEL_SAMPLES};
+use guitar_core::shared::config::GLOBAL_CONFIG;
+use guitar_core::shared::i18n::{LanguagePref, tr};
+use guitar_core::shared::settings::{AppSettings, ThemePref};
+use guitar_core::shared::tab::export::score_to_gp5;
+use guitar_core::shared::tab::model::{Bend, MasterBar, Score, ScoreTrack, TICKS_PER_QUARTER, TabBeat, TabNote, TrackBar};
+
+use crate::{PHONE, WIDE, language, save};
+
+type App = Harness<'static, AudioApp>;
+const BPM: f64 = 120.0;
+const TUNING: [u8; 6] = [64, 59, 55, 50, 45, 40];
+const STRING: u8 = 2;
+// One 6/4 bar: lead-in, space between the bends, and a long judging tail.
+// Keeping both bends in one bar also keeps them together on a phone.
+const FRETS: [Option<i16>; 6] = [None, Some(10), None, Some(8), None, None];
+const BLOCK: usize = 800; // one 60 Hz UI frame at 48 kHz, below the 4096-sample input queue
+
+fn write_tab(scratch: &Path) -> PathBuf {
+    let beats = FRETS
+        .iter()
+        .enumerate()
+        .map(|(i, fret)| TabBeat {
+            start: i as i64 * TICKS_PER_QUARTER,
+            duration: TICKS_PER_QUARTER,
+            value: 4,
+            notes: fret
+                .map(|fret| TabNote {
+                    string: STRING,
+                    fret,
+                    velocity: 96,
+                    bend: Some(Bend { points: vec![(0, 0), (2, 0), (5, 4), (12, 4)] }),
+                    ..Default::default()
+                })
+                .into_iter()
+                .collect(),
+            ..Default::default()
+        })
+        .collect();
+    let score = Score {
+        title: "Two Bends".into(),
+        artist: "Guitar Virtual Amp".into(),
+        initial_tempo: BPM,
+        bars: vec![MasterBar { numerator: 6, denominator: 4, tempo_changes: vec![(0, BPM)], ..Default::default() }],
+        tracks: vec![ScoreTrack {
+            name: "Guitar".into(),
+            tuning: TUNING.to_vec(),
+            program: 27,
+            volume: 96,
+            bars: vec![TrackBar { voices: vec![beats] }],
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let path = scratch.join("Two Bends.gp5");
+    std::fs::write(&path, score_to_gp5(&score).expect("encode original bend study")).expect("write bend study");
+    path
+}
+
+/// The app otherwise searches system folders and Downloads and shows a
+/// different card depending on what it finds. Supply a one-region silent
+/// SF2; practice mutes this track anyway. The guitar comes from `guitar_di`.
+fn write_soundfont(scratch: &Path) -> PathBuf {
+    fn chunk(id: &[u8; 4], data: &[u8]) -> Vec<u8> {
+        [id.as_slice(), &(data.len() as u32).to_le_bytes(), data].concat()
+    }
+    fn list(id: &[u8; 4], kind: &[u8; 4], chunks: &[Vec<u8>]) -> Vec<u8> {
+        chunk(id, &[kind.as_slice(), &chunks.concat()].concat())
+    }
+    fn record<const N: usize>(name: &[u8]) -> [u8; N] {
+        let mut bytes = [0; N];
+        bytes[..name.len()].copy_from_slice(name);
+        bytes
+    }
+    let info = list(b"LIST", b"INFO", &[chunk(b"ifil", &[2, 0, 1, 0]), chunk(b"isng", b"EMU8000\0"), chunk(b"INAM", b"Practice\0\0")]);
+    // 64 sample frames followed by the SF2 guard samples.
+    let samples = list(b"LIST", b"sdta", &[chunk(b"smpl", &[0; 2 * (64 + 46)])]);
+    let mut preset = record::<38>(b"Clean guitar");
+    preset[20] = 27; // GM program, bank 0
+    let mut end_preset = record::<38>(b"EOP");
+    end_preset[24] = 1; // one preset zone
+    let mut end_inst = record::<22>(b"EOI");
+    end_inst[20] = 1; // one instrument zone
+    let mut sample = record::<46>(b"Silence");
+    sample[24] = 64; // end, loop start/end (in sample frames)
+    sample[28] = 8;
+    sample[32] = 56;
+    sample[36..40].copy_from_slice(&48_000u32.to_le_bytes());
+    sample[40] = 60; // root key
+    sample[44] = 1; // mono
+    let bag = [0, 0, 0, 0, 1, 0, 0, 0]; // one generator + terminal zone
+    let params = list(
+        b"LIST",
+        b"pdta",
+        &[
+            chunk(b"phdr", &[preset, end_preset].concat()),
+            chunk(b"pbag", &bag),
+            chunk(b"pmod", &[0; 10]),
+            chunk(b"pgen", &[41, 0, 0, 0, 0, 0, 0, 0]), // instrument 0
+            chunk(b"inst", &[record(b"Guitar"), end_inst].concat()),
+            chunk(b"ibag", &bag),
+            chunk(b"imod", &[0; 10]),
+            chunk(b"igen", &[53, 0, 0, 0, 0, 0, 0, 0]), // sample 0
+            chunk(b"shdr", &[sample, record(b"EOS")].concat()),
+        ],
+    );
+    let path = scratch.join("Practice.sf2");
+    std::fs::write(&path, list(b"RIFF", b"sfbk", &[info, samples, params])).expect("write scratch SoundFont");
+    path
+}
+
+/// Deterministic dry guitar: a picked fundamental and two partials, with a
+/// continuous oscillator phase through the glide. Both notes start in tune.
+fn guitar_di(rate: f64) -> Vec<i16> {
+    let beat = (60.0 / BPM * rate).round() as usize;
+    let mut di = vec![0; FRETS.len() * beat];
+    for (i, fret) in FRETS.into_iter().enumerate() {
+        let Some(fret) = fret else { continue };
+        let root = f64::from(TUNING[usize::from(STRING - 1)]) + f64::from(fret);
+        let mut phase: f64 = 0.0;
+        for (j, sample) in di[i * beat..(i + 1) * beat].iter_mut().enumerate() {
+            let position = 12.0 * j as f64 / beat as f64;
+            let bend = if i == 1 { 2.0 * ((position - 2.0) / 3.0).clamp(0.0, 1.0) } else { 0.0 };
+            let hz = 440.0 * 2.0f64.powf((root + bend - 69.0) / 12.0);
+            let t = j as f64 / rate;
+            let release = ((beat - j) as f64 / (0.015 * rate)).min(1.0);
+            let envelope = (t / 0.005).min(1.0) * (-1.5 * t).exp() * release;
+            *sample = ((0.42 * phase.sin() + 0.15 * (2.0 * phase).sin() + 0.07 * (3.0 * phase).sin()) * envelope * 32767.0) as i16;
+            phase += TAU * hz / rate;
+        }
+    }
+    di.truncate(di.len() - beat / 2); // freeze in the final rest, before the transport stops
+    di
+}
+
+fn click(app: &mut App, label: &str) {
+    // The phone's transport and practice card share a scroll area. Move
+    // the actual button into view before delivering pointer events.
+    app.get_by_label(label).scroll_to_me();
+    app.run_steps(3);
+    app.get_by_label(label).click();
+    app.run_steps(3);
+}
+
+/// Inspect the text the renderer is about to draw, not just accessibility
+/// nodes: a node can exist even when clipped out of the controls scroller.
+fn visible_text(app: &App) -> impl Iterator<Item = (&str, egui::Color32)> {
+    let screen = app.ctx.screen_rect();
+    app.output().shapes.iter().filter_map(move |shape| {
+        let egui::Shape::Text(text) = &shape.shape else { return None };
+        let visible = screen.intersect(shape.clip_rect).contains_rect(text.visual_bounding_rect());
+        (visible && !text.galley.elided).then(|| (text.galley.text(), text.fallback_color))
+    })
+}
+
+fn shot(dir: &Path, name: &str, size: egui::Vec2, settings: AppSettings, di: &[i16]) {
+    let (tx, rx) = bounded(VISUALIZER_CHANNEL_SAMPLES);
+    let mut setup = AudioSetup::without_audio(tx);
+    setup.configured_latency_secs = 0.0; // no device buffers between the sample and its score time
+    let input = setup.input_tx.clone();
+    let player = setup.song_player.clone();
+    let mut output = OfflineOutput::new(&setup, Vec::new());
+    let rate = GLOBAL_CONFIG.sample_rate;
+    let mut app = Harness::builder().with_size(size).with_step_dt(BLOCK as f32 / rate).wgpu().build_eframe(move |_| {
+        let mut app = AudioApp::new(rx, setup, settings);
+        app.clear_device_error();
+        app.set_page(Page::Tabs);
+        app
+    });
+    let practice = tr("🎯 Practice", "🎯 Prática");
+    let check = tr("Check techniques", "Avaliar técnicas");
+    let until = Instant::now() + Duration::from_secs(10);
+    while !player.has_synth() || app.query_by_label(practice).is_none() {
+        assert!(Instant::now() < until, "{name}: timed out loading the generated GP5 and SoundFont");
+        std::thread::sleep(Duration::from_millis(10));
+        app.step();
+    }
+    click(&mut app, practice);
+    click(&mut app, check);
+    assert_eq!(app.get_by_label(check).accesskit_node().toggled(), Some(egui::accesskit::Toggled::True), "{name}: checkbox not enabled");
+    click(&mut app, tr("▶ Play", "▶ Tocar"));
+    assert!(player.status().playing(), "{name}: transport didn't start");
+    app.input_mut().events.push(egui::Event::PointerGone);
+    for block in di.chunks(BLOCK) {
+        for &sample in block {
+            input.try_send(sample).expect("offline guitar input must be gap-free");
+        }
+        output.render(block.len()); // advances the song clock and forwards the dry tap
+        app.step(); // drains those exact samples and judges them at that score time
+    }
+    let elapsed = di.len() as f64 / f64::from(rate);
+    assert!((player.status().score_secs() - elapsed).abs() < 1.0 / f64::from(rate), "{name}: score clock did not follow the output");
+
+    // Center the relevant controls, not the header. AccessKit alone can
+    // find a scrolled-out summary, so still check the final painted frame.
+    app.get_by_label(check).scroll_to_me();
+    app.run_steps(3);
+    let prefix = if language() == LanguagePref::Portuguese { "Técnicas: " } else { "Techniques: " };
+    if !visible_text(&app).any(|(s, _)| s.starts_with(prefix)) {
+        app.get_by_label_contains(prefix).scroll_to_me();
+        app.run_steps(3);
+    }
+    let labels: Vec<_> = visible_text(&app).map(|(s, _)| s).collect();
+    let summary = labels.iter().find(|s| s.starts_with(prefix));
+    assert!(
+        summary.is_some_and(|s| s.split(|c: char| !(c.is_ascii_digit() || c == '/')).any(|n| n == "1/2")),
+        "{name}: expected visible {prefix}1/2, got {summary:?}; painted text: {labels:?}"
+    );
+    assert!(labels.contains(&check), "{name}: technique checkbox is clipped");
+    // The tab paints the two `full` arrow labels in score order, using the
+    // note verdict colors. A correct total alone could hide reversed marks.
+    let bends: Vec<_> = visible_text(&app).filter_map(|(s, color)| (s == "full").then_some(color)).collect();
+    assert!(
+        matches!(bends.as_slice(), [hit, miss] if hit.g() > hit.r() && miss.r() > miss.g()),
+        "{name}: expected the first full bend green and the second red; visible colors: {bends:?}"
+    );
+    save(&mut app, dir, name);
+}
+
+pub(super) fn shots(dir: &Path, scratch: &Path) {
+    std::fs::create_dir_all(scratch).expect("create scratch folder for the exercise");
+    let tab = write_tab(scratch);
+    let bank = write_soundfont(scratch);
+    let lang = language();
+    let suffix = if lang == LanguagePref::Portuguese { "pt" } else { "en" };
+    let di = guitar_di(f64::from(GLOBAL_CONFIG.sample_rate));
+    for (layout, size) in [("wide", WIDE), ("phone", PHONE)] {
+        for (mode, theme) in [("dark", ThemePref::Dark), ("light", ThemePref::Light)] {
+            let mut settings = AppSettings::default();
+            settings.ui.theme = theme;
+            settings.ui.language = lang;
+            settings.practice.tolerance_ms = 40.0; // the performance and the score share one clock
+            settings.last_tab = Some(tab.clone());
+            settings.soundfont_path = Some(bank.clone());
+            shot(dir, &format!("technique_{layout}_{mode}_{suffix}"), size, settings, &di);
+        }
+    }
+}
