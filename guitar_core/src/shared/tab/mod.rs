@@ -3,9 +3,11 @@
 
 pub mod chords;
 pub mod export;
+mod gpif_archive;
 pub mod import;
 pub mod library;
 pub mod model;
 pub mod repository;
+pub mod rse;
 pub mod timeline;
 pub mod tone;
