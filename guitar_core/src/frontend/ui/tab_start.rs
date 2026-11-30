@@ -383,8 +383,8 @@ impl TabStartPage {
             empty_note(
                 ui,
                 tr(
-                    "Search a song above and pick a recording: the app makes the tab and keeps it here.",
-                    "Busque uma música acima e escolha uma gravação: o app gera a tab e a guarda aqui.",
+                    "Open an audio file to make a tab. The app keeps your transcriptions here.",
+                    "Abra um arquivo de áudio para gerar uma tab. Suas transcrições ficam aqui.",
                 ),
             );
         }

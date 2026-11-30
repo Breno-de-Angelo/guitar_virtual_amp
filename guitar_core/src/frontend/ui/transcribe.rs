@@ -425,12 +425,14 @@ impl TranscribePanel {
         let button = if narrow { "🔎" } else { tr("🔎 Search YouTube", "🔎 Buscar no YouTube") };
         let reserve = if narrow { 120.0 } else { 240.0 };
         let width = (ui.available_width() - reserve).max(140.0);
-        self.query_row(
-            ui,
-            width,
-            tr("Find a song: artist and name, or a YouTube link", "Buscar música: artista e nome, ou link do YouTube"),
-            button,
-        );
+        let hint = if narrow {
+            if self.ytdlp.is_some() { tr("Song or YouTube link", "Música ou link do YouTube") } else { tr("Search your tabs", "Buscar nas suas tabs") }
+        } else if self.ytdlp.is_some() {
+            tr("Find a song: artist and name, or a YouTube link", "Buscar música: artista e nome, ou link do YouTube")
+        } else {
+            tr("Search your tabs by song or artist", "Busque nas suas tabs por música ou artista")
+        };
+        self.query_row(ui, width, hint, button);
     }
 
     /// Opens the form for a search typed on the page: YouTube, nothing
