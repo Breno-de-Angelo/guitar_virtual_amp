@@ -239,6 +239,9 @@ pub struct BleedCanceller {
     emphasis: f32,
     search: DelaySearch,
     blocks_to_search: usize,
+    /// Age of the latest unambiguous observation of the fitted path. The
+    /// filter may keep predicting through silence, but timing advice may not.
+    verified_blocks_ago: usize,
     candidate: Option<Path>,
     path: Option<Path>,
     base_lag: usize,
@@ -266,6 +269,7 @@ impl BleedCanceller {
             prev_d: 0.0,
             emphasis: (-std::f32::consts::TAU * 180.0 / rate as f32).exp(),
             blocks_to_search: search.window.div_ceil(block),
+            verified_blocks_ago: usize::MAX,
             search,
             candidate: None,
             path: None,
@@ -275,9 +279,13 @@ impl BleedCanceller {
         }
     }
 
-    /// Whether two independent playback probes agreed on a speaker-to-mic path.
-    pub(crate) fn has_path(&self) -> bool {
-        self.path.is_some()
+    /// The dominant playback-to-mic lag, not the FIR's start (which leaves
+    /// space for earlier reflections). Allow a short gap for double-talk or
+    /// rests, but don't recommend a stale measurement after losing an input.
+    pub(crate) fn measured_lag(&self) -> Option<usize> {
+        self.path
+            .filter(|_| self.verified_blocks_ago < 150)
+            .map(|p| p.lag)
     }
 
     /// Count of newest input samples not yet emitted. If the input ends at
@@ -311,6 +319,7 @@ impl BleedCanceller {
     }
 
     fn track_delay(&mut self) {
+        self.verified_blocks_ago = self.verified_blocks_ago.saturating_add(1);
         self.blocks_to_search -= 1;
         if self.blocks_to_search != 0 {
             return;
@@ -331,6 +340,13 @@ impl BleedCanceller {
                     .reset(self.fir.width - 1 - (p.lag - self.base_lag), p.gain);
                 self.blocks_to_fit = 1;
             }
+            // A *different* observed path invalidates the timing offer at
+            // once; the replacement itself still needs two agreeing probes.
+            self.verified_blocks_ago = if self.path.is_some_and(close) {
+                0
+            } else {
+                usize::MAX
+            };
             self.candidate = Some(p);
         } else {
             self.candidate = None;
@@ -446,6 +462,36 @@ mod tests {
         let mut dead = Vec::new();
         dsp.process(&vec![0.0; RATE], &reference[..RATE], &mut dead);
         assert!(dead.iter().all(|&d| d == 0.0));
+    }
+
+    #[test]
+    fn timing_measurement_expires_without_shared_audio_and_requires_relock() {
+        const RATE: usize = 12_000;
+        let mut rng = Noise(0xac97);
+        let r: Vec<_> = (0..RATE).map(|_| 0.2 * rng.next()).collect();
+        let echo = |lag: usize| {
+            (0..RATE)
+                .map(|i| i.checked_sub(lag).map_or(0.0, |k| -0.6 * r[k]))
+                .collect::<Vec<_>>()
+        };
+        let mut dsp = BleedCanceller::new(RATE as u32);
+        let mut out = Vec::new();
+        assert_eq!(dsp.measured_lag(), None);
+        dsp.process(&echo(817), &r, &mut out);
+        assert_eq!(dsp.measured_lag(), Some(817));
+        // Short gaps are allowed: the button still works during a musical
+        // rest. After a longer gap, just one broadband observation must not
+        // revive an estimate for a different output/input path.
+        // The headphone/muted path mustn't offer calibration indefinitely,
+        // even though a learned FIR is still available for the echo's tail.
+        let silence = vec![0.0; 2 * RATE];
+        dsp.process(&silence, &silence, &mut out);
+        assert_eq!(dsp.measured_lag(), None);
+        let moved = echo(1433);
+        for _ in 0..2 {
+            dsp.process(&moved, &r, &mut out);
+        }
+        assert_eq!(dsp.measured_lag(), Some(1433));
     }
 
     #[test]

@@ -199,6 +199,192 @@ fn practice_input_playback_reference_removes_a_false_bass_hit_but_not_the_player
 }
 
 #[test]
+fn practice_calibration_recovers_mic_timing_without_moving_key_taps() {
+    const RATE: usize = 48_000;
+    const BATCH: usize = 480;
+    const N: usize = 24;
+    // After 1.6 s of backing, play twenty mic hits and four J taps. Both
+    // arms get identical PCM, including the same acoustic delay and noise.
+    for (lag, driver_ms, seed, inverted) in [
+        (2327usize, 10.0f32, 0x0aeb3u32, false),
+        (6577, 12.0, 0x9d181ce3, true),
+    ] {
+        let mut rng = seed;
+        let random = |r: &mut u32| {
+            *r = r.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (*r >> 8) as f32 / 8_388_608.0 - 1.0
+        };
+        let expected = (0..N)
+            .map(|i| (1.6 + 0.30 * i as f64, [12.0, -7.0, 0.0, -18.0, 6.0][i % 5]))
+            .collect::<Vec<_>>();
+        let sample = |t: f64| (t * RATE as f64).round() as usize;
+        let frames = sample(9.2);
+        let song: Vec<_> = (0..frames)
+            .map(|i| {
+                let j = i % (RATE / 4);
+                let t = j as f32 / RATE as f32;
+                let pitch = [196.0, 246.94, 220.0, 164.81][i / (RATE / 4) % 4];
+                (-7.0 * t).exp()
+                    * (0.17 * (std::f32::consts::TAU * pitch * t).sin() + 0.14 * random(&mut rng))
+            })
+            .collect();
+        let mut mic = (0..frames)
+            .map(|i| {
+                let x = |lag| i.checked_sub(lag).map_or(0.0, |k| song[k]);
+                let spill = 0.42 * x(lag) + 0.14 * x(lag + 3) - 0.08 * x(lag + 193);
+                (if inverted { -spill } else { spill }) + 0.001 * random(&mut rng)
+            })
+            .collect::<Vec<f32>>();
+        let mut taps = Vec::new();
+        for (i, &(t, jitter_ms)) in expected.iter().enumerate() {
+            let played = t + jitter_ms / 1000.0;
+            if i % 6 == 5 {
+                taps.push(played);
+            } else {
+                let start = sample(played) + lag;
+                for (n, v) in mic[start..start + 120].iter_mut().enumerate() {
+                    *v += 0.45 * (-0.025 * n as f32).exp();
+                }
+            }
+        }
+        let audio = Arc::new(DecodedAudio {
+            samples: song,
+            sample_rate: RATE as u32,
+        });
+        let run = |apply: bool| {
+            let (mut panel, setup, rx, mut out) = prepared(true, true);
+            // Exact 0.30 s subdivision at 60 BPM (288 ticks), long enough for
+            // all the targets and the delayed final hit. Use the real mixed output.
+            let track = ScoreTrack {
+                percussion: true,
+                tuning: vec![0; 6],
+                bars: vec![TrackBar {
+                    voices: vec![
+                        expected
+                            .iter()
+                            .map(|&(t, _)| TabBeat {
+                                start: (960.0 * t).round() as i64,
+                                duration: 288,
+                                value: 8,
+                                notes: vec![TabNote {
+                                    string: 2,
+                                    fret: 38,
+                                    velocity: 95,
+                                    ..Default::default()
+                                }],
+                                ..Default::default()
+                            })
+                            .collect(),
+                    ],
+                }],
+                ..Default::default()
+            };
+            let score = Arc::new(Score {
+                initial_tempo: 60.0,
+                bars: vec![MasterBar {
+                    numerator: 10,
+                    denominator: 4,
+                    ..Default::default()
+                }],
+                tracks: vec![track],
+                ..Default::default()
+            });
+            let timeline = Arc::new(Timeline::build(&score));
+            setup
+                .song_player
+                .set_song(timeline.clone(), timeline.channel_setup(&score), 1);
+            setup
+                .song_player
+                .set_backing(Some(audio.clone()), SyncMap::default());
+            panel.tab = Some(LoadedTab {
+                score,
+                timeline,
+                path: PathBuf::from("measured-timing.gp5"),
+            });
+            panel.practice_prefs.tolerance_ms = 30.0;
+            panel.feed_input(&[], driver_ms / 1000.0);
+            assert!(panel.mic_input.calibration(driver_ms / 1000.0).is_none());
+            setup.song_player.play();
+            let mut key = 0;
+            let mut measured = None;
+            for (frame, chunk) in mic.chunks_exact(BATCH).enumerate() {
+                for &x in chunk {
+                    setup.input_tx.try_send((x * 32767.0) as i16).unwrap();
+                }
+                out.render(BATCH);
+                let raw: Vec<_> = rx.try_iter().map(|x| x as f32 / 32767.0).collect();
+                panel.feed_input(&raw, driver_ms / 1000.0);
+                let now = (frame + 1) as f64 / 100.0;
+                while key < taps.len() && taps[key] < now {
+                    panel.practice.as_mut().unwrap().2.tap_drum(taps[key]);
+                    key += 1;
+                }
+                if frame == 149 {
+                    let (total, extra) = panel
+                        .mic_input
+                        .calibration(driver_ms / 1000.0)
+                        .expect("two independent playback windows agreed");
+                    assert_eq!(
+                        panel.practice_prefs.extra_latency_ms, 0.0,
+                        "no automatic override"
+                    );
+                    assert!((total - lag as f32 * 1000.0 / RATE as f32).abs() < 0.1);
+                    let (_, negative) = panel
+                        .mic_input
+                        .calibration((total + 11.0) / 1000.0)
+                        .unwrap();
+                    assert_eq!(negative, -11.0, "a driver may overestimate the round trip");
+                    assert!(
+                        panel.mic_input.calibration(0.8).is_none(),
+                        "never offer an unrepresentable correction"
+                    );
+                    measured = Some((total, extra));
+                    if apply {
+                        panel.practice_prefs.extra_latency_ms = extra;
+                    }
+                }
+            }
+            let session = &panel.practice.as_ref().unwrap().2;
+            let deltas = session
+                .drum_results()
+                .map(|r| r.delta_ms)
+                .collect::<Vec<_>>();
+            assert_eq!(deltas.len(), N);
+            let mut mic_hits = 0;
+            let mut error = 0.0;
+            for (i, (delta, (_, truth))) in deltas.iter().zip(&expected).enumerate() {
+                if i % 6 == 5 {
+                    assert!((delta.unwrap() - truth).abs() < 0.01, "keyboard drift");
+                } else if let Some(ms) = delta {
+                    mic_hits += 1;
+                    error += (ms - truth).abs();
+                }
+            }
+            (
+                mic_hits,
+                error / f64::from(mic_hits.max(1)),
+                measured.unwrap(),
+            )
+        };
+        let (old_hits, old_err, _) = run(false);
+        let (new_hits, new_err, (measured, extra)) = run(true);
+        let old_mae = if old_hits == 0 {
+            "n/a".to_owned()
+        } else {
+            format!("{old_err:.3}")
+        };
+        eprintln!(
+            "practice calibration seed={seed:#x}, driver={driver_ms:.0}ms, measured={measured:.3}ms, extra={extra:+.0}ms: in-window mic {old_hits}/20 -> {new_hits}/20, matched mic MAE {old_mae} -> {new_err:.3}ms; J 4/4 unchanged"
+        );
+        assert_eq!(new_hits, 20);
+        assert!(old_hits < new_hits && new_err < 1.0);
+        if old_hits > 0 {
+            assert!(old_err > 20.0);
+        }
+    }
+}
+
+#[test]
 fn practice_input_panel_times_mic_and_j_key_and_ignores_held_key_repeats() {
     let (mut panel, setup, rx, mut out) = prepared(true, true);
     let ctx = egui::Context::default();

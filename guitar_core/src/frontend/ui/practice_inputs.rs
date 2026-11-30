@@ -105,13 +105,37 @@ impl PracticeMic {
         }
     }
 
-    pub(super) fn status(&self, ui: &mut Ui, playing: bool) {
+    /// Physical seconds only: subtract the driver's round trip once, not the
+    /// current manual correction and not the score-speed-scaled latency.
+    pub(super) fn calibration(&self, driver_secs: f32) -> Option<(f32, f32)> {
+        let (rate, filter) = self.filter.as_ref()?;
+        if self.reference_hold == 0 || !driver_secs.is_finite() || driver_secs < 0.0 {
+            return None;
+        }
+        let total_ms = filter.measured_lag()? as f32 * 1000.0 / *rate as f32;
+        let extra_ms = (total_ms - driver_secs * 1000.0).round();
+        (-200.0..=500.0)
+            .contains(&extra_ms)
+            .then_some((total_ms, extra_ms))
+    }
+
+    pub(super) fn status(
+        &self,
+        ui: &mut Ui,
+        playing: bool,
+        driver_secs: f32,
+        extra_ms: &mut f32,
+    ) -> bool {
         let text = if playing && self.reference_hold == 0 {
             tr(
                 "No tab audio at the output. Check the backing or synth volume.",
                 "Sem som da tab na saída. Confira o volume do acompanhamento ou do sintetizador.",
             )
-        } else if self.filter.as_ref().is_some_and(|(_, dsp)| dsp.has_path()) {
+        } else if self
+            .filter
+            .as_ref()
+            .is_some_and(|(_, dsp)| dsp.measured_lag().is_some())
+        {
             tr(
                 "Speaker path learned · filtering the practice mic only.",
                 "Som das caixas identificado · filtrando só o microfone da prática.",
@@ -128,6 +152,26 @@ impl PracticeMic {
             )
         };
         ui.small(text);
+        let Some((total, proposed)) = self.calibration(driver_secs).filter(|_| playing) else {
+            return false;
+        };
+        ui.horizontal_wrapped(|ui| {
+            ui.label(trf!("Mic round trip: {total:.0} ms", "Ida e volta do microfone: {total:.0} ms"));
+            let changed = (proposed - *extra_ms).abs() >= 1.0;
+            if !changed {
+                ui.small(tr("Already used for practice timing", "Já usado na marcação do tempo da prática"));
+                return false;
+            }
+            let label = trf!("Use {proposed:+.0} ms extra", "Usar {proposed:+.0} ms de latência extra");
+            if ui.button(label).on_hover_text(tr(
+                "Replace the current extra latency with measured speaker-to-mic delay minus the driver's delay. Only future mic judgments change; J and touch don't use mic latency.",
+                "Substitui a latência extra pela diferença entre o atraso medido e o do dispositivo. Só afeta as próximas avaliações pelo microfone; J e toque não usam essa latência.",
+            )).clicked() {
+                *extra_ms = proposed;
+                return true;
+            }
+            false
+        }).inner
     }
 }
 

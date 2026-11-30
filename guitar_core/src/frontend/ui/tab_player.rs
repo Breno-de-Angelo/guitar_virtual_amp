@@ -220,6 +220,9 @@ pub struct TabPlayerPanel {
     practice: Option<(PathBuf, usize, PracticeSession)>,
     practice_prefs: PracticePrefs,
     mic_input: super::practice_inputs::PracticeMic,
+    /// Device-only physical round trip. The UI must not subtract the current
+    /// manual offset again, or convert the measured speaker delay to score time.
+    driver_latency_secs: f32,
     /// `guess_tone` for `(track)` of the open tab.
     tone_guess: Option<(usize, Option<crate::shared::tab::tone::ToneGuess>)>,
     /// User presets whose song/artist metadata names the open tab's song.
@@ -369,6 +372,7 @@ impl TabPlayerPanel {
             practice: None,
             practice_prefs: settings.practice.clone(),
             mic_input: Default::default(),
+            driver_latency_secs: 0.0,
             song_presets: Vec::new(),
             tone_guess: None,
             loading_song_presets: None,
@@ -1045,6 +1049,7 @@ impl TabPlayerPanel {
     /// Hands the guitar samples that arrived this frame to practice mode.
     /// Call every frame, also while another page is shown.
     pub fn feed_input(&mut self, samples: &[f32], audio_latency_secs: f32) {
+        self.driver_latency_secs = audio_latency_secs;
         let rate = match self.player.status().output_rate() {
             0 => GLOBAL_CONFIG.sample_rate as u32,
             rate => rate,
@@ -1653,7 +1658,7 @@ impl TabPlayerPanel {
             super::practice_inputs::drum_feedback(ui, session, &self.player);
         }
         if self.practice_prefs.input.reduce_bleed && session.beat_count() > 0 {
-            self.mic_input.status(ui, self.player.status().playing());
+            prefs_changed |= self.mic_input.status(ui, self.player.status().playing(), self.driver_latency_secs, &mut self.practice_prefs.extra_latency_ms);
         }
         ui.horizontal_wrapped(|ui| {
             if session.beat_count() == 0 {
