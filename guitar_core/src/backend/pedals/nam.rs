@@ -11,7 +11,8 @@
 //! preloaded it.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::path::Path;
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use nam_rs::{Model, NamModel};
 
@@ -70,7 +71,10 @@ fn cache() -> &'static Mutex<Cache> {
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn parse(path: &str) -> Result<Arc<LoadedNam>, String> {
+fn parse(path: &Path) -> Result<Arc<LoadedNam>, String> {
+    if !path.is_file() {
+        return Err(crate::shared::i18n::tr("model is not a readable file", "o modelo não é um arquivo legível").into());
+    }
     let file = NamModel::from_file(path).map_err(|e| crate::trf!("could not read model: {e}", "não foi possível ler o modelo: {e}"))?;
     // Build the runtime once here so unsupported architectures are reported
     // to the user instead of silently producing a pass-through pedal.
@@ -86,24 +90,43 @@ fn parse(path: &str) -> Result<Arc<LoadedNam>, String> {
     Ok(Arc::new(LoadedNam { file, info }))
 }
 
+/// Check a staged download with the same runtime constructor, without caching it.
+pub(crate) fn validate_model(path: &Path) -> Result<(), String> {
+    parse(path).map(drop)
+}
+
+/// An explicit selection always retries the file, even if the path is unchanged.
+/// Publish only success so a malformed replacement cannot evict a working model.
+pub(crate) fn reload(path: &str) -> Result<NamInfo, String> {
+    let loaded = parse(Path::new(path)).map_err(|reason| format!("{path}: {reason}"))?;
+    let info = loaded.info.clone();
+    cache().lock().unwrap().insert(path.to_owned(), Ok(loaded));
+    Ok(info)
+}
+
+pub(crate) fn replace_model(params: &mut NamParams, path: &Path) -> Result<(), String> {
+    let name = path.to_str().ok_or_else(|| crate::shared::i18n::tr(
+        "The model path is not valid UTF-8", "O caminho do modelo não é UTF-8 válido",
+    ).to_owned())?;
+    reload(name)?;
+    params.model_path = Some(name.to_owned());
+    params.source = None;
+    Ok(())
+}
+
+fn load(path: &str) -> Result<Arc<LoadedNam>, String> {
+    if let Some(entry) = cache().lock().unwrap().get(path) {
+        return entry.clone();
+    }
+    // No I/O under the lock. A concurrent explicit reload wins over this miss.
+    let parsed = parse(Path::new(path));
+    cache().lock().unwrap().entry(path.to_owned()).or_insert(parsed).clone()
+}
+
 /// Parses `path` into the cache (if it isn't there yet) and returns its info.
 /// Call this off the audio thread before sending a chain that uses the model.
 pub fn preload(path: &str) -> Result<NamInfo, String> {
-    if let Some(entry) = cache().lock().unwrap().get(path) {
-        return entry
-            .as_ref()
-            .map(|loaded| loaded.info.clone())
-            .map_err(Clone::clone);
-    }
-    // Parse without holding the lock so the audio thread is never blocked
-    // behind file I/O.
-    let parsed = parse(path);
-    let result = parsed
-        .as_ref()
-        .map(|l| l.info.clone())
-        .map_err(Clone::clone);
-    cache().lock().unwrap().insert(path.to_string(), parsed);
-    result
+    load(path).map(|loaded| loaded.info.clone())
 }
 
 /// Info for an already-preloaded model, without touching the disk.
@@ -115,8 +138,8 @@ pub fn cached_info(path: &str) -> Option<Result<NamInfo, String>> {
         .map(|entry| entry.as_ref().map(|l| l.info.clone()).map_err(Clone::clone))
 }
 
-/// Forgets a path so the next [`preload`] reads the file again (used after a
-/// download overwrites it).
+/// Forgets a path so the next [`preload`] reads the file again.
+/// Explicit replacements use `reload` instead, to retain a working snapshot on error.
 pub fn invalidate(path: &str) {
     cache().lock().unwrap().remove(path);
 }
@@ -128,16 +151,6 @@ pub fn retain_only(paths: &[&str]) {
         .lock()
         .unwrap()
         .retain(|path, _| paths.contains(&path.as_str()));
-}
-
-fn load_for_audio(path: &str) -> Option<Arc<LoadedNam>> {
-    if let Some(entry) = cache().lock().unwrap().get(path) {
-        return entry.as_ref().ok().cloned();
-    }
-    let parsed = parse(path);
-    let loaded = parsed.as_ref().ok().cloned();
-    cache().lock().unwrap().insert(path.to_string(), parsed);
-    loaded
 }
 
 fn db_to_linear(db: f32) -> f32 {
@@ -199,6 +212,7 @@ impl Runtime {
 
 pub struct NamPedal {
     model_path: Option<String>,
+    snapshot: Weak<LoadedNam>,
     runtime: Option<Runtime>,
     input_gain: f32,
     output_gain: f32,
@@ -206,24 +220,22 @@ pub struct NamPedal {
 
 impl NamPedal {
     pub fn new(params: NamParams) -> Self {
-        let runtime = params
-            .model_path
-            .as_deref()
-            .and_then(load_for_audio)
-            .and_then(|loaded| {
-                let model = Model::from_nam(&loaded.file).ok()?;
-                Some(Runtime {
-                    warmup_remaining: model.receptive_field(),
-                    model,
-                    loudness_db: loaded.info.loudness_db,
-                    fade_position: 0,
-                    scratch: vec![0.0; MAX_CHUNK],
-                    dc_blocker: DcBlocker::new(),
-                })
-            });
+        let loaded = params.model_path.as_deref().and_then(|path| load(path).ok());
+        let runtime = loaded.as_ref().and_then(|loaded| {
+            let model = Model::from_nam(&loaded.file).ok()?;
+            Some(Runtime {
+                warmup_remaining: model.receptive_field(),
+                model,
+                loudness_db: loaded.info.loudness_db,
+                fade_position: 0,
+                scratch: vec![0.0; MAX_CHUNK],
+                dc_blocker: DcBlocker::new(),
+            })
+        });
 
         let mut pedal = Self {
             model_path: params.model_path.clone(),
+            snapshot: loaded.as_ref().map(Arc::downgrade).unwrap_or_default(),
             runtime,
             input_gain: 1.0,
             output_gain: 1.0,
@@ -276,13 +288,19 @@ impl Pedal for NamPedal {
         }
     }
 
-    /// Knob changes keep the running network (and its state); only a new
-    /// model path needs a rebuild.
+    /// Knob changes keep the running network and its state. A newly selected
+    /// snapshot needs a fresh network even if its path is unchanged.
     fn update_in_place(&mut self, description: &PedalDescription) -> bool {
         let PedalDescription::Nam(params) = description else {
             return false;
         };
         if params.model_path != self.model_path {
+            return false;
+        }
+        if let Some(path) = &self.model_path
+            && let Some(Ok(loaded)) = cache().lock().unwrap().get(path)
+            && !Weak::ptr_eq(&self.snapshot, &Arc::downgrade(loaded))
+        {
             return false;
         }
         self.set_gains(params);
@@ -291,12 +309,12 @@ impl Pedal for NamPedal {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// Tiny one-layer WaveNet from the `nam-rs` docs: small enough to inline,
     /// real enough to exercise parsing and the block path.
-    const TINY_MODEL: &str = r#"{
+    pub(crate) const TINY_MODEL: &str = r#"{
         "version": "0.5.4", "architecture": "WaveNet", "sample_rate": 48000,
         "config": {
             "layers": [{
@@ -407,6 +425,50 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn local_selection_preserves_working_model_until_a_valid_same_path_reload() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("working.nam");
+        let name = path.to_str().unwrap();
+        std::fs::write(&path, TINY_MODEL).unwrap();
+        let before = NamParams {
+            model_path: Some(name.to_owned()),
+            output_gain_db: 3.0,
+            source: Some(crate::tone3000::types::source_for(&Default::default(), &Default::default())),
+            ..Default::default()
+        };
+        let mut selected = before.clone();
+        let mut pedal = NamPedal::new(before.clone());
+        for bad in [dir.path().join("bad.nam"), path.clone()] {
+            std::fs::write(&bad, b"not a NAM model").unwrap();
+            assert!(replace_model(&mut selected, &bad).is_err());
+            assert_eq!(selected, before);
+            assert_eq!(preload(name).unwrap().name.as_deref(), Some("Tiny"));
+            assert!(pedal.update_in_place(&PedalDescription::Nam(selected.clone())));
+        }
+
+        std::fs::write(&path, TINY_MODEL.replace("-18.0", "-24.0")).unwrap();
+        replace_model(&mut selected, &path).unwrap();
+        assert_eq!(selected, NamParams { source: None, ..before });
+        assert!(!pedal.update_in_place(&PedalDescription::Nam(selected.clone())));
+        assert_eq!(NamPedal::new(selected).runtime.unwrap().loudness_db, Some(-24.0));
+    }
+
+    #[test]
+    fn cached_failure_is_retried_only_on_explicit_selection() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("repaired.nam");
+        let name = path.to_str().unwrap();
+        let mut selected = params(Some(name.to_owned()));
+        let mut bypass = NamPedal::new(selected.clone());
+        assert_eq!(bypass.apply_effect(1234), 1234);
+        std::fs::write(&path, TINY_MODEL).unwrap();
+        assert!(preload(name).is_err());
+        assert!(bypass.update_in_place(&PedalDescription::Nam(selected.clone())));
+        replace_model(&mut selected, &path).unwrap();
+        assert!(!bypass.update_in_place(&PedalDescription::Nam(selected)));
     }
 
     #[test]

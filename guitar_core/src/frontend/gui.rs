@@ -189,9 +189,15 @@ fn preload_pedal_files(chain: &[PedalInstance]) -> Option<String> {
 /// If that pedal was deleted or replaced meanwhile, appends a new pedal
 /// instead so the download isn't lost.
 fn apply_loaded_tone(chain: &mut Vec<PedalInstance>, loaded: LoadedTone) -> Result<(), String> {
-    if loaded.target == ToneTarget::Ir {
-        let path = std::path::Path::new(&loaded.path);
-        cabinet::select_ir(path).map_err(|e| e.message(path))?;
+    match loaded.target {
+        // The download worker already reloaded this path; normally a cache hit.
+        ToneTarget::Nam => {
+            nam::preload(&loaded.path)?;
+        }
+        ToneTarget::Ir => {
+            let path = std::path::Path::new(&loaded.path);
+            cabinet::select_ir(path).map_err(|e| e.message(path))?;
+        }
     }
     let target_pedal = chain.get_mut(loaded.pedal_index).map(|p| &mut p.description);
     match (target_pedal, loaded.target) {
@@ -542,11 +548,14 @@ impl AudioApp {
                     Err(e) => self.toast(trf!("Not a preset: {e}", "Não é um preset: {e}"), true),
                 },
                 "nam" => {
-                    self.pedal_chain.push(PedalInstance::new(PedalDescription::Nam(NamParams {
-                        model_path: Some(path.display().to_string()),
-                        ..Default::default()
-                    })));
-                    self.toast(tr("Added a NAM Model pedal", "Pedal NAM Model adicionado"), false);
+                    let mut params = NamParams::default();
+                    match nam::replace_model(&mut params, &path) {
+                        Ok(()) => {
+                            self.pedal_chain.push(PedalInstance::new(PedalDescription::Nam(params)));
+                            self.toast(tr("Added a NAM Model pedal", "Pedal NAM Model adicionado"), false);
+                        }
+                        Err(error) => self.toast(error, true),
+                    }
                 }
                 "wav" => match cabinet::select_ir(&path) {
                     Ok(file) => {
@@ -1219,9 +1228,8 @@ impl eframe::App for AudioApp {
             });
 
         if let Some(loaded) = self.tone3000_panel.show(ctx) {
-            let reload_ir = loaded.target == ToneTarget::Ir;
             match apply_loaded_tone(&mut self.pedal_chain, loaded) {
-                Ok(()) => chain_changed |= reload_ir,
+                Ok(()) => chain_changed = true,
                 Err(error) => self.toast(error, true),
             }
         }
@@ -1276,7 +1284,7 @@ impl eframe::App for AudioApp {
         let tuning_mute = self.page == Page::Tuner && self.settings.ui.mute_while_tuning;
         self.controls.set_muted(self.user_muted || tuning_mute);
 
-        chain_changed |= crate::frontend::ui::pedals::take_ir_reload(ctx);
+        chain_changed |= crate::frontend::ui::pedals::take_file_reload(ctx);
         self.finish_frame(&frame_start_chain, chain_changed);
         if self.save_due.is_some_and(|due| Instant::now() >= due) {
             self.save_due = None;
