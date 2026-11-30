@@ -21,6 +21,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 REPO_URL = "https://github.com/Breno-de-Angelo/guitar_virtual_amp"
 SEMVER = re.compile(r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(-[0-9A-Za-z.-]+)?$")
+RELEASE_FILES = ("Cargo.toml", "Cargo.lock", "CHANGELOG.md")
 WORKSPACE_VERSION = re.compile(r'(\[workspace\.package\][^\[]*?\nversion = ")([^"]+)(")', re.S)
 
 
@@ -85,8 +86,11 @@ def main():
 
     if git("rev-parse", "--abbrev-ref", "HEAD") != "main":
         fail("releases are made from main; check it out first")
-    if git("status", "--porcelain") and not args.dry_run:
-        fail("the working tree has uncommitted changes; commit or stash them first")
+    # Only these files go into the release commit; other work in progress may stay.
+    if git("status", "--porcelain", "--", *RELEASE_FILES) and not args.dry_run:
+        fail(f"uncommitted changes in {', '.join(RELEASE_FILES)}; commit or stash them first")
+    if git("diff", "--cached", "--name-only"):
+        fail("there are staged changes; commit or unstage them first")
     if git("tag", "--list", tag):
         fail(f"tag {tag} already exists")
     if git("ls-remote", "--tags", "origin", f"refs/tags/{tag}", check=False):
@@ -118,7 +122,7 @@ def main():
     changelog_path.write_text(changelog)
     # Records the new version of the workspace crates in Cargo.lock.
     subprocess.run(["cargo", "update", "--workspace", "--quiet"], cwd=ROOT, check=True)
-    git("add", "Cargo.toml", "Cargo.lock", "CHANGELOG.md")
+    git("add", *RELEASE_FILES)
     git("commit", "--quiet", "-m", f"release: {tag}")
     git("tag", "--annotate", tag, "-m", f"Guitar Virtual Amp {version}")
     print(f"\nCommitted and tagged {tag}. Publish it with:\n\n    git push --atomic origin main {tag}\n")

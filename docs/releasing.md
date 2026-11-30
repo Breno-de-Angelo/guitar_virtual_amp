@@ -44,7 +44,7 @@ which GitHub's "latest" (and so the download page) skips.
    python3 scripts/release.py 0.2.0             # bump, date the changelog, commit, tag
    git push --atomic origin main v0.2.0
    ```
-   The script refuses a dirty tree, another branch, an existing tag, a version that isn't
+   The script refuses uncommitted changes in `Cargo.toml`, `Cargo.lock` or `CHANGELOG.md`, another branch, an existing tag, a version that isn't
    newer than the last tag, and an empty Unreleased section. Nothing is pushed until you push.
 3. The tag starts **Release** in GitHub Actions. It checks that the tag matches `Cargo.toml`,
    runs the CI tests (`ci.yml`), builds the five packages in parallel, then publishes the
