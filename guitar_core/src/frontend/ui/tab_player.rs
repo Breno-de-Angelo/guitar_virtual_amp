@@ -1361,10 +1361,11 @@ impl TabPlayerPanel {
     /// file, transcribe an audio file, or drop one on the window.
     fn start_actions(&mut self, ui: &mut Ui) {
         let palette = Palette::of(ui.ctx());
+        let narrow = ui.ctx().screen_rect().width() < style::NARROW_WIDTH;
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new(tr("Or:", "Ou:")).small().color(palette.text_dim));
             #[cfg(not(target_os = "android"))]
-            if ui.small_button(tr("📂 Open a Guitar Pro file...", "📂 Abrir arquivo Guitar Pro...")).clicked()
+            if chip(ui, tr("📂 Open a Guitar Pro file...", "📂 Abrir arquivo Guitar Pro...")).clicked()
                 && let Some(path) = rfd::FileDialog::new()
                     .add_filter("Guitar Pro", SUPPORTED_EXTENSIONS)
                     .pick_file()
@@ -1378,11 +1379,9 @@ impl TabPlayerPanel {
                     self.load_tab(PathBuf::from(self.path_input.trim()));
                 }
             }
+            let transcribe = egui::Button::new(tr("⚡ Transcribe an audio file...", "⚡ Transcrever arquivo de áudio..."));
             if ui
-                .add_enabled(
-                    !self.transcriber.is_running(),
-                    egui::Button::new(tr("⚡ Transcribe an audio file...", "⚡ Transcrever arquivo de áudio...")).small(),
-                )
+                .add_enabled(!self.transcriber.is_running(), if narrow { transcribe } else { transcribe.small() })
                 .on_hover_text(tr(
                     "Makes a tab from a recording you have (mp3, flac, wav...)",
                     "Gera uma tab a partir de uma gravação que você tem (mp3, flac, wav...)",

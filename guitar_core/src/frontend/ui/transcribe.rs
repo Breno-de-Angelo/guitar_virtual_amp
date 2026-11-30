@@ -882,16 +882,15 @@ impl TranscribePanel {
         if !self.open {
             return finished;
         }
+        let narrow = ui.ctx().screen_rect().width() < style::NARROW_WIDTH;
         ui.group(|ui| {
+            if narrow { ui.set_width(ui.available_width()); }
             ui.horizontal(|ui| {
                 ui.label(RichText::new(tr("⚡ Transcribe audio", "⚡ Transcrever áudio")).strong());
-                ui.label(
-                    RichText::new(tr(
-                        "makes the tab from a recording, all on this computer",
-                        "gera a tab a partir de uma gravação, tudo neste computador",
-                    ))
-                    .weak(),
-                );
+                ui.add(egui::Label::new(RichText::new(tr(
+                    "makes the tab from a recording, all on this computer",
+                    "gera a tab a partir de uma gravação, tudo neste computador",
+                )).weak()).wrap());
             });
             ui.horizontal(|ui| {
                 ui.label(tr("Source:", "Origem:"));
@@ -902,11 +901,16 @@ impl TranscribePanel {
                 Source::File => self.file_source_ui(ui),
                 Source::YouTube => self.youtube_source_ui(ui),
             }
+            let fields = [(tr("Artist:", "Artista:"), &mut self.artist, 180.0), (tr("Song:", "Música:"), &mut self.title, 220.0)];
             ui.horizontal_wrapped(|ui| {
-                ui.label(tr("Artist:", "Artista:"));
-                ui.add(egui::TextEdit::singleline(&mut self.artist).desired_width(180.0));
-                ui.label(tr("Song:", "Música:"));
-                ui.add(egui::TextEdit::singleline(&mut self.title).desired_width(220.0));
+                for (i, (label, value, desired)) in fields.into_iter().enumerate() {
+                    if narrow && i != 0 { ui.end_row(); }
+                    let label = ui.label(label);
+                    // Leave the edit's horizontal margins inside the remaining row.
+                    let width = if narrow { (ui.available_size_before_wrap().x - 12.0).max(40.0) } else { desired };
+                    ui.add(egui::TextEdit::singleline(value).desired_width(width)
+                        .min_size(egui::vec2(0.0, ui.spacing().interact_size.y))).labelled_by(label.id);
+                }
             });
             // Collapsed, the header says what will be made and with what.
             let (summary, missing) = self.options_summary(settings);
@@ -918,15 +922,16 @@ impl TranscribePanel {
                 egui::TextFormat::simple(body_font, ui.visuals().text_color()),
             );
             let summary_color = if missing { ui.visuals().warn_fg_color } else { ui.visuals().weak_text_color() };
-            header.append(
-                &summary,
-                8.0,
-                egui::TextFormat::simple(egui::FontId::proportional(style::text::SMALL), summary_color),
-            );
-            egui::CollapsingHeader::new(header)
+            if !narrow {
+                header.append(&summary, 8.0, egui::TextFormat::simple(egui::FontId::proportional(style::text::SMALL), summary_color));
+            }
+            let options = egui::CollapsingHeader::new(header)
                 .id_salt("transcribe_options")
                 .default_open(false)
                 .show(ui, |ui| self.options_ui(ui, settings));
+            if narrow && options.body_response.is_none() {
+                ui.add(egui::Label::new(RichText::new(summary.trim()).small().color(summary_color)).wrap());
+            }
             if let Some(error) = &self.error {
                 ui.colored_label(ui.visuals().error_fg_color, error);
             }
@@ -997,25 +1002,24 @@ impl TranscribePanel {
         ui.horizontal_wrapped(|ui| {
             ui.checkbox(&mut self.guitar, tr("Guitar", "Guitarra"));
             ui.checkbox(&mut self.bass, tr("Bass", "Baixo"));
-            ui.add_enabled_ui(self.separate && self.separator.is_some(), |ui| {
-                ui.checkbox(&mut self.others, tr("Keys, strings and vocals", "Teclados, cordas e voz"))
-                    .on_hover_text(tr(
-                        "Tracks for the separated piano, other instruments and vocal melody, when the song has them. With scripts/install_lead_backing_vocals.sh, backing vocals get a track of their own when the song has them. Needs separation.",
-                        "Faixas para o piano, outros instrumentos e a melodia da voz separados, quando a música tem. Com scripts/install_lead_backing_vocals.sh, as vozes de apoio ganham uma faixa própria quando a música tem. Precisa da separação.",
-                    ));
-            });
-            ui.separator();
+            ui.add_enabled(self.separate && self.separator.is_some(),
+                egui::Checkbox::new(&mut self.others, tr("Keys, strings and vocals", "Teclados, cordas e voz")))
+                .on_hover_text(tr(
+                    "Tracks for the separated piano, other instruments and vocal melody, when the song has them. With scripts/install_lead_backing_vocals.sh, backing vocals get a track of their own when the song has them. Needs separation.",
+                    "Faixas para o piano, outros instrumentos e a melodia da voz separados, quando a música tem. Com scripts/install_lead_backing_vocals.sh, as vozes de apoio ganham uma faixa própria quando a música tem. Precisa da separação.",
+                ));
+            let narrow = ui.ctx().screen_rect().width() < style::NARROW_WIDTH;
+            if narrow { ui.end_row(); } else { ui.separator(); }
             let label = match &self.separator {
                 Some(separator) => trf!("Separate instruments ({})", "Separar instrumentos ({})", separator.label()),
                 None => tr("Separate instruments", "Separar instrumentos").to_string(),
             };
-            ui.add_enabled_ui(self.separator.is_some(), |ui| {
-                ui.checkbox(&mut self.separate, label)
-                    .on_hover_text(tr(
-                        "Isolates guitar and bass before transcribing. Better for recordings with a band.",
-                        "Isola guitarra e baixo antes de transcrever. Melhor em gravações com banda.",
-                    ));
-            });
+            ui.add_enabled(self.separator.is_some(), egui::Checkbox::new(&mut self.separate, label))
+                .on_hover_text(tr(
+                    "Isolates guitar and bass before transcribing. Better for recordings with a band.",
+                    "Isola guitarra e baixo antes de transcrever. Melhor em gravações com banda.",
+                ));
+            if narrow { ui.end_row(); }
             match &self.separator {
                 None => {
                     ui.label(
@@ -1244,9 +1248,10 @@ impl TranscribePanel {
             return;
         }
         if !self.query_on_page {
+            let width = (ui.available_width() - 145.0).clamp(80.0, 320.0);
             self.query_row(
                 ui,
-                320.0,
+                width,
                 tr("artist and song, or paste a YouTube link", "artista e música, ou cole um link do YouTube"),
                 tr("🔎 Search", "🔎 Buscar"),
             );
@@ -1310,9 +1315,12 @@ impl TranscribePanel {
         let row = ui.scope_builder(egui::UiBuilder::new().sense(egui::Sense::click()), |ui| {
             ui.horizontal(|ui| {
                 remote_image(ui, &video.thumbnail_url(), Vec2::new(80.0, 45.0));
+                let info_width = (ui.available_width() - 72.0).max(40.0);
                 ui.vertical(|ui| {
+                    // Reserve the play button's column even for a long title.
+                    ui.set_width(info_width);
                     let title = RichText::new(&video.title);
-                    ui.label(if selected { title.strong() } else { title });
+                    ui.add(egui::Label::new(if selected { title.strong() } else { title }).wrap());
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing.x = 4.0;
                         let channel = if video.is_verified() {
@@ -1378,9 +1386,9 @@ impl TranscribePanel {
             });
             if let Some(loaded) = loaded {
                 ui.horizontal(|ui| {
-                    ui.add_space(86.0);
+                    if ui.available_width() > 520.0 { ui.add_space(86.0); }
                     let mut pos = self.player.status().preview_secs().min(loaded.duration);
-                    ui.spacing_mut().slider_width = 320.0;
+                    ui.spacing_mut().slider_width = (ui.available_width() - 110.0).clamp(44.0, 320.0);
                     let slider = ui.add(egui::Slider::new(&mut pos, 0.0..=loaded.duration).show_value(false));
                     if slider.changed() {
                         action = Some(RowAction::Seek(pos));
@@ -1481,6 +1489,30 @@ mod tests {
         drop(tx);
         panel.poll_preview();
         assert!(!panel.has_preview() && panel.error.is_some());
+    }
+
+    #[test]
+    fn file_form_and_model_options_fit_a_phone() {
+        let ctx = egui::Context::default();
+        let mut panel = new_panel();
+        panel.open = true;
+        panel.source = Source::File;
+        let mut settings = AppSettings::default();
+        let mut applied = None;
+        let mut overflow = 0.0;
+        for _ in 0..3 {
+            let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(360.0, 844.0))), ..Default::default() };
+            let _ = ctx.run(raw, |ctx| {
+                style::apply(ctx, &settings.ui, true, &mut applied);
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let right = ui.max_rect().right();
+                    panel.ui(ui, &mut settings);
+                    panel.options_ui(ui, &mut settings); // also cover expanded controls
+                    overflow = ui.min_rect().right() - right;
+                });
+            });
+        }
+        assert!(overflow <= 1.0, "form exceeded the phone width by {overflow} pt");
     }
 
     #[test]
