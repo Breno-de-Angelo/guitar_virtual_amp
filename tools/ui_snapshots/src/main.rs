@@ -152,6 +152,33 @@ fn tab_shot(dir: &Path, tab: PathBuf, name: &str, size: egui::Vec2, view: StaffV
     save(&mut harness, dir, name);
 }
 
+/// Replay a terminal input callback while an app is already open, without
+/// opening a device or reading user configuration. The real update loop polls it.
+fn stream_loss_shots(dir: &Path) {
+    for (theme, color) in [(ThemePref::Dark, "dark"), (ThemePref::Light, "light")] {
+        for (size, layout) in [(WIDE, "desktop"), (PHONE, "phone")] {
+            let (tx, rx) = crossbeam::channel::bounded(VISUALIZER_CHANNEL_SAMPLES);
+            let (event, input) = crossbeam::channel::bounded(1);
+            let (_output, output) = crossbeam::channel::bounded(1);
+            let mut harness = egui_kittest::Harness::builder().with_size(size).build_eframe(move |_cc| {
+                let mut settings = AppSettings::default();
+                settings.ui.theme = theme;
+                settings.ui.language = language();
+                let mut app = AudioApp::new(rx, AudioSetup::without_audio_with_faults(tx, input, output), settings);
+                app.clear_device_error();
+                app.set_page(Page::Settings);
+                app
+            });
+            harness.run_steps(3);
+            event.send(cpal::Error::with_message(cpal::ErrorKind::DeviceNotAvailable, "USB interface")).unwrap();
+            harness.run_steps(3);
+            harness.get_by_label_contains(tr("Input device stopped:", "O dispositivo de entrada parou:"));
+            harness.get_by_label(tr("Retry", "Tentar de novo"));
+            save(&mut harness, dir, &format!("stream_loss_{color}_{layout}"));
+        }
+    }
+}
+
 /// The form's options in the same four layouts/themes as each main page.
 fn form_shots(dir: &Path) {
     for (theme, color) in [(ThemePref::Dark, "dark"), (ThemePref::Light, "light")] {
@@ -553,6 +580,10 @@ fn main() {
         std::env::set_var("XDG_DATA_HOME", scratch.join("data"));
     }
 
+    if filter == "stream_loss" {
+        stream_loss_shots(&dir);
+        return;
+    }
     if filter == "tabs_dense" {
         dense_tab_shots(&dir, &scratch);
         return;
