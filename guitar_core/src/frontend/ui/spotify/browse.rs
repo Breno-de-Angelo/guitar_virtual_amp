@@ -230,12 +230,8 @@ impl SpotifyPanel {
                 ui.heading(tr("Liked Songs", "Músicas Curtidas"));
             }
             ui.horizontal_wrapped(|ui| {
-                if let Some(songs) = &self.browse.liked {
-                    let n = songs.len();
-                    ui.weak(trf!(
-                        "Saved tracks loaded: {n}",
-                        "Músicas salvas carregadas: {n}"
-                    ));
+                if self.browse.liked.is_some() {
+                    self.browse.ready_tabs.controls(ui);
                 }
                 // An all-unavailable first page can still have a next page.
                 if let Some(offset) = self.browse.next_offset {
@@ -261,9 +257,21 @@ impl SpotifyPanel {
                 }
             });
             if let Some(tracks) = &self.browse.liked {
-                self.browse
-                    .ready_tabs
-                    .ui(ui, tracks, settings, &self.library, self.scanning);
+                if self.browse.ready_tabs.enabled() {
+                    self.browse.ready_tabs.status_ui(
+                        ui,
+                        tracks,
+                        settings,
+                        &self.library,
+                        self.scanning,
+                    );
+                } else {
+                    let n = tracks.len();
+                    ui.weak(trf!(
+                        "Saved tracks loaded: {n}",
+                        "Músicas salvas carregadas: {n}"
+                    ));
+                }
             }
         } else {
             if !compact_page {
@@ -319,7 +327,9 @@ impl SpotifyPanel {
         }
         let artists = !liked && self.browse.kind == SearchKind::Artists;
         let with_tabs = liked && self.browse.ready_tabs.enabled();
-        if with_tabs && self.scanning { return None; }
+        if with_tabs && self.scanning {
+            return None;
+        }
         let len = if with_tabs {
             self.browse.ready_tabs.rows().len()
         } else if liked {

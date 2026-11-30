@@ -14,8 +14,29 @@ impl Tabs {
         Self(path)
     }
     fn file(&self, name: &str) -> PathBuf {
+        use crate::shared::tab::{
+            export::score_to_gp5,
+            import::load_score_file,
+            model::{MasterBar, Score, ScoreTrack},
+        };
         let path = self.0.join(name);
-        std::fs::write(&path, b"local tab fixture").unwrap();
+        let score = Score {
+            title: "Original fixture".into(),
+            initial_tempo: 100.0,
+            bars: vec![MasterBar {
+                numerator: 4,
+                denominator: 4,
+                ..Default::default()
+            }],
+            tracks: vec![ScoreTrack {
+                name: "Guitar".into(),
+                tuning: vec![64, 59, 55, 50, 45, 40],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        std::fs::write(&path, score_to_gp5(&score).unwrap()).unwrap();
+        assert_eq!(load_score_file(&path).unwrap().title, score.title);
         path
     }
 }

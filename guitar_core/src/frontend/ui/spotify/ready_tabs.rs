@@ -3,6 +3,8 @@
 //! handle is passed to it. Opening the unfiltered list incurs none of this work.
 
 #[cfg(test)]
+mod measure;
+#[cfg(test)]
 mod tests;
 
 use super::*;
@@ -143,9 +145,25 @@ impl ReadyTabs {
         });
     }
 
+    /// Combine the mode controls with the on-demand pagination button. On a
+    /// phone this leaves one more row for the songs instead of repeating counts.
+    pub(super) fn controls(&mut self, ui: &mut Ui) {
+        let before = self.enabled;
+        ui.selectable_value(
+            &mut self.enabled,
+            false,
+            tr("All songs", "Todas as músicas"),
+        );
+        ui.selectable_value(&mut self.enabled, true, tr("With local tabs", "Com tab local"))
+            .on_hover_text(tr("Show loaded Liked Songs with a linked or matching Guitar Pro file on disk", "Mostrar Músicas Curtidas carregadas que têm um arquivo Guitar Pro associado ou encontrado no disco"));
+        if before != self.enabled {
+            self.invalidate();
+        }
+    }
+
     /// List rows that are known to have an existing local file. The commands
     /// for this bar are deliberately independent of Spotify's cooldown.
-    pub(super) fn ui(
+    pub(super) fn status_ui(
         &mut self,
         ui: &mut Ui,
         tracks: &[Track],
@@ -153,13 +171,6 @@ impl ReadyTabs {
         library: &Arc<LibraryIndex>,
         scanning_library: bool,
     ) {
-        ui.horizontal_wrapped(|ui| {
-            let before = self.enabled;
-            ui.selectable_value(&mut self.enabled, false, tr("All songs", "Todas as músicas"));
-            ui.selectable_value(&mut self.enabled, true, tr("With local tabs", "Com tab local"))
-                .on_hover_text(tr("Show loaded Liked Songs with a linked or matching Guitar Pro file on disk", "Mostrar Músicas Curtidas carregadas que têm um arquivo Guitar Pro associado ou encontrado no disco"));
-            if before != self.enabled { self.invalidate(); }
-        });
         if !self.enabled {
             return;
         }

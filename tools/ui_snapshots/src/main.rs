@@ -144,6 +144,11 @@ fn spotify_extras_shots(dir: &Path, scratch: &Path) {
                     harness.query_all_by_label_contains(title).any(|node| viewport.contains(node.rect().center())),
                     "{name}: expected {title:?} in the viewport",
                 );
+                if scene == "ready" {
+                    let opens: Vec<_> = harness.get_all_by_role_and_label(egui::accesskit::Role::Button, tr("Open tab", "Abrir tab")).map(|n| n.rect()).collect();
+                    assert_eq!(opens.len(), 2, "{name}: both matched rows must have an Open action");
+                    assert!(opens.iter().all(|r| viewport.contains_rect(*r)), "{name}: clipped tab action: {opens:?}");
+                }
                 if size == WIDE && matches!(scene, "liked" | "search" | "ready") {
                     let xs: Vec<_> = harness.get_all_by_role_and_label(egui::accesskit::Role::Button, tr("Play", "Tocar")).map(|n| n.rect().left()).collect();
                     assert!(xs.len() >= 2 && xs.iter().all(|x| (x - xs[0]).abs() <= 1.0), "{name}: misaligned Play controls: {xs:?}");
