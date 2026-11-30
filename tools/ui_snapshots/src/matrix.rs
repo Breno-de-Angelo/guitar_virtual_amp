@@ -68,6 +68,14 @@ pub(super) fn render(dir: &Path, scratch: &Path) {
                     h.step();
                 }
                 save(&mut h, &output, &page.key().to_ascii_lowercase());
+                if page == Page::Pedalboard {
+                    h.get_by_label(tr("➕ Add pedal", "➕ Adicionar pedal")).click();
+                    h.run_steps(3);
+                    h.get_by_label("Phaser"); // real menu, not a blank popup
+                    save(&mut h, &output, "add_menu");
+                    h.key_press(egui::Key::Escape);
+                    h.run_steps(2);
+                }
             }
             h.state_mut().show_transcription_form("", "");
             h.run_steps(3);
@@ -88,11 +96,18 @@ pub(super) fn render(dir: &Path, scratch: &Path) {
                 }
                 std::thread::sleep(std::time::Duration::from_millis(20));
             }
-            h.get_by_label("🔁 Loop").click();
+            // A raw pointer click can hit the score instead when the button
+            // is scrolled out of view. Assert that both panels really opened.
+            h.get_by_label("🔁 Loop").click_accesskit();
             h.step();
-            h.get_by_label(tr("🎯 Practice", "🎯 Prática")).click();
+            h.get_by_label(tr("🎯 Practice", "🎯 Prática")).click_accesskit();
             h.run_steps(4);
+            h.get_by_label(tr("Speed trainer", "Treino de velocidade"));
+            h.get_by_label(tr("hit map", "mapa de acertos"));
             save(&mut h, &output, "practice");
+            h.get_by_label(tr("hit map", "mapa de acertos")).scroll_to_me();
+            h.run_steps(24);
+            save(&mut h, &output, "practice_tools");
         }
     }
 }
