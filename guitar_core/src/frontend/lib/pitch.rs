@@ -4,11 +4,10 @@ const NOTE_NAMES: [&str; 12] = [
     "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B",
 ];
 
-/// Just below a 5-string bass's low B (B0 ≈ 30.9 Hz is too low for the
-/// tuner's window; E1 ≈ 41.2 Hz, a 4-string bass, is the lowest supported).
+/// Below a five-string bass's B0 (30.87 Hz), even with A4 set to 400 Hz.
 /// The search is capped at half the buffer, so short buffers simply can't
 /// see the lowest notes.
-const MIN_FREQ_HZ: f64 = 38.0;
+const MIN_FREQ_HZ: f64 = 27.0;
 const MAX_FREQ_HZ: f64 = 1000.0;
 const SILENCE_RMS_THRESHOLD: f64 = 0.01;
 /// YIN's "absolute threshold": the cumulative mean normalized difference must
