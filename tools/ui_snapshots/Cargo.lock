@@ -2084,6 +2084,7 @@ dependencies = [
  "strum_macros 0.27.2",
  "symphonia",
  "sys-locale",
+ "tempfile",
  "tract-onnx",
  "ureq",
  "webbrowser",
