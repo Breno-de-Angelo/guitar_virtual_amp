@@ -1,7 +1,7 @@
 //! Frozen, single-pass holdout for practice scoring; no files, devices or fitted parameters.
 //! Run: `cargo test --release --workspace --exclude guitar_android practice_timing_holdout -- --nocapture`.
-//! For the original pitch-only scorer use the same fixture with the offset map set to `None`;
-//! see `docs/agents/timing.md` for the baseline command.
+//! `python3 scripts/bench_practice_timing.py` also builds the original pitch-only scorer
+//! against this same fixture, with only its unavailable timing observation set to `None`.
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -12,6 +12,13 @@ use crate::shared::tab::model::{
 };
 use crate::shared::tab::timeline::Timeline;
 use crate::tone::pluck;
+
+#[path = "microphone_holdout.rs"]
+mod microphone;
+
+fn timing_observation(session: &PracticeSession) -> Option<&HashMap<NoteKey, i16>> {
+    Some(session.timing_marks())
+}
 
 const RATE: u32 = offline::RENDER_RATE;
 const EIGHTH_MS: i32 = 300; // 100 BPM, straight eighths
@@ -175,7 +182,7 @@ fn add_chug(out: &mut [f32], ink: Ink, strength: f32, seed: &mut u32) {
     }
 }
 
-fn rendered_input() -> Vec<f32> {
+fn rendered_input(preset: Option<&str>) -> Vec<f32> {
     let mut plucks = Vec::new();
     let mut chugs = Vec::new();
     for (key, (pitch, ink, played)) in slots() {
@@ -219,7 +226,8 @@ fn rendered_input() -> Vec<f32> {
             &mut seed,
         );
     }
-    offline::render(vec![], &dry) // clean DI, one gain for the whole take, normal i16 chain path
+    let chain = preset.map(|name| offline::factory_preset(name).expect("factory preset").pedals).unwrap_or_default();
+    offline::render(chain, &dry) // one gain for the whole take, normal i16 chain path
 }
 
 fn reference(ink: Ink, played: Played) -> (&'static str, Option<i16>) {
@@ -263,7 +271,7 @@ impl Counts {
     }
 }
 
-fn evaluate(session: &PracticeSession, offsets: Option<&HashMap<NoteKey, i16>>) {
+fn evaluate(session: &PracticeSession, offsets: Option<&HashMap<NoteKey, i16>>, preset: Option<&str>) {
     let mut all = Counts::default();
     let mut groups: BTreeMap<&str, Counts> = BTreeMap::new();
     let mut errors = Vec::new();
@@ -286,7 +294,8 @@ fn evaluate(session: &PracticeSession, offsets: Option<&HashMap<NoteKey, i16>>) 
     let recall = all.tp as f64 / (all.tp + all.missed) as f64;
     let stats = session.stats();
     println!(
-        "dry holdout: judged={}/{} TP={} FP={} FN={} TN={} unjudged={} precision={precision:.3} recall={recall:.3}",
+        "{} holdout: judged={}/{} TP={} FP={} FN={} TN={} unjudged={} precision={precision:.3} recall={recall:.3}",
+        preset.unwrap_or("dry"),
         stats.notes_judged,
         slots().count(),
         all.tp,
@@ -321,8 +330,8 @@ fn evaluate(session: &PracticeSession, offsets: Option<&HashMap<NoteKey, i16>>) 
     assert_eq!(session.marks().len() + all.unjudged, slots().count());
     assert_eq!(stats.notes_judged as usize, session.marks().len());
     assert_eq!(stats.notes_hit as usize, all.tp + all.fp);
-    if offsets.is_none() {
-        return; // old engine: report its failures, do not require it to pass the new gates
+    if offsets.is_none() || preset.is_some() {
+        return; // Report the old scorer and optional wet-tap stress test, without dry-input gates.
     }
 
     assert_eq!(
@@ -355,6 +364,16 @@ fn evaluate(session: &PracticeSession, offsets: Option<&HashMap<NoteKey, i16>>) 
 
 #[test]
 fn practice_timing_holdout() {
+    measure(None);
+}
+
+#[test]
+#[ignore = "optional processed-analysis tap, identical score and performance"]
+fn practice_timing_holdout_post_pedals() {
+    measure(Some("Metal High Gain"));
+}
+
+fn measure(preset: Option<&str>) {
     let score = score();
     let timeline = Timeline::build(&score);
     let settings = PracticeSettings {
@@ -367,7 +386,8 @@ fn practice_timing_holdout() {
         f64::from(RATE),
         settings,
     );
-    let audio = rendered_input();
+    let audio = rendered_input(preset);
+    let started = std::time::Instant::now();
     let mut fed = 0;
     // A UI drain gathers 2-4 whole 256-frame callbacks (~60 Hz on average). Its anchor is
     // score time at the END of the batch, at 1x, not the callback start or a latency-shifted time.
@@ -379,5 +399,6 @@ fn practice_timing_holdout() {
             break;
         }
     }
-    evaluate(&session, Some(session.timing_marks()));
+    println!("  feeding {:.2} audio seconds: {:.1} ms wall", fed as f64 / f64::from(RATE), started.elapsed().as_secs_f64() * 1000.0);
+    evaluate(&session, timing_observation(&session), preset);
 }
