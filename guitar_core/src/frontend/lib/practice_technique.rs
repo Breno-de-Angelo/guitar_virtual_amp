@@ -9,8 +9,8 @@ mod score;
 #[cfg(test)]
 mod tests;
 pub(super) use feedback::Grade;
-pub(crate) use feedback::LastTechnique;
 use feedback::Observation;
+pub(crate) use feedback::{LastTechnique, VibratoCue, VibratoReading};
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::f64::consts::TAU;
@@ -133,6 +133,7 @@ impl TechniquePractice {
             hint: check.hint(),
             hit: reading.hit,
             bend: reading.bend,
+            vibrato: reading.vibrato,
         })
     }
     pub(super) fn at(&self, beat: &ExpectedBeat) -> Option<&Goal> {
@@ -270,7 +271,9 @@ impl Goal {
                             _ => None,
                         })
                         .unwrap_or(0.0);
-                    vibrato(note, center)
+                    let measured = vibrato(note, center);
+                    reading.vibrato = Some(measured);
+                    measured.cue == VibratoCue::InRange
                 }
                 Check::Harmonic(_) => {
                     let steady = trace.region(on + 0.022, on + length.min(0.19));
@@ -609,24 +612,39 @@ fn dead(note: &[Point]) -> bool {
             < 2
 }
 
-fn vibrato(note: &[Point], center: f64) -> bool {
+fn vibrato(note: &[Point], center: f64) -> VibratoReading {
     // Fit the dominant modulation, including out-of-band rates in the
     // contest: an 11 Hz trill shouldn't pass just because it has some 8 Hz
     // power. Sliding subwindows allow a held note to acquire vibrato late.
     // A bend can occupy half the note before the vibrato starts. Prefer a
     // long, well-resolved run, then look for two cycles on a shorter plateau.
+    let mut best_miss = (
+        0.0,
+        VibratoReading {
+            cue: VibratoCue::Unclear,
+            motion: None,
+        },
+    );
     let mut previous_size = 0;
     for max_frames in [64, 44, 32] {
         let size = note.len().min(max_frames);
-        if size >= 28 && size != previous_size && vibrato_windows(note, center, size) {
-            return true;
+        if size >= 28
+            && size != previous_size
+            && let Some(hit) = vibrato_windows(note, center, size, &mut best_miss)
+        {
+            return hit;
         }
         previous_size = size;
     }
-    false
+    best_miss.1
 }
 
-fn vibrato_windows(note: &[Point], center: f64, size: usize) -> bool {
+fn vibrato_windows(
+    note: &[Point],
+    center: f64,
+    size: usize,
+    best_miss: &mut (f64, VibratoReading),
+) -> Option<VibratoReading> {
     let mut start = 0;
     loop {
         let slice = &note[start..start + size];
@@ -638,7 +656,10 @@ fn vibrato_windows(note: &[Point], center: f64, size: usize) -> bool {
             let n = data.len() as f64;
             let mean = data.iter().map(|p| p.1).sum::<f64>() / n;
             let energy = data.iter().map(|p| (p.1 - mean).powi(2)).sum::<f64>();
-            if (mean - center).abs() <= 75.0 && energy / n >= 120.0 {
+            let centered = (mean - center).abs() <= 75.0;
+            // Resolve shallower motion (or motion on the wrong fret) for
+            // coaching without relaxing the existing grading threshold.
+            if energy / n >= 16.0 {
                 let (mut best, mut rate, mut depth) = (0.0, 0.0, 0.0);
                 for step in 0..=40 {
                     let hz = 2.0 + f64::from(step) * 0.25;
@@ -670,17 +691,48 @@ fn vibrato_windows(note: &[Point], center: f64, size: usize) -> bool {
                 }
                 // Short-window pitch estimates average the contour slightly;
                 // allow one cent for that measurement loss at the boundary.
-                if best >= 0.62
+                let cycles = rate * (slice[size - 1].t - slice[0].t);
+                let motion = Some((rate, depth));
+                if centered
+                    && energy / n >= 120.0
+                    && best >= 0.62
                     && (4.0..=8.0).contains(&rate)
                     && depth >= 19.0
-                    && rate * (slice[size - 1].t - slice[0].t) >= 1.8
+                    && cycles >= 1.8
                 {
-                    return true;
+                    return Some(VibratoReading {
+                        cue: VibratoCue::InRange,
+                        motion,
+                    });
+                }
+                // Diagnose failures only from a clear, repeated oscillation.
+                // Ignore boundary fits: a slow pitch drift isn't a 2 Hz vibrato.
+                let quality = best * (data.len() as f64 / 64.0).sqrt();
+                if best >= 0.80
+                    && cycles >= 1.5
+                    && rate > 2.0
+                    && rate < 12.0
+                    && quality > best_miss.0
+                {
+                    let cue = if !centered {
+                        VibratoCue::Center
+                    } else if rate < 4.0 {
+                        VibratoCue::Faster
+                    } else if rate > 8.0 {
+                        VibratoCue::Slower
+                    } else if depth < 19.0 || energy / n < 120.0 {
+                        VibratoCue::Wider
+                    } else {
+                        VibratoCue::Unclear
+                    };
+                    if cue != VibratoCue::Unclear {
+                        *best_miss = (quality, VibratoReading { cue, motion });
+                    }
                 }
             }
         }
         if start + size == note.len() {
-            return false;
+            return None;
         }
         start = (start + size / 2).min(note.len() - size);
     }

@@ -1,3 +1,5 @@
+mod vibrato_readout;
+
 use super::*;
 use crate::frontend::lib::practice::NoteKey;
 use crate::shared::tab::model::{MasterBar, Score, SlideOut, TabBeat, TabNote, TrackBar};

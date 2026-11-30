@@ -23,6 +23,7 @@ pub(super) struct Observation {
     pub hit: bool,
     pub focus: usize, // first missed check, or first checked technique
     pub bend: Option<BendReading>,
+    pub vibrato: Option<VibratoReading>,
 }
 impl Default for Observation {
     fn default() -> Self {
@@ -30,6 +31,7 @@ impl Default for Observation {
             hit: true,
             focus: 0,
             bend: None,
+            vibrato: None,
         }
     }
 }
@@ -39,7 +41,26 @@ pub(crate) struct LastTechnique {
     pub hit: bool,
     pub hint: &'static str,
     pub bend: Option<BendReading>,
+    pub vibrato: Option<VibratoReading>,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum VibratoCue {
+    InRange,
+    Faster,
+    Slower,
+    Wider,
+    Center,
+    Unclear,
+}
+
+/// Show fitted rate/depth only on a resolved periodic pitch contour. Depth
+/// is the excursion from the local center, not the peak-to-peak distance.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct VibratoReading {
+    pub cue: VibratoCue,
+    pub motion: Option<(f64, f64)>, // Hz, cents
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct BendReading {
     pub peak_cents: i32,

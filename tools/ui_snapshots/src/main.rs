@@ -485,8 +485,8 @@ fn main() {
         std::env::set_var("XDG_DATA_HOME", scratch.join("data"));
     }
 
-    if filter == "technique" || filter == "technique_dry" {
-        technique::shots(&dir, &scratch, filter == "technique_dry");
+    if matches!(filter.as_str(), "technique" | "technique_dry" | "technique_vibrato") {
+        technique::shots(&dir, &scratch, filter != "technique", filter == "technique_vibrato");
         let _ = std::fs::remove_dir_all(&scratch);
         return;
     }

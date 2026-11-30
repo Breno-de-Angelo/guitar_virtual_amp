@@ -32,7 +32,7 @@ const STRING: u8 = 2;
 const FRETS: [Option<i16>; 6] = [None, Some(10), None, Some(8), None, None];
 const BLOCK: usize = 800; // one 60 Hz UI frame at 48 kHz, below the 4096-sample input queue
 
-fn write_tab(scratch: &Path) -> PathBuf {
+fn write_tab(scratch: &Path, vibrato: bool) -> PathBuf {
     let beats = FRETS
         .iter()
         .enumerate()
@@ -45,7 +45,8 @@ fn write_tab(scratch: &Path) -> PathBuf {
                     string: STRING,
                     fret,
                     velocity: 96,
-                    bend: Some(Bend { points: vec![(0, 0), (2, 0), (5, 4), (12, 4)] }),
+                    bend: (!vibrato).then(|| Bend { points: vec![(0, 0), (2, 0), (5, 4), (12, 4)] }),
+                    vibrato,
                     ..Default::default()
                 })
                 .into_iter()
@@ -53,8 +54,9 @@ fn write_tab(scratch: &Path) -> PathBuf {
             ..Default::default()
         })
         .collect();
+    let title = if vibrato { "Vibrato Study" } else { "Two Bends" };
     let score = Score {
-        title: "Two Bends".into(),
+        title: title.into(),
         artist: "Guitar Virtual Amp".into(),
         initial_tempo: BPM,
         bars: vec![MasterBar { numerator: 6, denominator: 4, tempo_changes: vec![(0, BPM)], ..Default::default() }],
@@ -68,7 +70,7 @@ fn write_tab(scratch: &Path) -> PathBuf {
         }],
         ..Default::default()
     };
-    let path = scratch.join("Two Bends.gp5");
+    let path = scratch.join(format!("{title}.gp5"));
     std::fs::write(&path, score_to_gp5(&score).expect("encode original bend study")).expect("write bend study");
     path
 }
@@ -127,7 +129,7 @@ fn write_soundfont(scratch: &Path) -> PathBuf {
 
 /// Deterministic dry guitar: a picked fundamental and two partials, with a
 /// continuous oscillator phase through the glide. Both notes start in tune.
-fn guitar_di(rate: f64) -> Vec<i16> {
+fn guitar_di(rate: f64, vibrato: bool) -> Vec<i16> {
     let beat = (60.0 / BPM * rate).round() as usize;
     let mut di = vec![0; FRETS.len() * beat];
     for (i, fret) in FRETS.into_iter().enumerate() {
@@ -136,9 +138,11 @@ fn guitar_di(rate: f64) -> Vec<i16> {
         let mut phase: f64 = 0.0;
         for (j, sample) in di[i * beat..(i + 1) * beat].iter_mut().enumerate() {
             let position = 12.0 * j as f64 / beat as f64;
-            let bend = if i == 1 { 2.0 * ((position - 2.0) / 3.0).clamp(0.0, 1.0) } else { 0.0 };
-            let hz = 440.0 * 2.0f64.powf((root + bend - 69.0) / 12.0);
             let t = j as f64 / rate;
+            let modulation = if vibrato {
+                0.32 * (TAU * (if i == 1 { 5.5 } else { 9.5 }) * t).sin()
+            } else if i == 1 { 2.0 * ((position - 2.0) / 3.0).clamp(0.0, 1.0) } else { 0.0 };
+            let hz = 440.0 * 2.0f64.powf((root + modulation - 69.0) / 12.0);
             let release = ((beat - j) as f64 / (0.015 * rate)).min(1.0);
             let envelope = (t / 0.005).min(1.0) * (-1.5 * t).exp() * release;
             *sample = ((0.42 * phase.sin() + 0.15 * (2.0 * phase).sin() + 0.07 * (3.0 * phase).sin()) * envelope * 32767.0) as i16;
@@ -169,7 +173,7 @@ fn visible_text(app: &App) -> impl Iterator<Item = (&str, egui::Color32)> {
     })
 }
 
-fn shot(dir: &Path, name: &str, size: egui::Vec2, settings: AppSettings, di: &[i16], wet_monitor: bool) {
+fn shot(dir: &Path, name: &str, size: egui::Vec2, settings: AppSettings, di: &[i16], wet_monitor: bool, vibrato: bool) {
     let (tx, rx) = bounded(VISUALIZER_CHANNEL_SAMPLES);
     let mut setup = AudioSetup::without_audio(tx);
     setup.configured_latency_secs = 0.0; // no device buffers between the sample and its score time
@@ -235,21 +239,26 @@ fn shot(dir: &Path, name: &str, size: egui::Vec2, settings: AppSettings, di: &[i
     assert!(labels.contains(&tr("Dry input", "Entrada seca")), "{name}: grading source is not visible");
     // The tab paints the two `full` arrow labels in score order, using the
     // note verdict colors. A correct total alone could hide reversed marks.
-    let bends: Vec<_> = visible_text(&app).filter_map(|(s, color)| (s == "full").then_some(color)).collect();
-    assert!(
-        matches!(bends.as_slice(), [hit, miss] if hit.g() > hit.r() && miss.r() > miss.g()),
-        "{name}: expected the first full bend green and the second red; visible colors: {bends:?}"
-    );
+    if vibrato {
+        let text = labels.join(" ");
+        let cue = tr("slow down", "vá mais devagar");
+        assert!(text.contains("9.5 Hz") && text.contains("cents") && text.contains(cue), "{name}: missing measured vibrato correction: {labels:?}");
+        let marks: Vec<_> = visible_text(&app).filter_map(|(s, color)| (s == "10" || s == "8").then_some(color)).collect();
+        assert!(matches!(marks.as_slice(), [hit,miss] if hit.g()>hit.r() && miss.r()>miss.g()), "{name}: wrong fret marks: {marks:?}");
+    } else {
+        let bends: Vec<_> = visible_text(&app).filter_map(|(s, color)| (s == "full").then_some(color)).collect();
+        assert!(matches!(bends.as_slice(), [hit, miss] if hit.g() > hit.r() && miss.r() > miss.g()), "{name}: wrong bend marks: {bends:?}");
+    }
     save(&mut app, dir, name);
 }
 
-pub(super) fn shots(dir: &Path, scratch: &Path, wet_monitor: bool) {
+pub(super) fn shots(dir: &Path, scratch: &Path, wet_monitor: bool, vibrato: bool) {
     std::fs::create_dir_all(scratch).expect("create scratch folder for the exercise");
-    let tab = write_tab(scratch);
+    let tab = write_tab(scratch, vibrato);
     let bank = write_soundfont(scratch);
     let lang = language();
     let suffix = if lang == LanguagePref::Portuguese { "pt" } else { "en" };
-    let di = guitar_di(f64::from(GLOBAL_CONFIG.sample_rate));
+    let di = guitar_di(f64::from(GLOBAL_CONFIG.sample_rate), vibrato);
     for (layout, size) in [("wide", WIDE), ("phone", PHONE)] {
         for (mode, theme) in [("dark", ThemePref::Dark), ("light", ThemePref::Light)] {
             let mut settings = AppSettings::default();
@@ -262,7 +271,8 @@ pub(super) fn shots(dir: &Path, scratch: &Path, wet_monitor: bool) {
             settings.practice.tolerance_ms = 40.0; // the performance and the score share one clock
             settings.last_tab = Some(tab.clone());
             settings.soundfont_path = Some(bank.clone());
-            shot(dir, &format!("technique_{layout}_{mode}_{suffix}"), size, settings, &di, wet_monitor);
+            let study = if vibrato { "vibrato" } else { "technique" };
+            shot(dir, &format!("{study}_{layout}_{mode}_{suffix}"), size, settings, &di, wet_monitor, vibrato);
         }
     }
 }

@@ -1,7 +1,7 @@
 //! Articulation results in the practice card and on the fret. The written
 //! technique and the ordinary bar heat map remain legible underneath.
 
-use crate::frontend::lib::practice_technique::{LastTechnique, TechniquePractice};
+use crate::frontend::lib::practice_technique::{LastTechnique, TechniquePractice, VibratoCue};
 use crate::shared::i18n::tr;
 use crate::trf;
 use eframe::egui::{Color32, Painter, Pos2, Stroke, Ui, vec2};
@@ -53,6 +53,28 @@ fn feedback(last: &LastTechnique) -> String {
                 bend.peak_cents,
                 bend.target_cents
             ));
+        }
+    }
+    if let Some(v) = last.vibrato {
+        if let Some((rate, depth)) = v.motion {
+            label.push_str(&trf!(
+                " · {rate:.1} Hz, ±{depth:.0} cents",
+                " · {rate:.1} Hz, ±{depth:.0} cents"
+            ));
+        }
+        let cue = match v.cue {
+            VibratoCue::InRange => None,
+            VibratoCue::Faster => Some(tr("speed up", "acelere")),
+            VibratoCue::Slower => Some(tr("slow down", "vá mais devagar")),
+            VibratoCue::Wider => Some(tr("widen the vibrato", "amplie o vibrato")),
+            VibratoCue::Center => {
+                Some(tr("center on the written pitch", "centre na nota indicada"))
+            }
+            VibratoCue::Unclear => Some(tr("no steady vibrato", "sem vibrato estável")),
+        };
+        if let Some(cue) = cue {
+            label.push_str(" · ");
+            label.push_str(cue);
         }
     }
     label
