@@ -1,0 +1,751 @@
+//! Non-destructive saves for the tab editor. The GP5, sidecar and isolated
+//! tracks have one freshly reserved stem; the sidecar is published last.
+
+use std::collections::HashSet;
+use std::fs::{self, File};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use guitarpro::model::legacy::effects::DEFAULT_VELOCITY;
+use guitarpro::{Beat, Song, SongBeatOps, SongMeasureOps, SongNoteOps};
+use serde_json::Value;
+
+use super::export::gp5_song;
+use super::import::load_score_bytes;
+use super::model::{Score, TabBeat};
+use super::repository::{EDITED_ORIGIN, METADATA_VERSION, TabMetadata, TrackInfo, reserve_tab, sidecar_path, track_audio_dir};
+use crate::shared::i18n::tr;
+use crate::trf;
+
+fn io_error(path: &Path, err: io::Error) -> String {
+    trf!("Couldn't save the edited copy ({}): {err}", "Não foi possível salvar a cópia editada ({}): {err}", path.display())
+}
+
+fn source_loss() -> String {
+    tr(
+        "This tab contains notation or effects the editor cannot reproduce. No copy was saved.",
+        "Esta tab contém notação ou efeitos que o editor não consegue reproduzir. Nenhuma cópia foi salva.",
+    )
+    .into()
+}
+
+fn gp_error(e: guitarpro::GpError) -> String {
+    trf!("Couldn't encode the GP5 measures: {e}", "Não foi possível gerar os compassos GP5: {e}")
+}
+
+type Version = (u8, u8, u8);
+
+/// Match the codec's actual bytes, not just what the simplified `Score`
+/// remembers. GP5 has two equivalent spellings of forte: omitted, or an
+/// explicit dynamic. Older transcriptions use both, even in one chord.
+fn strip_beat<'a>(raw: &'a [u8], song: &Song, beat: &Beat, strings: &[(i8, i8)], version: &Version) -> Result<&'a [u8], String> {
+    let mut bytes = Vec::new();
+    song.write_beat(&mut bytes, beat, strings, version).map_err(gp_error)?;
+    if let Some(left) = raw.strip_suffix(bytes.as_slice()) {
+        return Ok(left);
+    }
+    if !beat.notes.iter().any(|n| n.velocity == DEFAULT_VELOCITY) {
+        return Err(source_loss());
+    }
+    // GP5 puts its display flags (a zero short in a modeled beat) after the
+    // string-ordered notes. Match everything else exactly, including text,
+    // mix changes, effects and each note's flags. Work linearly in chord size.
+    let mut expected = bytes.strip_suffix(&[0, 0]).ok_or_else(source_loss)?;
+    let mut left = raw.strip_suffix(&[0, 0]).ok_or_else(source_loss)?;
+    let mut notes: Vec<_> = beat.notes.iter().collect();
+    notes.sort_unstable_by_key(|n| n.string);
+    let mut encoded = Vec::new();
+    for note in notes.into_iter().rev() {
+        encoded.clear();
+        song.write_note_v5(&mut encoded, note, strings, version).map_err(gp_error)?;
+        expected = expected.strip_suffix(encoded.as_slice()).ok_or_else(source_loss)?;
+        if let Some(rest) = left.strip_suffix(encoded.as_slice()) {
+            left = rest;
+        } else if note.velocity == DEFAULT_VELOCITY {
+            let mut explicit = note.clone();
+            // The writer rounds this up to forte but includes the dynamic byte.
+            explicit.velocity -= 1;
+            encoded.clear();
+            song.write_note_v5(&mut encoded, &explicit, strings, version).map_err(gp_error)?;
+            left = left.strip_suffix(encoded.as_slice()).ok_or_else(source_loss)?;
+        } else {
+            return Err(source_loss());
+        }
+    }
+    left.strip_suffix(expected).ok_or_else(source_loss)
+}
+
+/// GP5 stores the measures last, interleaved by bar, then track. Only
+/// replace them if we can account for that entire section of the original.
+/// Its header (credits, lyrics, mixer, RSE, directions, track properties,
+/// etc., much of which is NOT in `Score`) survives byte-for-byte.
+fn original_header<'a>(mut raw: &'a [u8], before: &Song, version: &Version) -> Result<&'a [u8], String> {
+    for bar in (0..before.measure_headers.len()).rev() {
+        for track in before.tracks.iter().rev() {
+            raw = raw.strip_suffix(&[0]).ok_or_else(source_loss)?; // ordinary measure line break
+            for voice in track.measures[bar].voices.iter().rev() {
+                for beat in voice.beats.iter().rev() {
+                    raw = strip_beat(raw, before, beat, &track.strings, version)?;
+                }
+                raw = raw.strip_suffix(&(voice.beats.len() as i32).to_le_bytes()).ok_or_else(source_loss)?;
+            }
+        }
+    }
+    Ok(raw)
+}
+
+fn check_supported(score: &Score) -> Result<(), String> {
+    if score.backing_audio.is_some() || !score.sync_points.is_empty() {
+        return Err(tr(
+            "GP5 cannot keep GP8 embedded audio or file sync points. No copy was saved.",
+            "O GP5 não mantém áudio embutido nem pontos de sincronização do GP8. Nenhuma cópia foi salva.",
+        )
+        .into());
+    }
+    if score.bars.iter().any(|b| b.tempo_changes.len() > 1 || b.tempo_changes.iter().any(|(tick, _)| *tick != 0)) {
+        return Err(tr(
+            "The GP5 editor cannot keep tempo changes within a bar.",
+            "O editor GP5 não mantém mudanças de andamento no meio do compasso.",
+        )
+        .into());
+    }
+    if score.tracks.is_empty() || score.tracks.len() > 64 || score.bars.is_empty() || score.bars.len() > u16::MAX as usize {
+        return Err(tr("Unsupported GP5 track or bar count.", "Quantidade de faixas ou compassos não suportada no GP5.").into());
+    }
+    for track in &score.tracks {
+        if !(1..=7).contains(&track.tuning.len()) || track.bars.len() != score.bars.len() {
+            return Err(tr(
+                "GP5 needs 1–7 strings and matching bars on every track.",
+                "O GP5 precisa de 1 a 7 cordas e compassos correspondentes em todas as faixas.",
+            )
+            .into());
+        }
+        for bar in &track.bars {
+            if bar.voices.iter().skip(2).any(|v| !v.is_empty()) {
+                return Err(tr("GP5 can keep only two voices per bar.", "O GP5 mantém apenas duas vozes por compasso.").into());
+            }
+            for voice in &bar.voices {
+                if voice.len() > 256
+                    || voice.iter().any(|b| {
+                        !matches!(b.tuplet, None | Some(3 | 5..=7 | 9..=13))
+                            || b.notes
+                                .iter()
+                                .any(|n| !(0..=99).contains(&n.fret) || n.string == 0 || n.string as usize > track.tuning.len())
+                    })
+                {
+                    return Err(tr(
+                        "This voice has a rhythm, fret or string the GP5 reader cannot keep.",
+                        "Esta voz tem ritmo, casa ou corda que o leitor GP5 não consegue manter.",
+                    )
+                    .into());
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn same_beat(a: &TabBeat, b: &TabBeat) -> bool {
+    (a.start, a.duration, a.value, a.dotted, a.tuplet, &a.text) == (b.start, b.duration, b.value, b.dotted, b.tuplet, &b.text)
+        && (!a.palm_mute || b.palm_mute)
+        && (!a.let_ring || b.let_ring)
+        && a.notes.len() == b.notes.len()
+        && a.notes.iter().all(|note| b.notes.contains(note))
+}
+
+/// GP5 orders chord notes by string and supplies a whole rest for an empty
+/// main voice. Otherwise insist on exactly what the player will reload,
+/// including tie pitches, note effects/dynamics and the tempo map.
+fn check_reloaded(score: &Score, back: &Score) -> Result<(), String> {
+    if (&score.title, &score.artist, score.initial_tempo) != (&back.title, &back.artist, back.initial_tempo)
+        || score.tracks.len() != back.tracks.len()
+        || score.bars.len() != back.bars.len()
+        || !score.bars.iter().zip(&back.bars).all(|(a, b)| {
+            (a.numerator, a.denominator, &a.tempo_changes, a.repeat_open, a.repeat_jumps, a.alternatives, &a.marker, a.key_fifths)
+                == (b.numerator, b.denominator, &b.tempo_changes, b.repeat_open, b.repeat_jumps, b.alternatives, &b.marker, b.key_fifths)
+        })
+    {
+        return Err(tr(
+            "GP5 would change the score header or bar timing. No copy was saved.",
+            "O GP5 mudaria o cabeçalho da partitura ou o tempo dos compassos. Nenhuma cópia foi salva.",
+        )
+        .into());
+    }
+    for (a, b) in score.tracks.iter().zip(&back.tracks) {
+        if (&a.name, &a.tuning, a.percussion, a.program, a.capo, a.volume, a.bars.len())
+            != (&b.name, &b.tuning, b.percussion, b.program, b.capo, b.volume, b.bars.len())
+        {
+            return Err(trf!(
+                "GP5 would change track '{}'. No copy was saved.",
+                "O GP5 mudaria a faixa '{}'. Nenhuma cópia foi salva.",
+                a.name
+            ));
+        }
+        for (i, (ab, bb)) in a.bars.iter().zip(&b.bars).enumerate() {
+            for v in 0..2 {
+                let va = ab.voices.get(v).map(Vec::as_slice).unwrap_or(&[]);
+                let vb = bb.voices.get(v).map(Vec::as_slice).unwrap_or(&[]);
+                if v == 0 && va.is_empty() && matches!(vb, [r] if r.start == 0 && r.value == 1 && r.is_rest() && r.text.is_empty()) {
+                    continue;
+                }
+                if va.len() != vb.len() || !va.iter().zip(vb).all(|(a, b)| same_beat(a, b)) {
+                    return Err(trf!(
+                        "GP5 would change notes, dynamics or rhythm in '{}', bar {}, voice {}. No copy was saved.",
+                        "O GP5 mudaria notas, dinâmica ou ritmo em '{}', compasso {}, voz {}. Nenhuma cópia foi salva.",
+                        a.name,
+                        i + 1,
+                        v + 1
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn edited_gp5(original: &Path, score: &Score) -> Result<Vec<u8>, String> {
+    check_supported(score)?;
+    if !fs::symlink_metadata(original).map_err(|e| io_error(original, e))?.is_file() {
+        return Err(tr(
+            "Open the original tab file, not a link, so its audio attachments can be located.",
+            "Abra o arquivo original da tab, não um link, para localizar os anexos de áudio.",
+        )
+        .into());
+    }
+    let bytes = fs::read(original).map_err(|e| io_error(original, e))?;
+    let version = match bytes.get(..25) {
+        Some(b"\x18FICHIER GUITAR PRO v5.10") => (5, 1, 0),
+        Some(b"\x18FICHIER GUITAR PRO v5.00") => (5, 0, 0),
+        _ => {
+            return Err(tr(
+                "Edited copies currently require a GP5 original; converting this file could discard material.",
+                "Cópias editadas precisam de um original GP5; converter este arquivo poderia descartar conteúdo.",
+            )
+            .into());
+        }
+    };
+    let before = load_score_bytes(&bytes, Some("gp5"))?;
+    check_supported(&before)?;
+    if before.bars.len() != score.bars.len() || before.tracks.len() != score.tracks.len() {
+        return Err(tr(
+            "The original and the edit have different bar or track counts.",
+            "O original e a edição têm quantidades diferentes de compassos ou faixas.",
+        )
+        .into());
+    }
+    let mut saved = original_header(&bytes, &gp5_song(&before)?, &version)?.to_vec();
+    gp5_song(score)?.write_measures(&mut saved, &version).map_err(gp_error)?;
+    check_reloaded(score, &load_score_bytes(&saved, Some("gp5"))?)?;
+    Ok(saved)
+}
+
+/// Preserve untouched fields verbatim. In particular, decoding and encoding
+/// bar anchors on every save can round them again. Serde supplies the token
+/// boundaries so braces in nested objects and quoted text aren't special.
+fn patch_metadata(raw: &[u8], patch: &Value) -> Option<Vec<u8>> {
+    fn take<'a, T: serde::Deserialize<'a>>(bytes: &'a [u8]) -> Option<(T, &'a [u8])> {
+        let mut values = serde_json::Deserializer::from_slice(bytes).into_iter::<T>();
+        let value = values.next()?.ok()?;
+        Some((value, &bytes[values.byte_offset()..]))
+    }
+    let mut rest = raw.trim_ascii_start().strip_prefix(b"{")?.trim_ascii_start();
+    let mut out = b"{\n".to_vec();
+    while !rest.starts_with(b"}") {
+        let (key, tail) = take::<String>(rest)?;
+        let (_, end) = take::<serde::de::IgnoredAny>(tail.trim_ascii_start().strip_prefix(b":")?)?;
+        if patch.get(&key).is_none() {
+            out.extend_from_slice(&rest[..rest.len() - end.len()]);
+            out.extend_from_slice(b",\n");
+        }
+        rest = end.trim_ascii_start();
+        if let Some(more) = rest.strip_prefix(b",") {
+            rest = more.trim_ascii_start();
+        }
+    }
+    out.extend_from_slice(serde_json::to_vec_pretty(patch).ok()?.strip_prefix(b"{")?);
+    Some(out)
+}
+
+/// Missing metadata is fine for a library file; unreadable or corrupt is not.
+fn metadata(original: &Path, score: &Score) -> Result<(TabMetadata, Vec<u8>), String> {
+    let sidecar = sidecar_path(original);
+    let bad = |e: serde_json::Error| trf!("Invalid tab metadata: {e}", "Metadados da tab inválidos: {e}");
+    let raw = match fs::symlink_metadata(&sidecar) {
+        Ok(m) if m.is_file() => fs::read(&sidecar).map_err(|e| io_error(&sidecar, e))?,
+        Ok(_) => return Err(tr("The tab sidecar is not a regular file.", "O arquivo de metadados da tab não é um arquivo regular.").into()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => serde_json::to_vec(&TabMetadata {
+            version: METADATA_VERSION,
+            title: score.title.clone(),
+            artist: score.artist.clone(),
+            tempo_bpm: score.initial_tempo,
+            app_version: env!("CARGO_PKG_VERSION").into(),
+            tracks: score.tracks.iter().map(|t| TrackInfo { name: t.name.clone(), ..Default::default() }).collect(),
+            ..Default::default()
+        })
+        .map_err(bad)?,
+        Err(e) => return Err(io_error(&sidecar, e)),
+    };
+    let meta: TabMetadata = serde_json::from_slice(&raw).map_err(bad)?;
+    if meta.version > METADATA_VERSION {
+        return Err(
+            tr("This tab's metadata is newer than this editor.", "Os metadados desta tab são mais recentes que este editor.").into()
+        );
+    }
+    let anchors = &meta.bar_audio_secs;
+    if !anchors.is_empty()
+        && (anchors.len() != score.bars.len() + 1
+            || anchors.windows(2).any(|a| a[1] <= a[0])
+            || super::timeline::playback_order(score).into_iter().ne(0..score.bars.len()))
+    {
+        return Err(tr(
+            "The audio anchors do not match the tab's bars. No copy was saved.",
+            "Os pontos de sincronização do áudio não correspondem aos compassos da tab. Nenhuma cópia foi salva.",
+        )
+        .into());
+    }
+    if !meta.tracks.is_empty() && meta.tracks.len() != score.tracks.len() {
+        return Err(tr("The sidecar's tracks do not match the score.", "As faixas dos metadados não correspondem às da partitura.").into());
+    }
+    let mut patch = serde_json::json!({
+        "version": METADATA_VERSION,
+        "origin": EDITED_ORIGIN,
+        "created_unix": SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs(),
+    });
+    if !meta.tracks.is_empty() {
+        let mut fields: Value = serde_json::from_slice(&raw).map_err(bad)?;
+        let tracks = fields
+            .get_mut("tracks")
+            .and_then(Value::as_array_mut)
+            .ok_or_else(|| tr("Invalid track metadata.", "Metadados de faixa inválidos."))?;
+        for (info, track) in tracks.iter_mut().zip(&score.tracks) {
+            if !info.is_object() {
+                return Err(tr("Invalid track metadata.", "Metadados de faixa inválidos.").into());
+            }
+            info["notes"] =
+                track.bars.iter().flat_map(|b| b.voices.iter().flatten()).flat_map(|b| &b.notes).filter(|n| !n.tie).count().into();
+        }
+        patch["tracks"] = std::mem::take(tracks).into();
+    }
+    let json = patch_metadata(&raw, &patch).ok_or_else(|| tr("Invalid tab metadata object.", "Objeto de metadados da tab inválido."))?;
+    Ok((meta, json))
+}
+
+/// Only ever unlink paths created by this attempt (no recursive deletion).
+#[derive(Default)]
+struct Pending {
+    files: Vec<PathBuf>,
+    dir: Option<PathBuf>,
+    committed: bool,
+}
+
+impl Pending {
+    fn file(&mut self, path: &Path) -> Result<File, String> {
+        let f = File::create_new(path).map_err(|e| io_error(path, e))?;
+        self.files.push(path.to_owned());
+        Ok(f)
+    }
+}
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        if !self.committed {
+            for path in self.files.iter().rev() {
+                let _ = fs::remove_file(path);
+            }
+            if let Some(dir) = &self.dir {
+                let _ = fs::remove_dir(dir);
+            }
+        }
+    }
+}
+
+fn copy_tracks(original: &Path, copy: &Path, meta: &TabMetadata, pending: &mut Pending) -> Result<(), String> {
+    let mut names = HashSet::new();
+    let from = track_audio_dir(original);
+    let to = track_audio_dir(copy);
+    for name in meta.tracks.iter().filter_map(|t| t.audio.as_deref()) {
+        if !names.insert(name) {
+            continue;
+        } // two tracks may reference the same file
+        if Path::new(name).file_name() != Some(std::ffi::OsStr::new(name)) || name.contains(['/', '\\', ':']) {
+            return Err(tr("Invalid isolated-track filename.", "Nome de arquivo inválido para a faixa isolada.").into());
+        }
+        if pending.dir.is_none() {
+            if !fs::symlink_metadata(&from).map_err(|e| io_error(&from, e))?.is_dir() {
+                return Err(
+                    tr("The isolated tracks folder must not be a link.", "A pasta das faixas isoladas não pode ser um link.").into()
+                );
+            }
+            fs::create_dir(&to).map_err(|e| io_error(&to, e))?;
+            pending.dir = Some(to.clone());
+        }
+        let src = from.join(name);
+        if !fs::symlink_metadata(&src).map_err(|e| io_error(&src, e))?.is_file() {
+            return Err(tr(
+                "Isolated audio must be a regular file, not a link.",
+                "O áudio isolado precisa ser um arquivo regular, não um link.",
+            )
+            .into());
+        }
+        let mut input = File::open(&src).map_err(|e| io_error(&src, e))?;
+        let dest = to.join(name);
+        let mut output = pending.file(&dest)?;
+        io::copy(&mut input, &mut output).and_then(|_| output.sync_all()).map_err(|e| io_error(&dest, e))?;
+    }
+    Ok(())
+}
+
+/// Save a new library GP5. `original` may be inside or outside `repo`;
+/// nothing is written at its path, and no edit or transcription is replaced.
+/// Call off the UI thread (isolated tracks may be large). On success reload
+/// the returned path normally; on error the caller's score/history is intact.
+pub fn save_edited_copy(repo: &Path, original: &Path, score: &Score) -> Result<PathBuf, String> {
+    let bytes = edited_gp5(original, score)?;
+    let (meta, json) = metadata(original, score)?;
+    publish(repo, original, &meta, &bytes, &json)
+}
+
+fn publish(repo: &Path, original: &Path, meta: &TabMetadata, bytes: &[u8], json: &[u8]) -> Result<PathBuf, String> {
+    let stem = original.file_stem().unwrap_or_default().to_string_lossy();
+    // Use a single path component, never a title or a path from a sidecar.
+    let stem = if meta.origin == EDITED_ORIGIN {
+        stem.rsplit_once(" (edited ")
+            .filter(|(_, s)| s.strip_suffix(')').and_then(|s| s.parse::<u64>().ok()).is_some())
+            .map_or(&*stem, |(s, _)| s)
+    } else {
+        &stem
+    };
+    let stem: String = stem.chars().map(|c| if c.is_control() || "/\\:*?\"<>|".contains(c) { '_' } else { c }).collect();
+    let stem = &stem[..stem.floor_char_boundary(200)]; // leave room for the index and all extensions
+    fs::create_dir_all(repo).map_err(|e| io_error(repo, e))?;
+    for n in 1..=u64::MAX {
+        let path = repo.join(format!("{stem} (edited {n}).gp5"));
+        let Some(mut tab) = reserve_tab(&path).map_err(|e| io_error(&path, e))? else { continue };
+        let mut pending = Pending { files: vec![path.clone()], dir: None, committed: false };
+        let write = tab.write_all(bytes).and_then(|()| tab.sync_all());
+        drop(tab); // close before rollback (Windows)
+        write.map_err(|e| io_error(&path, e))?;
+        copy_tracks(original, &path, meta, &mut pending)?;
+        let sidecar = sidecar_path(&path);
+        let mut file = pending.file(&sidecar)?;
+        file.write_all(json).and_then(|()| file.sync_all()).map_err(|e| io_error(&sidecar, e))?;
+        pending.committed = true;
+        return Ok(path);
+    }
+    Err(tr("No free edited-copy name.", "Não há nome livre para a cópia editada.").into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::shared::tab::export::score_to_gp5;
+    use crate::shared::tab::import::load_score_file;
+    use crate::shared::tab::model::{Bend, FileSyncPoint, MasterBar, ScoreTrack, TabNote, TrackBar};
+    use crate::shared::tab::repository::{self as repo, SourceAudio, TrackAudio};
+    use crate::shared::tab::timeline::Timeline;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct Scratch(PathBuf);
+    impl Scratch {
+        fn new() -> Self {
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            loop {
+                let p = std::env::temp_dir().join(format!("gva-edits-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+                match fs::create_dir(&p) {
+                    Ok(()) => return Self(p),
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => panic!("{e}"),
+                }
+            }
+        }
+    }
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    // Synthetic two-voice tab; the upper voice's chord deliberately mixes
+    // explicit forte (90 before GP5 quantization) with implicit forte (95).
+    fn example() -> Score {
+        let note = |string, fret, velocity| TabNote { string, fret, velocity, ..Default::default() };
+        let beat = |notes| TabBeat { value: 1, duration: 3840, notes, ..Default::default() };
+        let bar = TrackBar { voices: vec![vec![beat(vec![note(2, 3, 90), note(1, 5, 95)])], vec![beat(vec![note(4, 7, 79)])]] };
+        let track = |name: &str| ScoreTrack {
+            name: name.into(),
+            tuning: vec![64, 59, 55, 50, 45, 40],
+            volume: 100,
+            program: 29,
+            bars: vec![bar.clone(); 2],
+            ..Default::default()
+        };
+        Score {
+            title: "Étude".into(),
+            artist: "Band".into(),
+            initial_tempo: 120.0,
+            bars: vec![MasterBar { numerator: 4, denominator: 4, tempo_changes: vec![(0, 120.0)], ..Default::default() }; 2],
+            tracks: vec![track("Guitar"), track("Guitar 2")],
+            ..Default::default()
+        }
+    }
+
+    fn first(score: &mut Score) -> &mut TabNote {
+        &mut score.tracks[0].bars[0].voices[0][0].notes[0]
+    }
+
+    #[test]
+    fn saves_external_gp5_twice_and_reopens_each_independent_edit() {
+        let scratch = Scratch::new();
+        let original = scratch.0.join("my.tab.gp5");
+        let repo = scratch.0.join("library");
+        let mut song = gp5_song(&example()).unwrap();
+        // None of these original GP5 header details can be rebuilt from Score.
+        song.copyright = "Synthetic notice".into();
+        song.channels[0].instrument = 73;
+        song.measure_headers[0].marker = Some(guitarpro::model::legacy::headers::Marker { title: "Verse".into(), color: 42 });
+        let original_bytes = song.write((5, 1, 0), None).unwrap();
+        fs::write(&original, &original_bytes).unwrap();
+        let mut model = load_score_file(&original).unwrap();
+        first(&mut model).fret = 9;
+        first(&mut model).bend = Some(Bend::up(4, true));
+        let one = save_edited_copy(&repo, &original, &model).unwrap();
+        first(&mut model).fret = 11;
+        let two = save_edited_copy(&repo, &original, &model).unwrap();
+        for (path, fret) in [(&one, 9), (&two, 11)] {
+            assert_eq!(path.parent(), Some(repo.as_path()));
+            assert_eq!(path.extension().unwrap(), "gp5");
+            let back = load_score_file(path).unwrap();
+            let vs = &back.tracks[0].bars[0].voices;
+            assert_eq!((vs[0][0].notes[0].fret, vs[0][0].notes[0].bend.clone()), (fret, Some(Bend::up(4, true))));
+            assert_eq!(vs[1][0].notes[0].fret, 7);
+            assert_eq!(back.tracks[1].bars[1].voices[1][0].notes[0].velocity, 79);
+            let mut native = Song::default();
+            native.read_gp5(&fs::read(path).unwrap()).unwrap();
+            assert_eq!(native.copyright, "Synthetic notice");
+            assert_eq!(native.channels[0].instrument, 73);
+            assert_eq!(native.measure_headers[0].marker.as_ref().unwrap().color, 42);
+        }
+        assert_ne!(one, two);
+        assert_eq!(fs::read(&original).unwrap(), original_bytes);
+        assert!(!sidecar_path(&original).exists());
+        let three = save_edited_copy(&repo, &two, &load_score_file(&two).unwrap()).unwrap();
+        assert_ne!(three, two);
+        assert_eq!(three.file_name().unwrap(), "my.tab (edited 3).gp5");
+        assert!(repo::list_tabs(&repo).iter().all(|(_, m)| m.origin == EDITED_ORIGIN));
+    }
+
+    #[test]
+    fn keeps_exact_sync_source_and_flac_after_retranscription() {
+        let scratch = Scratch::new();
+        let library = scratch.0.join("repo");
+        let mix_path = scratch.0.join("mix.flac");
+        let tone: Vec<_> = (0..8192).map(|i| (i as f32 * 0.1).sin() * 0.5).collect();
+        crate::backend::audio_file::write_flac_mono(&mix_path, &tone, 44_100).unwrap();
+        let hash = repo::file_sha256(&mix_path).unwrap();
+        let mut meta = TabMetadata {
+            version: METADATA_VERSION,
+            origin: "transcription".into(),
+            title: "Étude".into(),
+            source: SourceAudio {
+                path: Some(mix_path),
+                sha256: hash.clone(),
+                youtube_id: Some("synthetic-1".into()),
+                ..Default::default()
+            },
+            tracks: vec![TrackInfo { name: "Guitar".into(), stem: "guitar".into(), ..Default::default() }, TrackInfo::default()],
+            bar_audio_secs: vec![0.125, 2.1875, 4.25],
+            ..Default::default()
+        };
+        let original =
+            repo::save_with_audio(&library, &example(), &mut meta, &[Some(TrackAudio { samples: &tone, sample_rate: 44_100 }), None])
+                .unwrap();
+        let mut extra: Value = serde_json::from_slice(&fs::read(sidecar_path(&original)).unwrap()).unwrap();
+        extra["custom"] = "keep".into();
+        fs::write(sidecar_path(&original), serde_json::to_vec(&extra).unwrap()).unwrap();
+        let mut edit = load_score_file(&original).unwrap();
+        edit.tracks[0].bars[0].voices[0][0].notes.pop();
+        let copy = save_edited_copy(&library, &original, &edit).unwrap();
+        let saved = fs::read(&copy).unwrap();
+        let sidecar = fs::read(sidecar_path(&copy)).unwrap();
+        assert_eq!(serde_json::from_slice::<Value>(&sidecar).unwrap()["custom"], "keep");
+        let m = repo::load_metadata(&copy).unwrap();
+        assert_eq!(m.bar_audio_secs, meta.bar_audio_secs);
+        assert_eq!(m.source, meta.source);
+        assert_eq!(m.tracks[0].stem, "guitar");
+        assert_eq!(m.tracks[0].notes, 5);
+        assert_eq!(m.tracks[1].audio, None);
+        let tl = Timeline::build(&load_score_file(&copy).unwrap());
+        let sync = m.sync_map(&tl).unwrap();
+        for (t, anchor) in [0., 2., 4.].into_iter().zip(&m.bar_audio_secs) {
+            assert_eq!(sync.score_to_audio(t), *anchor);
+            assert_eq!(sync.audio_to_score(*anchor), t);
+        }
+        let stem = repo::track_audio_path(&copy, &m.tracks[0]).unwrap();
+        let flac = fs::read(repo::track_audio_path(&original, &meta.tracks[0]).unwrap()).unwrap();
+        assert_eq!(fs::read(&stem).unwrap(), flac);
+        assert_eq!(repo::find_by_audio_hash(&library, &hash).unwrap(), original);
+        assert_eq!(repo::find_by_youtube_id(&library, "synthetic-1").unwrap(), original);
+        assert_eq!(repo::youtube_tabs(&library)["synthetic-1"], original);
+        assert_eq!(repo::save(&library, &example(), &meta).unwrap(), original);
+        assert!(!track_audio_dir(&original).exists());
+        assert_eq!(repo::load_metadata(&copy).unwrap(), m);
+        assert_eq!(crate::backend::audio_file::decode_file(&stem).unwrap().samples.len(), tone.len());
+        // Once only the edit remains, even an exact hash AND basename match
+        // must allocate a new transcription, not select or truncate the edit.
+        fs::remove_file(&original).unwrap();
+        fs::remove_file(sidecar_path(&original)).unwrap();
+        assert!(repo::find_by_audio_hash(&library, &hash).is_none());
+        meta.title = copy.file_stem().unwrap().to_str().unwrap().into();
+        assert_ne!(repo::save(&library, &example(), &meta).unwrap(), copy);
+        assert_eq!(fs::read(copy).unwrap(), saved);
+        assert_eq!(fs::read(stem).unwrap(), flac);
+    }
+
+    #[test]
+    fn missing_second_attachment_rolls_back_and_the_edit_can_be_retried() {
+        let scratch = Scratch::new();
+        let original = scratch.0.join("source.gp5");
+        let repo = scratch.0.join("repo");
+        let source = score_to_gp5(&example()).unwrap();
+        fs::write(&original, &source).unwrap();
+        let metadata = br#"{"tracks":[{"audio":"a.flac"},{"audio":"b.flac"}]}"#;
+        fs::write(sidecar_path(&original), metadata).unwrap();
+        let tracks = track_audio_dir(&original);
+        fs::create_dir(&tracks).unwrap();
+        fs::write(tracks.join("a.flac"), b"first attachment").unwrap();
+        let mut model = load_score_file(&original).unwrap();
+        let previous = first(&mut model).clone();
+        first(&mut model).fret = 17;
+        assert!(save_edited_copy(&repo, &original, &model).is_err());
+        assert_eq!(fs::read_dir(&repo).unwrap().count(), 0);
+        assert_eq!(fs::read(&original).unwrap(), source);
+        assert_eq!(fs::read(sidecar_path(&original)).unwrap(), metadata);
+        assert_eq!(fs::read(tracks.join("a.flac")).unwrap(), b"first attachment");
+        // No failed save consumed the draft; it can still be undone or saved.
+        assert_eq!(first(&mut model).fret, 17);
+        let draft = std::mem::replace(first(&mut model), previous);
+        assert_eq!(first(&mut model).fret, 5);
+        *first(&mut model) = draft;
+        fs::write(tracks.join("b.flac"), b"second attachment").unwrap();
+        let ret = save_edited_copy(&repo, &original, &model).unwrap();
+        assert_eq!(first(&mut load_score_file(&ret).unwrap()).fret, 17);
+    }
+
+    #[test]
+    fn refuses_losses_and_damaged_sidecars_before_publishing() {
+        let scratch = Scratch::new();
+        let original = scratch.0.join("source.gp5");
+        let repo = scratch.0.join("repo");
+        fs::write(&original, score_to_gp5(&example()).unwrap()).unwrap();
+        let base = load_score_file(&original).unwrap();
+        let refuse = |edit: fn(&mut Score)| {
+            let mut model = base.clone();
+            edit(&mut model);
+            assert!(save_edited_copy(&repo, &original, &model).is_err());
+            assert!(!repo.exists());
+        };
+        refuse(|s| s.backing_audio = Some(vec![1]));
+        refuse(|s| s.sync_points.push(FileSyncPoint { bar: 0, occurrence: 0, audio_secs: 0.1 }));
+        refuse(|s| s.bars[0].tempo_changes.push((960, 80.0)));
+        refuse(|s| {
+            let v = &mut s.tracks[0].bars[0].voices;
+            v.push(v[1].clone());
+        });
+        refuse(|s| s.tracks[0].bars[0].voices[0][0].duration -= 10);
+        refuse(|s| s.tracks[0].bars[0].voices[0][0].start = 123);
+        refuse(|s| s.tracks[0].tuning.resize(8, 20));
+        refuse(|s| first(s).tap = true); // GP5 tap would affect both notes on this beat
+        for bad in ["{", r#"{"version":999}"#, r#"{"bar_audio_secs":[1,0,2]}"#, r#"{"bar_audio_secs":[0,1]}"#] {
+            fs::write(sidecar_path(&original), bad).unwrap();
+            assert!(save_edited_copy(&repo, &original, &base).is_err());
+            assert!(!repo.exists());
+        }
+        fs::remove_file(sidecar_path(&original)).unwrap();
+        // An effect present on disk but not represented in Score must not
+        // disappear just because a model-only round trip would succeed.
+        let mut extra = gp5_song(&example()).unwrap();
+        extra.tracks[1].measures[1].voices[0].beats[0].effect.fade_in = true;
+        fs::write(&original, extra.write((5, 1, 0), None).unwrap()).unwrap();
+        assert!(save_edited_copy(&repo, &original, &load_score_file(&original).unwrap()).is_err());
+        for format in [b"PK\x03\x04".as_slice(), b"BCFZ", b"not a GP5 file"] {
+            fs::write(&original, format).unwrap();
+            assert!(save_edited_copy(&repo, &original, &base).is_err());
+        }
+        assert!(!repo.exists());
+    }
+
+    #[test]
+    fn keeps_original_decimal_anchors_and_accepts_a_sparse_sidecar() {
+        let scratch = Scratch::new();
+        let original = scratch.0.join("song.gp5");
+        let repo = scratch.0.join("repo");
+        fs::write(&original, score_to_gp5(&example()).unwrap()).unwrap();
+        let model = load_score_file(&original).unwrap();
+        let anchors = "[0.19364061778541416, 2.13456300000000001, 4.1999999999999998]";
+        let original_json = format!(r#"{{ "bar_audio_secs" : {anchors}, "nested":{{"odd":"}},\"x"}}, "origin":"transcription" }}"#);
+        fs::write(sidecar_path(&original), original_json).unwrap();
+        let saved = save_edited_copy(&repo, &original, &model).unwrap();
+        let json = fs::read_to_string(sidecar_path(&saved)).unwrap();
+        assert!(json.contains(anchors));
+        let metadata = repo::load_metadata(&saved).unwrap();
+        assert_eq!(metadata.origin, EDITED_ORIGIN);
+        assert_eq!(metadata.bar_audio_secs, repo::load_metadata(&original).unwrap().bar_audio_secs);
+        assert!(metadata.tracks.is_empty());
+        assert_eq!(serde_json::from_str::<Value>(&json).unwrap()["nested"]["odd"], "},\"x");
+    }
+
+    #[test]
+    fn simultaneous_saves_respect_existing_files_and_orphan_siblings() {
+        let scratch = Scratch::new();
+        let original = scratch.0.join("source.gp5");
+        fs::write(&original, score_to_gp5(&example()).unwrap()).unwrap();
+        let repo = &scratch.0;
+        let occupied = repo.join("source (edited 1).gp5");
+        fs::write(&occupied, b"unrelated GP5").unwrap();
+        let orphan = repo.join("source (edited 2).gvtab.json");
+        fs::write(&orphan, b"orphan sidecar").unwrap();
+        let tracks = repo.join("source (edited 3).tracks");
+        fs::create_dir(&tracks).unwrap();
+        fs::write(tracks.join("keep"), b"orphan stem").unwrap();
+        let model = load_score_file(&original).unwrap();
+        let paths = std::thread::scope(|scope| {
+            let jobs: Vec<_> = (0..4).map(|_| scope.spawn(|| save_edited_copy(repo, &original, &model).unwrap())).collect();
+            jobs.into_iter().map(|j| j.join().unwrap()).collect::<HashSet<_>>()
+        });
+        assert_eq!(paths.len(), 4);
+        for path in paths {
+            assert!(load_score_file(&path).is_ok());
+        }
+        assert_eq!(fs::read(occupied).unwrap(), b"unrelated GP5");
+        assert_eq!(fs::read(orphan).unwrap(), b"orphan sidecar");
+        assert_eq!(fs::read(tracks.join("keep")).unwrap(), b"orphan stem");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn neither_follows_dangling_destination_links_nor_copies_external_tracks() {
+        use std::os::unix::fs::symlink;
+        let scratch = Scratch::new();
+        let original = scratch.0.join("song.gp5");
+        let dest = scratch.0.join("repo");
+        fs::create_dir(&dest).unwrap();
+        fs::write(&original, score_to_gp5(&example()).unwrap()).unwrap();
+        let model = load_score_file(&original).unwrap();
+        let link = dest.join("song (edited 1).gvtab.json");
+        let nowhere = scratch.0.join("absent");
+        symlink(&nowhere, &link).unwrap();
+        let safe = save_edited_copy(&dest, &original, &model).unwrap();
+        assert_ne!(sidecar_path(&safe), link);
+        assert!(link.is_symlink() && !nowhere.exists());
+        fs::create_dir(track_audio_dir(&original)).unwrap();
+        symlink(&original, track_audio_dir(&original).join("external")).unwrap();
+        let initial_files = fs::read_dir(&dest).unwrap().count();
+        for name in ["external", "../song.gp5", "..\\outside", "/outside", "C:outside"] {
+            let bad = serde_json::json!({"tracks":[{"audio":name},{}]});
+            fs::write(sidecar_path(&original), serde_json::to_vec(&bad).unwrap()).unwrap();
+            assert!(save_edited_copy(&dest, &original, &model).is_err());
+            assert_eq!(fs::read_dir(&dest).unwrap().count(), initial_files);
+        }
+    }
+}

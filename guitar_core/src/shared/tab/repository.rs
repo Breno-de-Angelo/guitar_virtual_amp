@@ -13,7 +13,8 @@
 //! songs already transcribed and, later, to match recordings across users).
 
 use std::collections::HashMap;
-use std::io::Read;
+use std::fs::File;
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -28,6 +29,7 @@ use crate::trf;
 
 pub const SIDECAR_EXTENSION: &str = "gvtab.json";
 pub const METADATA_VERSION: u32 = 1;
+pub const EDITED_ORIGIN: &str = "edited";
 
 pub fn default_repository_dir() -> Option<PathBuf> {
     app_data_dir().map(|d| d.join("tab_repository"))
@@ -110,13 +112,29 @@ pub fn write_track_audio(tab_path: &Path, meta: &mut TabMetadata, audio: &[Optio
     }
 }
 
+/// Stage a replacement without ever opening an existing path for writing:
+/// an old `.part` could be a link to a protected copy (or another file).
+fn replace_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    for n in 0..=u64::MAX {
+        let temp = path.with_added_extension(if n == 0 { "part".into() } else { format!("part.{n}") });
+        let mut file = match File::create_new(&temp) {
+            Ok(file) => file,
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        };
+        let written = file.write_all(bytes).and_then(|()| file.sync_all());
+        drop(file);
+        let result = written.and_then(|()| std::fs::rename(&temp, path));
+        if result.is_err() { let _ = std::fs::remove_file(temp); }
+        return result;
+    }
+    Err(io::ErrorKind::AlreadyExists.into())
+}
+
 /// Rewrites a tab's sidecar (e.g. after [`write_track_audio`]).
 pub fn save_metadata(tab_path: &Path, meta: &TabMetadata) -> Result<(), String> {
     let json = serde_json::to_string_pretty(meta).map_err(|e| e.to_string())?;
-    let path = sidecar_path(tab_path);
-    let temp = path.with_extension("json.part");
-    std::fs::write(&temp, json)
-        .and_then(|()| std::fs::rename(&temp, &path))
+    replace_file(&sidecar_path(tab_path), json.as_bytes())
         .map_err(|e| trf!("error saving the metadata: {e}", "erro ao gravar os metadados: {e}"))
 }
 
@@ -126,7 +144,8 @@ pub struct TabMetadata {
     pub version: u32,
     pub title: String,
     pub artist: String,
-    /// "transcription" for tabs made by the app, "import" for others.
+    /// "transcription" for tabs made by the app, "import" for others, or
+    /// [`EDITED_ORIGIN`] for a protected user edit.
     pub origin: String,
     pub created_unix: u64,
     pub source: SourceAudio,
@@ -204,16 +223,17 @@ fn tabs(dir: &Path) -> impl Iterator<Item = (PathBuf, TabMetadata)> + '_ {
         })
 }
 
-/// First tab in `dir` whose sidecar satisfies `matches`.
+/// First unedited tab in `dir` whose sidecar satisfies `matches`. An edit
+/// retains its source identity, but is never a transcription replacement.
 fn find_tab(dir: &Path, matches: impl Fn(&TabMetadata) -> bool) -> Option<PathBuf> {
-    tabs(dir).find_map(|(path, meta)| matches(&meta).then_some(path))
+    tabs(dir).find_map(|(path, meta)| (meta.origin != EDITED_ORIGIN && matches(&meta)).then_some(path))
 }
 
 /// Tabs in `dir` made from YouTube videos, by video ID (one folder scan,
 /// for marking search results that already have a tab).
 pub fn youtube_tabs(dir: &Path) -> HashMap<String, PathBuf> {
     tabs(dir)
-        .filter(|(path, _)| path.is_file())
+        .filter(|(path, meta)| meta.origin != EDITED_ORIGIN && path.is_file())
         .filter_map(|(path, meta)| Some((meta.source.youtube_id?, path)))
         .collect()
 }
@@ -266,6 +286,23 @@ fn display_stem(meta: &TabMetadata) -> String {
     }
 }
 
+/// Atomically claims a fresh tab name. The sidecar and tracks folder may
+/// outlive a deleted GP5; those names (even dangling links) are taken too.
+pub(super) fn reserve_tab(path: &Path) -> io::Result<Option<File>> {
+    for sibling in [path.to_owned(), sidecar_path(path), track_audio_dir(path)] {
+        match std::fs::symlink_metadata(sibling) {
+            Ok(_) => return Ok(None),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+            Err(e) => return Err(e),
+        }
+    }
+    match File::create_new(path) {
+        Ok(file) => Ok(Some(file)),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
 /// Writes the tab and its sidecar into `dir`. A tab made from the same
 /// audio file is replaced; a different song with the same name gets a
 /// numbered file. Returns the `.gp5` path.
@@ -279,24 +316,29 @@ pub fn save_with_audio(dir: &Path, score: &Score, meta: &mut TabMetadata, audio:
     std::fs::create_dir_all(dir)
         .map_err(|e| trf!("couldn't create {}: {e}", "não foi possível criar {}: {e}", dir.display()))?;
     let bytes = score_to_gp5(score)?;
-    let path = match find_by_audio_hash(dir, &meta.source.sha256)
+    let save_error = |e: io::Error| trf!("error saving the tab: {e}", "erro ao gravar a tab: {e}");
+    let path = if let Some(existing) = find_by_audio_hash(dir, &meta.source.sha256)
         .filter(|_| !meta.source.sha256.is_empty())
     {
-        Some(existing) => existing,
-        None => {
-            let stem = display_stem(meta);
-            let mut candidate = dir.join(format!("{stem}.gp5"));
-            let mut n = 2;
-            while candidate.exists() || sidecar_path(&candidate).exists() {
-                candidate = dir.join(format!("{stem} ({n}).gp5"));
-                n += 1;
+        replace_file(&existing, &bytes).map_err(save_error)?;
+        existing
+    } else {
+        let stem = display_stem(meta);
+        let mut n = 1u64;
+        loop {
+            let name = if n == 1 { format!("{stem}.gp5") } else { format!("{stem} ({n}).gp5") };
+            let candidate = dir.join(name);
+            if let Some(mut file) = reserve_tab(&candidate).map_err(save_error)? {
+                if let Err(e) = file.write_all(&bytes) {
+                    drop(file);
+                    let _ = std::fs::remove_file(&candidate);
+                    return Err(save_error(e));
+                }
+                break candidate;
             }
-            candidate
+            n += 1;
         }
     };
-    let temp = path.with_extension("gp5.part");
-    std::fs::write(&temp, bytes).map_err(|e| trf!("error saving the tab: {e}", "erro ao gravar a tab: {e}"))?;
-    std::fs::rename(&temp, &path).map_err(|e| trf!("error saving the tab: {e}", "erro ao gravar a tab: {e}"))?;
     // Replaces the old tab's tracks (or removes them when there are none).
     write_track_audio(&path, meta, audio);
     save_metadata(&path, meta)?;
@@ -420,6 +462,33 @@ mod tests {
         assert_eq!(by_video.len(), 1);
         assert_eq!(by_video.get("M4uG1MmZVl0"), Some(&third));
         assert!(youtube_tabs(&dir.join("missing")).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn second_voice_only_edit_survives_linked_retranscription_staging_paths() {
+        let dir = std::env::temp_dir().join(format!("gva_voice2_stage_{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let m = meta("same recording");
+        let original = save(&dir, &score(), &m).unwrap();
+        let mut gp = super::super::export::gp5_song(&score()).unwrap();
+        gp.tracks[0].measures[0].voices.swap(0, 1); // genuine zero-beat first voice
+        std::fs::write(&original, gp.write((5, 1, 0), None).unwrap()).unwrap();
+        let mut edit = load_score_file(&original).unwrap();
+        edit.tracks[0].bars[0].voices[1][0].notes[0].fret = 8;
+        let copy = super::super::edited_copy::save_edited_copy(&dir, &original, &edit).unwrap();
+        let back = load_score_file(&copy).unwrap();
+        assert!(back.tracks[0].bars[0].voices[0].is_empty());
+        assert_eq!(back.tracks[0].bars[0].voices[1][0].notes[0].fret, 8);
+        assert_eq!(back.bars[0].tempo_changes, vec![(0, 120.0)]);
+
+        let tab = std::fs::read(&copy).unwrap();
+        let json = std::fs::read(sidecar_path(&copy)).unwrap();
+        std::fs::hard_link(&copy, original.with_added_extension("part")).unwrap();
+        std::fs::hard_link(sidecar_path(&copy), sidecar_path(&original).with_added_extension("part")).unwrap();
+        assert_eq!(save(&dir, &score(), &m).unwrap(), original);
+        assert_eq!(std::fs::read(&copy).unwrap(), tab);
+        assert_eq!(std::fs::read(sidecar_path(&copy)).unwrap(), json);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
