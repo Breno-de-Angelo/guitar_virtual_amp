@@ -2,7 +2,7 @@
 //! technique and the ordinary bar heat map remain legible underneath.
 
 use crate::frontend::lib::practice_technique::{
-    LastTechnique, RetryTarget, TechniquePractice, VibratoCue,
+    BendMiss, BendStage, LastTechnique, RetryTarget, TechniquePractice, VibratoCue,
 };
 use crate::shared::i18n::tr;
 use crate::trf;
@@ -62,7 +62,46 @@ fn feedback(last: &LastTechnique) -> String {
         tr("miss", "erro")
     };
     let mut label = trf!("{name}: {verdict}", "{name}: {verdict}");
-    if let Some(bend) = last.bend {
+    if let Some(miss) = last.bend_miss {
+        match miss {
+            BendMiss::NoClearPitch => {
+                label.push_str(tr(" · no clear pitch", " · sem altura definida"))
+            }
+            BendMiss::Pitch {
+                stage,
+                played,
+                target,
+            } => {
+                let where_ = match stage {
+                    BendStage::Attack => tr("start", "início"),
+                    BendStage::PreBend => tr("at pick attack", "na palhetada"),
+                    BendStage::Rise => tr("rise", "subida"),
+                    BendStage::Release => tr("release", "soltura"),
+                    BendStage::Hold => tr("final hold", "sustentação final"),
+                };
+                label.push_str(&trf!(
+                    " · {where_} {played:+} / target {target:+} cents",
+                    " · {where_} {played:+} / alvo {target:+} cents"
+                ));
+                let action = match stage {
+                    BendStage::Release if played > target => tr("release farther", "solte mais"),
+                    BendStage::Release => tr("release less", "solte menos"),
+                    BendStage::PreBend if played < target => {
+                        tr("bend higher before picking", "suba mais antes de palhetar")
+                    }
+                    BendStage::PreBend => {
+                        tr("bend less before picking", "suba menos antes de palhetar")
+                    }
+                    BendStage::Attack => tr("start on the written fret", "comece na casa indicada"),
+                    BendStage::Hold => tr("hold the target pitch", "sustente a altura indicada"),
+                    BendStage::Rise if played < target => tr("bend higher", "suba mais"),
+                    BendStage::Rise => tr("bend less", "suba menos"),
+                };
+                label.push_str(" · ");
+                label.push_str(action);
+            }
+        }
+    } else if let Some(bend) = last.bend {
         if last.hit
             && let Some(ms) = bend.reached_ms
         {

@@ -11,7 +11,7 @@ mod tests;
 pub(super) use feedback::Grade;
 use feedback::Observation;
 pub(crate) use feedback::RetryTarget;
-pub(crate) use feedback::{LastTechnique, VibratoCue, VibratoReading};
+pub(crate) use feedback::{BendMiss, BendStage, LastTechnique, VibratoCue, VibratoReading};
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::f64::consts::TAU;
@@ -138,6 +138,7 @@ impl TechniquePractice {
             hint: check.hint(),
             hit: reading.hit,
             bend: reading.bend,
+            bend_miss: reading.bend_miss,
             vibrato: reading.vibrato,
         })
     }
@@ -258,11 +259,15 @@ impl Goal {
         let mut reading = Observation::default();
         for (i, check) in self.checks.iter().enumerate() {
             let passed = match check {
-                Check::Bend(bend) => bend_landed(
-                    note,
-                    bend,
-                    self.checks.iter().any(|c| matches!(c, Check::Vibrato)),
-                ),
+                Check::Bend(bend) => {
+                    reading.bend_miss = bend_landed(
+                        note,
+                        bend,
+                        self.checks.iter().any(|c| matches!(c, Check::Vibrato)),
+                    )
+                    .err();
+                    reading.bend_miss.is_none()
+                }
                 Check::SlideIn(from) => slide(
                     note,
                     if *from == SlideIn::FromBelow {
@@ -466,37 +471,27 @@ fn edge_pitch(note: &[Point], tail: bool) -> Option<f64> {
     }
 }
 
-fn bend_landed(note: &[Point], bend: &Bend, with_vibrato: bool) -> bool {
-    let Some(start) = edge_pitch(note, false) else {
-        return false;
-    };
-    let Some(end) = bend.points.last() else {
-        return false;
-    };
-    let Some((first, last)) = note.first().zip(note.last()) else {
-        return false;
-    };
+fn bend_landed(note: &[Point], bend: &Bend, with_vibrato: bool) -> Result<(), BendMiss> {
+    let start = edge_pitch(note, false).ok_or(BendMiss::NoClearPitch)?;
+    let end = bend.points.last().ok_or(BendMiss::NoClearPitch)?;
+    let (first, last) = note
+        .first()
+        .zip(note.last())
+        .ok_or(BendMiss::NoClearPitch)?;
     let len = (last.t - first.t).max(HOP);
     let voiced = note.iter().filter(|p| p.cents.is_some()).count();
     if voiced < 4 || voiced * 2 < note.len() {
-        return false;
+        return Err(BendMiss::NoClearPitch);
     }
-    // The first YIN window straddles an immediately moving string. Allow
-    // its small travel here, but still require an actual fretted/prebent start.
-    if (start - 50.0 * f64::from(bend.prebend())).abs() > 40.0 {
-        return false;
-    }
-    let end_cents = 50.0 * f64::from(end.1);
-    let final_pitch = if with_vibrato {
-        quantile(
-            note[note.len() * 2 / 3..].iter().filter_map(|p| p.cents),
-            0.5,
-        )
-    } else {
-        edge_pitch(note, true)
-    };
-    if final_pitch.is_none_or(|p| (p - end_cents).abs() > BEND_CENTS) {
-        return false;
+    // Keep the original attack allowance for a window straddling a moving string.
+    let origin = 50.0 * f64::from(bend.prebend());
+    if (start - origin).abs() > 40.0 {
+        let stage = if bend.prebend() > 0 {
+            BendStage::PreBend
+        } else {
+            BendStage::Attack
+        };
+        return Err(BendMiss::pitch(stage, start, origin));
     }
     // Visit every high/low turn in notated order. A transient crossing of
     // the target en route to a much sharper pitch is not a landed bend.
@@ -518,11 +513,38 @@ fn bend_landed(note: &[Point], bend: &Bend, with_vibrato: bool) -> bool {
         } else {
             0.06
         };
-        if quantile(region, q).is_none_or(|p| (p - f64::from(m.to) * 50.0).abs() > BEND_CENTS) {
-            return false;
+        let measured = quantile(region, q).ok_or(BendMiss::NoClearPitch)?;
+        let target = f64::from(m.to) * 50.0;
+        if (measured - target).abs() > BEND_CENTS {
+            let stage = if m.to > m.from {
+                BendStage::Rise
+            } else {
+                BendStage::Release
+            };
+            return Err(BendMiss::pitch(stage, measured, target));
         }
     }
-    true
+    // A correct peak doesn't imply a correct final position. Report the
+    // played pitch here, not the (possibly perfect) peak of the whole bend.
+    let end_cents = 50.0 * f64::from(end.1);
+    let final_pitch = if with_vibrato {
+        quantile(
+            note[note.len() * 2 / 3..].iter().filter_map(|p| p.cents),
+            0.5,
+        )
+    } else {
+        edge_pitch(note, true)
+    }
+    .ok_or(BendMiss::NoClearPitch)?;
+    if (final_pitch - end_cents).abs() > BEND_CENTS {
+        let stage = if bend.released() {
+            BendStage::Release
+        } else {
+            BendStage::Hold
+        };
+        return Err(BendMiss::pitch(stage, final_pitch, end_cents));
+    }
+    Ok(())
 }
 
 /// Require a directed, voiced path through the interval, not two unrelated

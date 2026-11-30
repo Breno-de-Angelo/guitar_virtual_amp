@@ -23,6 +23,7 @@ pub(super) struct Observation {
     pub hit: bool,
     pub focus: usize, // first missed check, or first checked technique
     pub bend: Option<BendReading>,
+    pub bend_miss: Option<BendMiss>,
     pub vibrato: Option<VibratoReading>,
 }
 impl Default for Observation {
@@ -31,6 +32,7 @@ impl Default for Observation {
             hit: true,
             focus: 0,
             bend: None,
+            bend_miss: None,
             vibrato: None,
         }
     }
@@ -71,6 +73,7 @@ pub(crate) struct LastTechnique {
     pub hit: bool,
     pub hint: &'static str,
     pub bend: Option<BendReading>,
+    pub bend_miss: Option<BendMiss>,
     pub vibrato: Option<VibratoReading>,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -89,6 +92,34 @@ pub(crate) enum VibratoCue {
 pub(crate) struct VibratoReading {
     pub cue: VibratoCue,
     pub motion: Option<(f64, f64)>, // Hz, cents
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BendStage {
+    Attack,
+    PreBend,
+    Rise,
+    Release,
+    Hold,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BendMiss {
+    NoClearPitch,
+    Pitch {
+        stage: BendStage,
+        played: i32,
+        target: i32,
+    },
+}
+impl BendMiss {
+    pub(super) fn pitch(stage: BendStage, played: f64, target: f64) -> Self {
+        Self::Pitch {
+            stage,
+            played: played.round() as i32,
+            target: target.round() as i32,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]

@@ -32,7 +32,10 @@ const STRING: u8 = 2;
 const FRETS: [Option<i16>; 6] = [None, Some(10), None, Some(8), None, None];
 const BLOCK: usize = 800; // one 60 Hz UI frame at 48 kHz, below the 4096-sample input queue
 
-fn write_tab(scratch: &Path, vibrato: bool) -> PathBuf {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Study { Bend, Release, Vibrato }
+
+fn write_tab(scratch: &Path, study: Study) -> PathBuf {
     let beats = FRETS
         .iter()
         .enumerate()
@@ -45,8 +48,12 @@ fn write_tab(scratch: &Path, vibrato: bool) -> PathBuf {
                     string: STRING,
                     fret,
                     velocity: 96,
-                    bend: (!vibrato).then(|| Bend { points: vec![(0, 0), (2, 0), (5, 4), (12, 4)] }),
-                    vibrato,
+                    bend: match study {
+                        Study::Bend => Some(Bend { points: vec![(0, 0), (2, 0), (5, 4), (12, 4)] }),
+                        Study::Release => Some(Bend::up(4, true)),
+                        Study::Vibrato => None,
+                    },
+                    vibrato: study == Study::Vibrato,
                     ..Default::default()
                 })
                 .into_iter()
@@ -54,7 +61,7 @@ fn write_tab(scratch: &Path, vibrato: bool) -> PathBuf {
             ..Default::default()
         })
         .collect();
-    let title = if vibrato { "Vibrato Study" } else { "Two Bends" };
+    let title = match study { Study::Vibrato => "Vibrato Study", Study::Release => "Bend and Release", Study::Bend => "Two Bends" };
     let score = Score {
         title: title.into(),
         artist: "Guitar Virtual Amp".into(),
@@ -129,7 +136,7 @@ fn write_soundfont(scratch: &Path) -> PathBuf {
 
 /// Deterministic dry guitar: a picked fundamental and two partials, with a
 /// continuous oscillator phase through the glide. Both notes start in tune.
-fn guitar_di(rate: f64, vibrato: bool, corrected: bool) -> Vec<i16> {
+fn guitar_di(rate: f64, study: Study, corrected: bool) -> Vec<i16> {
     let beat = (60.0 / BPM * rate).round() as usize;
     let mut di = vec![0; FRETS.len() * beat];
     for (i, fret) in FRETS.into_iter().enumerate() {
@@ -139,9 +146,16 @@ fn guitar_di(rate: f64, vibrato: bool, corrected: bool) -> Vec<i16> {
         for (j, sample) in di[i * beat..(i + 1) * beat].iter_mut().enumerate() {
             let position = 12.0 * j as f64 / beat as f64;
             let t = j as f64 / rate;
-            let modulation = if vibrato {
-                0.32 * (TAU * (if i == 1 || corrected { 5.5 } else { 9.5 }) * t).sin()
-            } else if i == 1 || corrected { 2.0 * ((position - 2.0) / 3.0).clamp(0.0, 1.0) } else { 0.0 };
+            let modulation = match study {
+                Study::Vibrato => 0.32 * (TAU * (if i == 1 || corrected { 5.5 } else { 9.5 }) * t).sin(),
+                Study::Release => {
+                    let up = ((position - 0.6) / 2.4).clamp(0.0, 1.0);
+                    let down = if i == 1 || corrected { ((position - 6.0) / 3.0).clamp(0.0, 1.0) } else { 0.0 };
+                    2.0 * (up - down)
+                }
+                Study::Bend if i == 1 || corrected => 2.0 * ((position - 2.0) / 3.0).clamp(0.0, 1.0),
+                Study::Bend => 0.0,
+            };
             let hz = 440.0 * 2.0f64.powf((root + modulation - 69.0) / 12.0);
             let release = ((beat - j) as f64 / (0.015 * rate)).min(1.0);
             let envelope = (t / 0.005).min(1.0) * (-1.5 * t).exp() * release;
@@ -173,7 +187,8 @@ fn visible_text(app: &App) -> impl Iterator<Item = (&str, egui::Color32)> {
     })
 }
 
-fn shot(dir: &Path, name: &str, size: egui::Vec2, settings: AppSettings, di: &[i16], wet_monitor: bool, vibrato: bool) {
+fn shot(dir: &Path, name: &str, size: egui::Vec2, settings: AppSettings, di: &[i16], wet_monitor: bool, study: Study) {
+    let vibrato = study == Study::Vibrato;
     let (tx, rx) = bounded(VISUALIZER_CHANNEL_SAMPLES);
     let mut setup = AudioSetup::without_audio(tx);
     setup.configured_latency_secs = 0.0; // no device buffers between the sample and its score time
@@ -249,9 +264,14 @@ fn shot(dir: &Path, name: &str, size: egui::Vec2, settings: AppSettings, di: &[i
         let bends: Vec<_> = visible_text(&app).filter_map(|(s, color)| (s == "full").then_some(color)).collect();
         assert!(matches!(bends.as_slice(), [hit, miss] if hit.g() > hit.r() && miss.r() > miss.g()), "{name}: wrong bend marks: {bends:?}");
     }
-    let retry = match vibrato {
-        true => tr("Retry Vibrato · bar 1", "Repetir Vibrato · compasso 1"),
-        false => tr("Retry Bend · bar 1", "Repetir Bend · compasso 1"),
+    let retry = match study {
+        Study::Vibrato => tr("Retry Vibrato · bar 1", "Repetir Vibrato · compasso 1"),
+        Study::Bend => tr("Retry Bend · bar 1", "Repetir Bend · compasso 1"),
+        Study::Release => {
+            let text = labels.join(" ");
+            assert!(text.contains(tr("release farther", "solte mais")) && text.contains(tr("target +0 cents", "alvo +0 cents")), "{name}: release correction not visible: {labels:?}");
+            tr("Retry Bend and release · bar 1", "Repetir Bend com soltura · compasso 1")
+        }
     };
     assert!(labels.contains(&retry), "{name}: retry button not visible: {labels:?}");
     save(&mut app, dir, name);
@@ -264,7 +284,7 @@ fn shot(dir: &Path, name: &str, size: egui::Vec2, settings: AppSettings, di: &[i
     let landed = player.status().score_secs();
     let error = (landed - 1.0).abs() * f64::from(rate);
     assert!(player.status().playing() && error <= 1.0, "{name}: retry landed at {landed}, error {error} frames");
-    let corrected = guitar_di(f64::from(rate), vibrato, true);
+    let corrected = guitar_di(f64::from(rate), study, true);
     for block in corrected[(landed * f64::from(rate)).round() as usize..].chunks(BLOCK) {
         for &sample in block { input.try_send(sample).expect("unbroken retry DI"); }
         output.render(block.len());
@@ -281,13 +301,15 @@ fn shot(dir: &Path, name: &str, size: egui::Vec2, settings: AppSettings, di: &[i
     save(&mut app, dir, &format!("{name}_retried"));
 }
 
-pub(super) fn shots(dir: &Path, scratch: &Path, wet_monitor: bool, vibrato: bool) {
+pub(super) fn shots(dir: &Path, scratch: &Path, filter: &str) {
+    let study = match filter { "technique_release" => Study::Release, "technique_vibrato" => Study::Vibrato, _ => Study::Bend };
+    let wet_monitor = filter != "technique";
     std::fs::create_dir_all(scratch).expect("create scratch folder for the exercise");
-    let tab = write_tab(scratch, vibrato);
+    let tab = write_tab(scratch, study);
     let bank = write_soundfont(scratch);
     let lang = language();
     let suffix = if lang == LanguagePref::Portuguese { "pt" } else { "en" };
-    let di = guitar_di(f64::from(GLOBAL_CONFIG.sample_rate), vibrato, false);
+    let di = guitar_di(f64::from(GLOBAL_CONFIG.sample_rate), study, false);
     for (layout, size) in [("wide", WIDE), ("phone", PHONE)] {
         for (mode, theme) in [("dark", ThemePref::Dark), ("light", ThemePref::Light)] {
             let mut settings = AppSettings::default();
@@ -300,8 +322,8 @@ pub(super) fn shots(dir: &Path, scratch: &Path, wet_monitor: bool, vibrato: bool
             settings.practice.tolerance_ms = 40.0; // the performance and the score share one clock
             settings.last_tab = Some(tab.clone());
             settings.soundfont_path = Some(bank.clone());
-            let study = if vibrato { "vibrato" } else { "technique" };
-            shot(dir, &format!("{study}_{layout}_{mode}_{suffix}"), size, settings, &di, wet_monitor, vibrato);
+            let prefix = match study { Study::Bend => "technique", Study::Release => "release", Study::Vibrato => "vibrato" };
+            shot(dir, &format!("{prefix}_{layout}_{mode}_{suffix}"), size, settings, &di, wet_monitor, study);
         }
     }
 }

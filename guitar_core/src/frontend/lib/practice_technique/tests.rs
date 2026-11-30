@@ -1,3 +1,4 @@
+mod bend_stages;
 mod retry;
 mod vibrato_readout;
 
