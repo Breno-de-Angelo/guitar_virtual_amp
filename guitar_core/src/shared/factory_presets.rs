@@ -28,6 +28,9 @@ const FACTORY_PRESET_JSON: &[&str] = &[
     include_str!("../../assets/presets/factory/rockabilly_slapback.json"),
     include_str!("../../assets/presets/factory/metal_djent.json"),
     include_str!("../../assets/presets/factory/ambient_pad_looper.json"),
+    include_str!("../../assets/presets/factory/velvet_fuzz.json"),
+    include_str!("../../assets/presets/factory/touch_funk.json"),
+    include_str!("../../assets/presets/factory/tidal_tremolo.json"),
 ];
 
 /// Parses every embedded factory preset. Malformed entries are skipped rather

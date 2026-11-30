@@ -1,0 +1,31 @@
+{
+  "name": "Velvet Fuzz",
+  "author": "Factory",
+  "pedals": [
+    {
+      "enabled": true,
+      "Fuzz": {
+        "sustain": 0.76,
+        "bias": 0.18,
+        "tone": 0.42,
+        "level": 0.48
+      }
+    },
+    {
+      "enabled": true,
+      "TapeEcho": {
+        "time_ms": 340.0,
+        "feedback": 0.26,
+        "wow": 0.18,
+        "drive": 0.26,
+        "mix": 0.18
+      }
+    }
+  ],
+  "tags": [
+    "fuzz",
+    "lead"
+  ],
+  "song": null,
+  "artist": null
+}

@@ -8,9 +8,20 @@ use guitar_core::shared::pedals::{
     AmpParams, AmpVoicing, CabinetParams, ChorusParams, CompressorParams, DelayParams,
     DistortionParams, EqParams, LooperCommand, LooperParams, NoiseGateParams, OctaverParams,
     PedalDescription, PedalInstance, PhaserParams, PitchShifterParams, ReverbParams,
-    TremoloParams, WahWahParams,
+    TremoloParams, WahWahParams, EnvelopeFilterParams, FuzzParams, HarmonicTremoloParams, TapeEchoParams,
 };
 use guitar_core::shared::preset::{sanitize_file_stem, save_to_file, Preset};
+
+#[cfg(test)]
+#[test]
+fn pedal_palette_matches_the_embedded_factory_pack() {
+    let embedded = guitar_core::shared::factory_presets::factory_presets();
+    let generated = factory_presets();
+    for name in ["Velvet Fuzz", "Touch Funk", "Tidal Tremolo"] {
+        let source = generated.iter().find(|p| p.name == name).expect("generator recipe");
+        assert_eq!(embedded.iter().find(|p| p.name == name), Some(source), "{name}");
+    }
+}
 
 fn preset(
     name: &str,
@@ -482,6 +493,27 @@ fn factory_presets() -> Vec<Preset> {
                     max_loop_seconds: 30.0,
                     command: LooperCommand::Idle,
                 }),
+            ],
+        ),
+        preset(
+            "Velvet Fuzz", &["fuzz", "lead"], None, None,
+            vec![
+                PedalDescription::Fuzz(FuzzParams { sustain: 0.76, bias: 0.18, tone: 0.42, level: 0.48 }),
+                PedalDescription::TapeEcho(TapeEchoParams { time_ms: 340.0, feedback: 0.26, wow: 0.18, drive: 0.26, mix: 0.18 }),
+            ],
+        ),
+        preset(
+            "Touch Funk", &["funk", "touch-wah"], None, None,
+            vec![
+                PedalDescription::EnvelopeFilter(EnvelopeFilterParams { sensitivity: 0.82, base_hz: 230.0, resonance: 2.2, release_ms: 95.0, mix: 0.76 }),
+                PedalDescription::Amp(AmpParams { gain: 1.2, mid: 1.5, treble: 0.5, ..Default::default() }),
+            ],
+        ),
+        preset(
+            "Tidal Tremolo", &["ambient", "harmonic-tremolo", "tape"], None, None,
+            vec![
+                PedalDescription::HarmonicTremolo(HarmonicTremoloParams { rate_hz: 2.4, depth: 0.84, crossover_hz: 720.0 }),
+                PedalDescription::TapeEcho(TapeEchoParams { time_ms: 208.0, feedback: 0.52, wow: 0.48, drive: 0.55, mix: 0.3 }),
             ],
         ),
     ]

@@ -1,0 +1,31 @@
+{
+  "name": "Tidal Tremolo",
+  "author": "Factory",
+  "pedals": [
+    {
+      "enabled": true,
+      "HarmonicTremolo": {
+        "rate_hz": 2.4,
+        "depth": 0.84,
+        "crossover_hz": 720.0
+      }
+    },
+    {
+      "enabled": true,
+      "TapeEcho": {
+        "time_ms": 208.0,
+        "feedback": 0.52,
+        "wow": 0.48,
+        "drive": 0.55,
+        "mix": 0.3
+      }
+    }
+  ],
+  "tags": [
+    "ambient",
+    "harmonic-tremolo",
+    "tape"
+  ],
+  "song": null,
+  "artist": null
+}
