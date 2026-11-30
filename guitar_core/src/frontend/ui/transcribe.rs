@@ -499,6 +499,7 @@ impl TranscribePanel {
     /// Closes the form, deleting the preview downloads.
     fn close(&mut self) {
         self.open = false;
+        self.calibration.cancel();
         // Closing returns to the page-level search without erasing its text.
         self.searching = None;
         self.pending_search = false;

@@ -89,11 +89,24 @@ impl GuitarCalibrationPanel {
         self.take.is_some() || self.job.is_some()
     }
 
+    /// The form was dismissed: don't keep collecting or apply a late calibration.
+    pub fn cancel(&mut self) {
+        self.take = None;
+        if let Some(job) = self.job.take() {
+            job.cancel.store(true, Ordering::Relaxed);
+        }
+        self.expanded = false;
+    }
+
     /// Guitar samples (the analysis stream, at `rate`) since the last frame.
     /// Kept only while recording.
     pub fn feed_input(&mut self, samples: &[f32], rate: u32) {
         let Some(take) = &mut self.take else { return };
         take.rate = rate;
+        // The form may be collapsed or on another page. Its UI stop check
+        // isn't running there, but the capture must still stop growing.
+        let remaining = (rate as usize).saturating_mul(MAX_SECS as usize).saturating_sub(take.samples.len());
+        let samples = &samples[..samples.len().min(remaining)];
         take.samples.extend_from_slice(samples);
         if !samples.is_empty() {
             take.level = (samples.iter().map(|v| v * v).sum::<f32>() / samples.len() as f32).sqrt();
@@ -115,7 +128,10 @@ impl GuitarCalibrationPanel {
         });
     }
 
-    fn measure(&mut self, samples: Vec<f32>, rate: u32, gain_db: f32, settings: &AppSettings) {
+    fn measure(
+        &mut self, gain_db: f32, settings: &AppSettings,
+        load: impl FnOnce() -> Result<(Vec<f32>, u32), String> + Send + 'static,
+    ) {
         let model = settings.transcription_guitar_model;
         let cancel = Arc::new(AtomicBool::new(false));
         let (tx, rx) = unbounded();
@@ -125,7 +141,11 @@ impl GuitarCalibrationPanel {
             let mut report = |p: f32| {
                 let _ = progress_tx.send(Msg::Progress(p));
             };
-            let result = crate::transcribe::calibrate_guitar(&samples, rate, model, &mut report, &flag);
+            // Decoding a long input file is blocking too; keep it on this worker.
+            let result = load().and_then(|(samples, rate)| {
+                if flag.load(Ordering::Relaxed) { return Err("cancelado".into()) }
+                crate::transcribe::calibrate_guitar(&samples, rate, model, &mut report, &flag)
+            });
             let _ = tx.send(Msg::Done(result));
         });
         self.error = None;
@@ -135,26 +155,30 @@ impl GuitarCalibrationPanel {
 
     #[cfg(not(target_os = "android"))]
     fn measure_file(&mut self, path: &std::path::Path, settings: &AppSettings) {
-        match crate::backend::audio_file::decode_file(path) {
-            // A file is the interface's signal, before the app's gain.
-            Ok(audio) => self.measure(audio.samples, audio.sample_rate, 0.0, settings),
-            Err(e) => self.error = Some(e),
-        }
+        // A file is the interface's signal, before the app's gain.
+        let path = path.to_owned();
+        self.measure(0.0, settings, move || {
+            crate::backend::audio_file::decode_file(&path).map(|audio| (audio.samples, audio.sample_rate))
+        });
     }
 
     /// Picks up the worker's result.
     fn poll(&mut self, settings: &mut AppSettings) {
         let Some(job) = &mut self.job else { return };
-        let mut done = None;
         let applied_db = job.gain_db;
-        for msg in job.rx.try_iter() {
-            match msg {
-                Msg::Progress(p) => job.progress = p,
-                Msg::Done(result) => done = Some(result),
+        let result = loop {
+            match job.rx.try_recv() {
+                Ok(Msg::Progress(p)) => job.progress = p,
+                Ok(Msg::Done(result)) => break result,
+                Err(crossbeam::channel::TryRecvError::Empty) => return,
+                Err(crossbeam::channel::TryRecvError::Disconnected) => break Err(tr(
+                    "Guitar measurement stopped unexpectedly. Try again.",
+                    "A medição da guitarra parou inesperadamente. Tente de novo.",
+                ).into()),
             }
-        }
-        match done {
-            Some(Ok(calibration)) => {
+        };
+        match result {
+            Ok(calibration) => {
                 if let Some(level) = calibration.level.filter(|l| *l > 0.0) {
                     let (db, short) = calibrated_input_gain_db(applied_db, level);
                     settings.ui.input_gain_db = db;
@@ -175,14 +199,12 @@ impl GuitarCalibrationPanel {
                 self.job = None;
                 self.expanded = false;
             }
-            Some(Err(e)) => {
+            Err(e) => {
                 self.job = None;
-                // A cancelled job says so; nothing to report.
-                if !e.contains("cancel") {
+                if e != "cancelado" {
                     self.error = Some(e);
                 }
             }
-            None => {}
         }
     }
 
@@ -316,7 +338,7 @@ impl GuitarCalibrationPanel {
                 self.take = None;
             } else if stop && let Some(take) = self.take.take() {
                 let gain_db = settings.ui.input_gain_db;
-                self.measure(take.samples, take.rate, gain_db, settings);
+                self.measure(gain_db, settings, move || Ok((take.samples, take.rate)));
             }
             return;
         }
@@ -377,6 +399,41 @@ mod tests {
         // A hot signal gets turned down.
         let (set, _) = calibrated_input_gain_db(0.0, db(-12.0));
         assert!((set + 8.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn hidden_form_cannot_capture_beyond_two_minutes() {
+        let mut panel = GuitarCalibrationPanel::default();
+        panel.start_recording(&mut AppSettings::default());
+        // No UI frames to stop the take: all feed calls still respect the cap.
+        for _ in 0..10 { panel.feed_input(&[0.5; 351], 10); }
+        let take = panel.take.as_ref().unwrap();
+        assert_eq!(take.samples.len(), 1200);
+        assert_eq!(take.seconds(), MAX_SECS);
+        panel.cancel();
+        panel.feed_input(&[0.5; 100], 10);
+        assert!(!panel.is_busy(), "closing the form must stop collecting immediately");
+    }
+
+    #[test]
+    fn decoding_is_on_the_worker_and_a_failure_preserves_settings() {
+        let mut panel = GuitarCalibrationPanel::default();
+        let mut settings = AppSettings::default();
+        let (release, gate) = crossbeam::channel::bounded(1);
+        panel.measure(0.0, &settings, move || {
+            gate.recv_timeout(Duration::from_secs(2)).map_err(|e| e.to_string())?;
+            Err("unreadable DI recording".into())
+        });
+        assert!(panel.job.is_some());
+        release.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while panel.is_busy() && Instant::now() < deadline {
+            panel.poll(&mut settings);
+            std::thread::yield_now();
+        }
+        assert_eq!(panel.error.as_deref(), Some("unreadable DI recording"));
+        assert!(!panel.is_busy());
+        assert_eq!(settings, AppSettings::default());
     }
 
     #[test]
