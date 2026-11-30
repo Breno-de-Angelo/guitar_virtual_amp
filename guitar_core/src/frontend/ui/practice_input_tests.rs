@@ -31,7 +31,7 @@ fn prepared(
             ..Default::default()
         })
         .collect();
-    let track = ScoreTrack {
+    let mut track = ScoreTrack {
         name: if kit { "Kit" } else { "Bass" }.into(),
         program: 33,
         percussion: kit,
@@ -45,6 +45,14 @@ fn prepared(
         }],
         ..Default::default()
     };
+    if kit {
+        track.bars[0].voices[0][0].notes.push(TabNote {
+            string: 2,
+            fret: 42,
+            velocity: 100,
+            ..Default::default()
+        });
+    }
     let score = Arc::new(Score {
         initial_tempo: 120.0,
         bars: vec![MasterBar {
@@ -92,7 +100,7 @@ fn practice_input_panel_uses_selected_scorer_and_restores_drum_monitor() {
     );
     assert_eq!(
         kit.practice.as_ref().unwrap().2.next_drum_lanes(0.0),
-        Some(vec![DrumLane::Kick])
+        Some(vec![DrumLane::Kick, DrumLane::Hat])
     );
     assert_eq!(
         kit.practice.as_ref().unwrap().2.next_drum_lanes(0.01),
@@ -237,5 +245,15 @@ fn practice_input_panel_times_mic_and_j_key_and_ignores_held_key_repeats() {
     assert_eq!(
         (session.stats().beats_hit, session.stats().beats_judged),
         (2, 4)
+    );
+    assert_eq!(
+        session.stats().notes_hit,
+        3,
+        "the first stroke colors kick and hat"
+    );
+    assert_eq!(
+        panel.practice_counts(),
+        (4, 2),
+        "history counts four targets, not five lanes"
     );
 }

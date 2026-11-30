@@ -47,11 +47,11 @@ Bleed (`musical_room_a_improves_practice_marks`, `musical_room_b_held_out`): the
 | A: 48 kHz, 2,267-sample delay, quiet intro, `0x2dd092f3` | 10/24 → 22/24 | 6/8/4/6 → 12/2/10/0 | 32.69 dB (10.62) | −6.49 → 28.38 dB |
 | B: held out; 44.1 kHz, 6,049-sample delay, inverted path, 3× noise, player present in half the intro, `0x98bcd607` | 11/24 → 20/24 | 7/8/4/5 → 12/4/8/0 | 33.76 dB (11.24) | −5.99 → 12.19 dB |
 
-Played-guitar projection gain: 0.9992 and 0.9646. In B, all six wrong notes are now rejected, but four of six skipped notes still receive credit from weak pitched residue. Not presented as isolation.
+Played-guitar projection gain: 0.9992 and 0.9646. In the release measurement, DSP alone took 28.5 ms (A) and 26.6 ms (B) for a full 10.24 s take on this laptop; these are elapsed times in this run, not callback deadlines. In B, all six wrong notes are now rejected, but four of six skipped notes still receive credit from weak pitched residue. Not presented as isolation.
 
 ## Verification / resume
 
-Independent small optimized Rust harnesses passed the engine, queue and OfflineOutput tests. Initial workspace check found `alsa.pc` missing from the default search path; the local path above fixed it. Final integrated release tests and screenshots in progress. Output directory: `~/gva_agents/bassdrums-out/` (logs and generated evidence only; no media committed).
+The release-filtered workspace run passed all 47 practice tests (including panel selection, real J events vs key repeats, and `OfflineOutput` proving that the option removes a backing-only bass mark while retaining the live bass). Initial workspace check found `alsa.pc` missing from the default search path; the local path above fixed it. Full release tests and screenshots in progress. Output directory: `~/gva_agents/bassdrums-out/` (logs and generated evidence only; no media committed).
 
 ```bash
 # After tests; render an original GP5 study, real app, real OfflineOutput:

@@ -236,7 +236,7 @@ pub struct TabPlayerPanel {
     tuner_requested: bool,
     /// Playing state last frame, to notice the end of a run.
     was_playing: bool,
-    /// Practice `(notes judged, notes hit)` when this run started.
+    /// Practice `(targets judged, targets hit)` when this run started.
     run_start: (u32, u32),
     /// What the page shows while no tab is open.
     start: TabStartPage,
@@ -525,9 +525,14 @@ impl TabPlayerPanel {
         }
     }
 
-    /// Practice `(notes judged, notes hit)` so far.
+    /// Practice `(targets judged, targets hit)` so far. In a drum run one
+    /// attack can cover several chart notes; save the same hit-group accuracy
+    /// shown in the card, not a score weighted toward kick+hat beats.
     fn practice_counts(&self) -> (u32, u32) {
-        self.practice.as_ref().map_or((0, 0), |(_, _, s)| (s.stats().notes_judged, s.stats().notes_hit))
+        self.practice.as_ref().map_or((0, 0), |(_, _, session)| {
+            let stats = session.stats();
+            if session.is_drums() { (stats.beats_judged, stats.beats_hit) } else { (stats.notes_judged, stats.notes_hit) }
+        })
     }
 
     /// Records the run that just ended (since `run_start`) in the history.
