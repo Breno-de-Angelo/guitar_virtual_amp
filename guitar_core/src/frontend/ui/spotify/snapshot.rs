@@ -77,6 +77,17 @@ impl SpotifyPanel {
             self.denied_scopes.insert("user-library-read");
         }
         self.view = Some(View::Liked);
+        if scene == "order" {
+            self.view = Some(View::Queue);
+            let queue = crate::spotify::types::Queue {
+                currently_playing: Some(songs[0].clone()),
+                queue: [1, 0, 1, 3]
+                    .into_iter()
+                    .map(|i| Some(songs[i].clone()))
+                    .collect(),
+            };
+            self.tracks = Some((View::Queue, queue_order::entries(queue, None)));
+        }
         if scene == "queued" {
             let picked = songs[1].clone();
             self.view = Some(View::Search);

@@ -1,6 +1,7 @@
 use super::*;
 
 mod enqueue;
+mod order;
 mod ready_filter;
 
 fn scene(name: &str) -> SpotifyPanel {

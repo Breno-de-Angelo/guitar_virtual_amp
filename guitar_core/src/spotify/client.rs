@@ -754,10 +754,13 @@ impl SpotifyClient {
     /// how the songs of a Daily Mix or artist radio can be listed: the API
     /// doesn't give those playlists' items.
     pub fn queue(&self) -> Result<Vec<Track>, SpotifyError> {
-        Ok(self
-            .get_json::<Queue>("/me/player/queue")?
-            .unwrap_or_default()
-            .tracks())
+        Ok(self.queue_snapshot()?.tracks())
+    }
+
+    /// One read of the actual queue. Both display modes project this same
+    /// response; switching modes never fetches or modifies the queue.
+    pub fn queue_snapshot(&self) -> Result<Queue, SpotifyError> {
+        Ok(self.get_json::<Queue>("/me/player/queue")?.unwrap_or_default())
     }
 
     /// The last songs played, most recent first, with where they were

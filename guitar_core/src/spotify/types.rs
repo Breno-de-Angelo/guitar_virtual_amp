@@ -268,19 +268,25 @@ impl Context {
 pub struct Queue {
     #[serde(default)]
     pub currently_playing: Option<Track>,
+    /// Keep empty slots until *after* numbering: an unavailable entry or
+    /// podcast must not shift the positions of the songs following it.
     #[serde(default, deserialize_with = "null_as_default")]
-    pub queue: Vec<Track>,
+    pub queue: Vec<Option<Track>>,
 }
 
 impl Queue {
+    /// Position zero is `currently_playing`, never inferred from the first
+    /// upcoming song. Positive positions are one-based raw Spotify slots.
+    pub fn positioned_tracks(self) -> impl Iterator<Item = (usize, Track)> {
+        std::iter::once(self.currently_playing).chain(self.queue).enumerate()
+            .filter_map(|(slot, item)| Some((slot, item.filter(Track::is_playable_track)?)))
+    }
     /// The song playing, then the ones queued, songs only and each once
     /// (with repeat on, Spotify fills the queue with the same songs again).
     pub fn tracks(self) -> Vec<Track> {
         let mut seen = std::collections::HashSet::new();
-        self.currently_playing
-            .into_iter()
-            .chain(self.queue)
-            .filter(Track::is_playable_track)
+        self.positioned_tracks()
+            .map(|(_, track)| track)
             .filter(|t| seen.insert(t.id.clone()))
             .collect()
     }

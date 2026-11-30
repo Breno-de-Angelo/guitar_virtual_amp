@@ -2,6 +2,14 @@
 
 Scope: remote control of Spotify Connect and opt-in lookup of a player's own Guitar Pro files. No Spotify audio enters the app. No playback cursor sync, audio analysis, downloaded tablature, forced navigation, new crates or client secrets.
 
+## Follow-up, 20:15 BRT — see repeated songs in the real queue order
+
+**Up next → Queue order / Fila atual → Ordem da fila** is the default. It distinguishes the current song from numbered upcoming slots, preserves repetitions (including another occurrence of the current song), and opens the local tab for any occurrence only on a click. **Unique songs / Sem repetições** switches back to the original compact list and its existing actions. Both views use the same in-memory, account-bound queue response. The mode switch does not fetch, play, skip, enqueue or transfer anything.
+
+Positions are one-based for the array returned by Spotify; the separate `currently_playing` item is never mistaken for slot 1. Episodes, local/unavailable items and nulls are not offered as playable songs, but still occupy their reported positions, so numbering may have gaps. The queue is a snapshot, refreshed on a track change or with **Refresh queue**, not a guarantee of what the remote player will actually play. Older in-flight reads cannot replace newer results.
+
+Verification: `cargo check --release --locked --workspace --exclude guitar_android` passed. The comparison fixture contains 24 upcoming slots repeating four tracks, with one also current. `cargo test --release --locked --workspace --exclude guitar_android queue_order -- --nocapture` checks the legacy projection and the new one against the same response, switches both modes through egui, opens a local tab, and counts the HTTP calls. Final results below when available.
+
 ## Follow-up, 19:56 BRT — queue a track without interrupting the current one
 
 On **Liked Songs**, including **With local tabs**, and in **track search results**, **+ Queue / + Fila** sends that one track to the active Spotify Connect queue. **Play** remains the separate immediate-play action. A receipt names the track Spotify accepted. The row shows **Sending…** while pending, then **Added** for two seconds before the add action becomes available again. That confirmation stays visible at the point of interaction even if the page header has scrolled out of view. On phones, secondary actions for matched files are under **More / Mais**; **Open tab** stays one click. Artists can be played or browsed for tracks, but are not themselves queue items.
@@ -12,7 +20,7 @@ This uses the existing `user-modify-playback-state` permission, `POST /me/player
 - All five focused tests passed (0.01 s test execution); the loopback server asserts method, exact encoded path, authorization and empty body. 204, 401 + refresh, 429 shared cooldown, Premium/no-device errors, 503 and a lost reply are covered. All fixtures are synthetic; this is not a claim about real playback latency.
 - Snapshot protocol: run `spotify_extras` as below with output `../spotify-out/queue-shots/$lang`. The seventh `queued` scene shows **Copper Skies** still playing while the search result **Second Window** shows the acknowledged add both on its row and in the header. **56 distinct, nonblank PNGs** (7 scenes × 2 locales × 2 themes × 2 sizes), including eight queue receipts at desktop 1280×820 and phone 390×844. Both locale runs passed their in-viewport action and receipt assertions. The eight new views were visually inspected; see `../spotify-out/queue-overview.jpg`.
 - Shipping build: `cargo check --release --locked --workspace --exclude guitar_android` and `cargo build --release --locked --workspace --exclude guitar_android` passed. Full release suite: `RUST_TEST_THREADS=4 cargo test --release --locked --workspace --exclude guitar_android` — **457 passed, 0 failed, 17 ignored** (2.36 s core test execution, including all five new enqueue cases). Live OAuth, a real Connect device, and an Android APK were not exercised.
-- Limits: Premium and a usable Spotify Connect device are required. **Added** confirms a successful API reply, not the exact time Spotify will play the song. The existing **Up next** browser groups duplicate tracks; use Spotify itself to check duplicate occurrences or exact positions. Nothing here reads Spotify audio or drives the tab cursor.
+- Limits: Premium and a usable Spotify Connect device are required. **Added** confirms a successful API reply, not the exact time Spotify will play the song. The earlier **Up next** browser grouped duplicate tracks; the 20:15 follow-up adds the exact reported slot order without changing enqueue behavior. Nothing here reads Spotify audio or drives the tab cursor.
 
 ## Follow-up, 19:36 BRT — find Liked Songs you can open now
 
@@ -97,7 +105,7 @@ PY
 
 ## Release / merge notes
 
-Suggested CHANGELOG: “Spotify: browse paged Liked Songs, filter to songs with a Guitar Pro tab on disk, search tracks or artists, queue individual tracks without interrupting playback, and move playback between Spotify Connect devices. Open or manually link your own Guitar Pro tab when the song changes. Older accounts can grant the new library permission without losing queue/recent access.”
+Suggested CHANGELOG: “Spotify: browse paged Liked Songs, filter to songs with a Guitar Pro tab on disk, search tracks or artists, queue individual tracks without interrupting playback, inspect repeat occurrences in their reported queue positions, and move playback between Spotify Connect devices. Open or manually link your own Guitar Pro tab when the song changes. Older accounts can grant the new library permission without losing queue/recent access.”
 
 ROADMAP status: the four requested Spotify extras are implemented. Automatic navigation and cursor/audio synchronization are intentionally not features. Playback requires Spotify Premium and an available Connect device. Device IDs are short-lived: the picker re-reads them on opening; no destination is saved in settings. Polling remains limited to the visible Spotify page. The new Liked/Search lists have only local tab actions, not the legacy playlist transcription workflow.
 

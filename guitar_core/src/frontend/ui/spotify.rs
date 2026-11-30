@@ -22,6 +22,7 @@
 
 mod browse;
 mod local_tabs;
+mod queue_order;
 mod ready_tabs;
 mod snapshot;
 
@@ -130,6 +131,8 @@ impl View {
 struct Entry {
     track: Track,
     context: Option<String>,
+    /// Only the queue API knows this. Zero is current; 1+ are future slots.
+    queue_slot: Option<usize>,
 }
 
 /// `spotify:<kind>:<id>` as a [`Context`].
@@ -187,7 +190,7 @@ enum Job {
     Enqueued(String, String, Result<(), SpotifyError>),
     User(Result<User, SpotifyError>),
     Playlists(Result<Vec<Playlist>, SpotifyError>),
-    Tracks(View, Result<Vec<Entry>, SpotifyError>),
+    Tracks(u64, View, Result<Vec<Entry>, SpotifyError>),
     ContextName(String, Result<String, SpotifyError>),
     Playback(Result<Option<Box<PlaybackState>>, SpotifyError>),
     Command(Result<(), SpotifyError>),
@@ -255,6 +258,8 @@ pub struct SpotifyPanel {
     loading_playlists: bool,
     view: Option<View>,
     tracks: Option<(View, Vec<Entry>)>,
+    tracks_request: u64,
+    unique_queue: bool,
     loading_tracks: bool,
     /// Recently played: only the songs played from this URI ("" = no
     /// context); `None` shows them all.
@@ -316,6 +321,8 @@ impl SpotifyPanel {
             loading_playlists: false,
             view: None,
             tracks: None,
+            tracks_request: 0,
+            unique_queue: false,
             loading_tracks: false,
             recent_source: None,
             context_names: HashMap::new(),
@@ -407,6 +414,7 @@ impl SpotifyPanel {
         self.loading_tracks = false;
         self.loading_playlists = false;
         self.filter.clear();
+        self.unique_queue = false;
         self.browse = Browse::default();
         self.tab_lookup = None;
         self.dismissed_tab = false;
@@ -504,7 +512,9 @@ impl SpotifyPanel {
         if view == View::Search {
             return;
         }
-        self.loading_tracks = self.tracks.is_none();
+        self.tracks_request = self.tracks_request.wrapping_add(1);
+        let request = self.tracks_request;
+        self.loading_tracks = self.tracks.is_none() || view == View::Queue;
         let playlist_uri = match &view {
             View::Playlist(id) => self
                 .playlists
@@ -524,24 +534,25 @@ impl SpotifyPanel {
             let entries = |tracks: Vec<Track>, context: Option<String>| {
                 tracks
                     .into_iter()
-                    .map(|track| Entry { track, context: context.clone() })
+                    .map(|track| Entry { track, context: context.clone(), queue_slot: None })
                     .collect()
             };
             let result = match &view {
                 View::Liked | View::Search => unreachable!("handled before spawning"),
                 View::Playlist(id) => c.playlist_tracks(id).map(|t| entries(t, playlist_uri)),
-                View::Queue => c.queue().map(|t| entries(t, queue_context)),
+                View::Queue => c.queue_snapshot().map(|queue| queue_order::entries(queue, queue_context)),
                 View::Recent => c.recently_played().map(|history| {
                     history
                         .into_iter()
                         .map(|h| Entry {
                             track: h.track,
+                            queue_slot: None,
                             context: h.context.map(|c| c.uri).filter(|uri| !uri.is_empty()),
                         })
                         .collect()
                 }),
             };
-            Job::Tracks(view, result)
+            Job::Tracks(request, view, result)
         });
     }
 
@@ -663,8 +674,8 @@ impl SpotifyPanel {
                         Err(e) => self.handle_error(e),
                     }
                 }
-                Job::Tracks(view, result) => {
-                    if self.view.as_ref() != Some(&view) {
+                Job::Tracks(request, view, result) => {
+                    if request != self.tracks_request || self.view.as_ref() != Some(&view) {
                         continue;
                     }
                     self.loading_tracks = false;
@@ -1147,18 +1158,14 @@ impl SpotifyPanel {
                     }
                 }
                 View::Queue => {
-                    ui.label(RichText::new(tr("Up next", "Fila atual")).strong());
-                    if let Some(first) = entries.first() {
-                        let source = self.context_label(first.context.as_deref(), entries);
-                        ui.label(RichText::new(trf!("playing from {source}", "tocando de {source}")).weak());
-                    }
+                    ui.weak(tr("One row per song, in order of first appearance.", "Uma linha por música, na ordem da primeira ocorrência."));
                 }
                 View::Recent => {
                     ui.label(RichText::new(tr("Recently played", "Tocadas recentemente")).strong());
                     self.recent_source_ui(ui, entries);
                 }
             }
-            if matches!(view, View::Queue | View::Recent)
+            if matches!(view, View::Recent)
                 && !self.loading_tracks
                 && ui.small_button("🔄").on_hover_text(tr("Refresh", "Atualizar")).clicked()
             {
@@ -1306,11 +1313,25 @@ impl SpotifyPanel {
         if view == View::Liked || view == View::Search {
             return self.browse_ui(ui, settings, &view, compact_page);
         }
+        if view == View::Queue {
+            if !compact_page { ui.heading(tr("Up next", "Fila atual")); }
+            ui.horizontal_wrapped(|ui| {
+                ui.selectable_value(&mut self.unique_queue, false, tr("Queue order", "Ordem da fila"));
+                ui.selectable_value(&mut self.unique_queue, true, tr("Unique songs", "Sem repetições"));
+                if ui.add_enabled(!self.loading_tracks && self.cooldown().is_none(), egui::Button::new(tr("Refresh queue", "Atualizar fila"))).clicked() { self.reload_view(View::Queue); }
+            });
+            if self.loading_tracks { ui.spinner(); }
+            if !self.unique_queue { return self.ordered_queue_ui(ui, settings); }
+        }
         let entries: Vec<Entry> = self
             .tracks
             .as_ref()
             .filter(|(v, _)| *v == view)
-            .map(|(_, entries)| entries.clone())
+            .map(|(_, entries)| {
+                if view != View::Queue { return entries.clone(); }
+                let mut seen = HashSet::new();
+                entries.iter().filter(|e| seen.insert(e.track.id.as_deref())).cloned().collect()
+            })
             .unwrap_or_default();
         self.tracks_header(ui, &view, &entries);
         if self.loading_tracks {
@@ -1596,6 +1617,7 @@ mod tests {
                 ..Default::default()
             },
             context: context.map(str::to_string),
+            queue_slot: None,
         }
     }
 

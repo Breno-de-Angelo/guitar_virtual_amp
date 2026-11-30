@@ -107,7 +107,7 @@ fn spotify_extras_shots(dir: &Path, scratch: &Path) {
     std::fs::create_dir_all(&tabs).expect("fixture tab folder");
     let tab = demo_tab_named(&tabs, "Copper Skies", "Harbor Lights");
     demo_tab_named(&tabs, "Paper Satellites", "Small Hours");
-    for scene in ["liked", "search", "devices", "lookup", "permission", "ready", "queued"] {
+    for scene in ["liked", "search", "devices", "lookup", "permission", "ready", "queued", "order"] {
         for (theme, theme_name) in [(ThemePref::Dark, "dark"), (ThemePref::Light, "light")] {
             for (size, size_name) in [(WIDE, "wide"), (PHONE, "phone")] {
                 let name = format!("spotify_extras_{scene}_{theme_name}_{size_name}");
@@ -133,6 +133,7 @@ fn spotify_extras_shots(dir: &Path, scratch: &Path) {
 
                 let viewport = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
                 let title = match scene {
+                    "order" => tr("Upcoming songs: 4 · repeats included", "Músicas a seguir: 4 · inclui repetições"),
                     "queued" => tr("Added to the Spotify queue: Second Window.", "Adicionada à fila do Spotify: Second Window."),
                     "ready" => tr("With a tab: 2 of 4 loaded", "Com tab: 2 de 4 carregadas"),
                     "liked" => tr("Load more", "Carregar mais"),
@@ -145,6 +146,13 @@ fn spotify_extras_shots(dir: &Path, scratch: &Path) {
                     harness.query_all_by_label_contains(title).any(|node| viewport.contains(node.rect().center())),
                     "{name}: expected {title:?} in the viewport",
                 );
+                if scene == "order" {
+                    assert!(viewport.contains_rect(harness.get_by_label("#1 · Second Window").rect()));
+                    if size == WIDE {
+                        let ys: Vec<_> = ["#1 · Second Window", "#2 · Copper Skies", "#3 · Second Window", "#4 · Paper Satellites"].iter().map(|t| harness.get_by_label(t).rect().top()).collect();
+                        assert!(ys.windows(2).all(|w| w[0] < w[1]));
+                    }
+                }
                 if matches!(scene, "liked" | "ready" | "queued") {
                     let label = if scene == "queued" { tr("Added", "Adicionada") } else { tr("+ Queue", "+ Fila") };
                     let button = harness.get_all_by_role_and_label(egui::accesskit::Role::Button, label).next().expect("a queue action or its receipt");

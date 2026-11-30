@@ -662,7 +662,7 @@ fn spotify_link(ui: &mut Ui, kind: &str, id: &str, url: Option<&str>) {
     }
 }
 
-fn catalog_row(
+pub(super) fn catalog_row(
     ui: &mut Ui,
     narrow: bool,
     title: &str,

@@ -16,7 +16,7 @@ fn session() -> Session {
         access_token: OLD.into(),
         refresh_token: "fixture-refresh".into(),
         expires_at: u64::MAX,
-        scope: Some("user-read-playback-state user-library-read".into()),
+        scope: Some("user-read-playback-state user-library-read user-read-currently-playing".into()),
     }
 }
 
