@@ -25,6 +25,19 @@ Paired, song-level bootstrap (10,000 resamples, seed 20261130), held-out change 
 - GAPS: F50 +.0016 [−.0036, +.0067], Tab F1 +.0039 [−.0022, +.0108], recall +.0166 [+.0119, +.0220]. Sixteen of 27 F50s improved. Distorted F50 +.0075 [+.0009, +.0135]; the five acoustic songs averaged **−.0057 F50**, not a win in every genre.
 - Electric: F50 +.0503 [+.0214, +.0818], Tab F1 +.0257 [−.0089, +.0680], recall +.1158 [+.0765, +.1601]. Twenty of 27 F50s improved. Distorted F50 +.0783 [+.0252, +.1351]. On 61,920 held-out reference attacks, archive/GAPS/electric produced 47,737/53,548/70,947 estimates, with 19,881/21,094/26,977 pitch matches. These are counts, not macro F1s.
 
+### Separate control: what changed relative to this branch's starting point?
+
+`319ac4c` already had the repeat merger and newer technique rules; it is not the archived `7734deb` binary. On the same 45 fresh stereo inputs we also reconstructed its **policies**: hash-checked original GAPS weights, .30/.10 thresholds, repeat merging on all parts, and the original second-percentile tuning. Current production assembly and the same verified caches did the rest. No frozen candidate was changed. On Rooster (unchanged tuning), the reconstructed control also reproduced the native pre-decoder GP5 byte-for-byte.
+
+| Reconstructed control | n | F50 / Tab F1 / strings / P / R |
+|---|---:|---|
+| Dev | 16 | .409/.265/.611/.493/.374 |
+| Held-out | 27 | .365/.205/.535/.442/.343 |
+| Held-out distorted | 11 | .331/.179/.539/.470/.271 |
+| Failed, separate | 2 | .049/.025/.380/.178/.030 |
+
+Relative to this control, default GAPS gained .0063 F50 and .0053 Tab F1 on the holdout; on distorted songs it gained **.0175 F50** [+.0101, +.0247] and **.0142 Tab F1** [+.0045, +.0256]. Electric gained .0550 F50 [+.0260, +.0876] across the holdout. The acoustic caveat remains (default F50 .4111 → .4074 on five songs). This supplemental result isolates the branch changes; it does not replace the requested archived comparison.
+
 ## Shipping changes
 
 - `guitar_crnn.rs`, `transcribe/mod.rs`: on **successful lead/rhythm separation** with built-in GAPS, keep the stock .30 onset/.10 frame decode. Read the *same* posteriors at .05/.03 and add an attack only if its peak is >.08 and an original attack on that part starts within 50 ms at an absolute interval of 5, 7, 12 or 19 semitones. No duplicate stock attacks, no weak-to-weak support and no second model inference. A distinct re-strike can shorten an overlapping tail. The built-in electric checkpoint uses .15 onset/.075 frame instead; offset .30 and 30 ms minimum duration are unchanged.
@@ -78,7 +91,9 @@ A song can have multiple legitimate guitar setups. “All” = every predicted p
 | All parts match including capo (literal setup) | 26/45 | 30/45 | 31/45 |
 | All parts match sounding open pitches (capo + frozen recording transpose) | 24/45 | 28/45 | 30/45 |
 
-GAPS corrects **Paranoid** and **The Trooper** to standard and preserves Afterlife's real Drop D on rhythm. It **does not** correct Sunshine of Your Love's rhythm part; electric does. Electric also calls Afterlife standard and leaves 2,583/113,275 pooled reference pitches outside the 0–22 fret ranges, vs 1,462 for archive and GAPS. Do not read the song-level “all” count as tuning accuracy on every part.
+The E2 veto *alone* on identical dev note lists changes only Paranoid and The Trooper: open-tuning hits 22/31 → 24/31 parts, all-parts-correct 10/16 → 12/16 songs (`$S/stock_tuning_ablation.py`). Changing the note model can separately change its tuning evidence.
+
+GAPS corrects **Paranoid** and **The Trooper** to standard and preserves Afterlife's real Drop D on rhythm. It **does not** correct Sunshine of Your Love's rhythm part; electric does. The GAPS rhythm GP5 has 78 D2 attacks but only 8 E2s; 65/78 of those D2 attacks match a reference D3 one-to-one within 50 ms if moved up an octave (the reference has no note below E2). This points to an octave error upstream, not a reason to declare every frequent D2 spurious. Electric also calls Afterlife standard, making its 259 reference pitches below E2 unreachable, and leaves 2,583/113,275 pooled reference pitches outside the 0–22 fret ranges, vs 1,462 for archive and GAPS. Do not read the song-level “all” count as tuning accuracy on every part.
 
 No fingering decoder change. Replay of the archived pitches and grid events, corrected dev: current decoder .2734 Tab F1 / .6129 matched strings; per-note logit argmax .2779/.6225 but assigned colliding strings in **1,130/9,071 chords**. Enforcing distinct strings without stretch or movement costs gives .2740/.6147 and regresses the independent GuitarSet solo control from .5968 to .5891 Tab F1. On Paranoid the tagger itself ranks reference string 6 third on 254 matched MIDI-52 and 93 MIDI-50 notes, median logit gap 14.19. The original export had only 2/384 matched strings correct. The tuning fix does not fix this riff. Better audio-conditioned string/range evidence is the next experiment, not a title-specific 12th-fret bonus.
 
@@ -107,7 +122,8 @@ The two failures separately average .049/.024 → .052/.028 (GAPS) or .081/.018 
 
 - Full stereo, not the mono diagnostic: exact installed BS-RoFormer SW and listra92 outputs cached as FLOAT WAVs; source and second-stage input PCM verified by SHA-256. `eval_cached_real_exports` runs **`transcribe::run`**, same request as the batch CLI with `--no-others --fingering learned`. No human notes or timing enter inference. Track admission, stereo lead gate, bass, techniques, arrangement and GP5 export run in Rust. All 129 common GAPS track FLACs were byte-identical to the archive; electric added two parts and omitted one, with all 128 common FLACs identical.
 - CRNN acceleration used the same model weights, FP32 with TF32 off. Model bytes, exact Rust-resampled mono samples, output shape and posterior bytes are hash-bound; the first 10 s check vs installed ONNX differed by at most .0000116 (GAPS) / .0000118 (electric). For 9 songs per candidate the beat net ran natively, for 36 it used CPU ONNX logits and the **native beat decoder**, with every archived app bar anchor verified before use. Candidate note extents still select their own bars. Independent check on all 45: **6,279/6,279** archived app bar anchors identical; on 16 dev songs all **10,084** intra-bar beat times and all meters identical to native. Three CPU cores on `spark-ef6b` used its existing read-only WAVs; no recording/labels transferred, no Spark GPU work. Paired exports reuse only identical beat and Basic Pitch outputs, never note decisions between models. Research sidecars identify this path.
-- Native CLI controls use the same cached stereo waveforms but run all note/beat inference natively. Rooster GAPS and Paranoid electric produced byte-identical GP5s, including 2,810 / 929 pooled guitar attacks. The three held-out control songs were selected before their results by minimum SHA-256 of `validation:<id>` within each test genre; all three native GAPS GP5s and bar clocks also matched byte-for-byte/exactly. This validates the acceleration on checked songs, not a claim that 90 native CLI inferences were run.
+- The earlier mono dev sweep used GPU TF32 and is diagnostic rather than a bitwise native baseline. On the first 900 retained Rooster frames, mean absolute error of those old caches against the installed native-weight ONNX was .000075 (GAPS) / .000079 (electric); alternate electric checkpoints were .011–.014. `$S/verify_dev_model.py` reruns this identification. Final exports below used the stricter verified caches.
+- Native CLI controls use the same cached stereo waveforms but run all note/beat inference natively. Rooster GAPS and Paranoid electric produced byte-identical GP5s, including 2,810 / 929 pooled guitar attacks. The three held-out control songs (More Than Words, Smells Like Teen Spirit, Wind of Change) were selected before their results by minimum SHA-256 of `validation:<id>` within each test genre. **All eight native GP5 files** (two dev controls plus both models on all three held-out controls) are byte-identical to their accelerated counterparts, and the bar clocks are identical. The last two electric controls used the final scoped release binary. `$S/check_native_parity.py` checks both native output dirs and writes `$D/native-parity.json`. This validates the acceleration on the checked songs, not a claim that 90 native CLI inferences were run.
 - Native GuitarSet 03–05 (12 evenly spread excerpts, no separation, learned fingering; the project's own 80 ms final / 50 ms raw metric): **all 12 per-excerpt score lines identical** before/after, median final F1 .85, raw .89, matched string/fret 79%. No gains claimed there. Independent first-stage-only control: native GAPS stock vs hypothetically relaxed .7589→.7688 note F50, precision .7901→.7821; electric .8266→.8288, precision .8589→.8146. Used all 12 available held-out EGDB Marshall BS-only stems (267.30 s; 12/41 broader manifest entries exist locally), same raw/post-repeat/prune pipeline, one-to-one 50 ms, original labels. This does not establish that calibration should be broadened to arbitrary pan/first-stage inputs; those remain stock.
 
 ## Reproduce / resume
@@ -148,6 +164,13 @@ done
 
 `$S/final_report.py` ran all three splits, asserted **zero missing or duplicate songs**, and checked the independent summary against the canonical scorer row-for-row. `$D/{summary-gpu.json,final-paired-summary.txt,parity.json}` and the per-model/per-split score and tuning reports contain the underlying numbers. Dev `old` vs `corrected` manifests differ for Paranoid only.
 
+The simplest independent rerun uses only the ordinary app, not a test harness or previously predicted notes:
+
+```sh
+target/release/transcribe --no-others --fingering learned --guitar-model gaps --repo "$S/native-fresh-gaps" "$R/app_in"
+target/release/transcribe --no-others --fingering learned --guitar-model electric --repo "$S/native-fresh-electric" "$R/app_in"
+```
+
 To replay exports with the existing, verified local caches, put **only** absolute `app_in/Artist - Title.wav` alias paths, one per line, in `$S/aliases.lst` (e.g. `python3 -c 'import json,sys;print("\n".join(r["app_in"] for r in json.load(open(sys.argv[1]))))' "$S/stereo-sep-v1/queue.json" > "$S/aliases.lst"`). Use a **fresh** output dir, or list only unfinished songs. The native check needs no posterior cache:
 
 ```sh
@@ -159,6 +182,8 @@ GVA_EVAL_EXPORT_LIST="$S/aliases.lst" GVA_EVAL_EXPORT_REPO="$S/owner-paired" GVA
 bash "$S/stereo-sep-v1/with-cache.sh" target/release/transcribe --repo "$S/owner-native" --no-others \
  --guitar-model electric "$R/app_in/Black Sabbath - Paranoid.wav"
 ```
+
+For the branch-start control, use the same cached-export invocation with `GVA_EVAL_GUITAR_MODEL=branch-control`, `GVA_GUITAR_MODEL=$HOME/.local/share/guitar_virtual_amp/tools/models/guitar_gaps_crnn.onnx` and a fresh output directory. This test-only mode rejects other model bytes. `$S/{run_branch_control.py,branch_report.py}` published and scored all 45; `$D/control-corrected-{dev,test,suspect}.json` and `$D/control-to-{gaps,electric}-{dev,test,suspect}.json` hold the paired comparisons.
 
 Prefill/provenance: `$S/stereo-sep-v1/{start.sh,produce.py,identity.json}`, `$S/verified-posts/v1/_producer/{start.sh,validation-gaps.json,validation-electric.json}`, `$S/beat-cache/{start-worker.sh,worker.py,validate_grids.py}`. The final two launchers have **session deadline guards**; old caches do not require starting those jobs. Use the normal native CLI without the wrapper for new audio. GAPS ONNX SHA-256 starts `8b3b3dbe3758`, electric `c9fb6c4aca45` (`runs/spark_tf32/model.onnx`). No changes were made to the user's installed models, app config, original datasets or other branches.
 
@@ -180,6 +205,13 @@ PYTHONPATH=scripts/train "$AL" -B "$S/probe_support.py"
 PYTHONPATH=scripts/train "$AL" -B "$S/repeat_study.py"
 for f in inputs study controls octaves; do PYTHONPATH=scripts/train "$BENCH" -B "$S/finger_position_$f.py"; done
 "$AL" -B "$S/whole-stem-control/build_and_score.py"
+"$AL" -B "$S/tuning_examples.py"
+"$AL" -B "$S/stock_tuning_ablation.py"
+"$BENCH" -B "$S/verify_dev_model.py"
+python3 -B "$S/beat-cache/build_validate_grid.py" && "$AL" -B "$S/beat-cache/validate_grids.py"
+python3 -B "$S/check_native_parity.py"
 ```
+
+Merge notes: use the full `agent/tab` history from `319ac4c`; in particular `98060bf` (thresholds) without `94168a4` (rhythm attacks) and `d255785` (successful-split guard) is not the evaluated shipping policy. No other worktree or shared roadmap needs a matching patch. The local and Spark prefill jobs and native controls finished; the read-only source data and intentional output/cache artifacts are separate.
 
 Next: verify the six suspect alignments manually before adding any training labels; collect independent distorted recordings with known strings/tunings to test audio-conditioned positions. Open tunings, shared tuning between guitars and capo inference remain unsolved. Preserve the native CLI controls and the frozen real-song test: do not use it for another threshold search.
