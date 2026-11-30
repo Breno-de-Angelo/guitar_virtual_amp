@@ -22,6 +22,24 @@ use crate::shared::pedals::{PedalDescription, PedalInstance};
 use crate::shared::settings::{AppSettings, save_settings};
 use crate::trf;
 
+const RAIL_WIDTH: f32 = 190.0;
+
+/// Use solid pairs for selected controls. Amber text on a translucent amber
+/// selection is hard to read, especially for the first language choice.
+fn selected_colors(ui: &mut Ui, p: &Palette) {
+    ui.visuals_mut().selection.bg_fill = p.accent;
+    ui.visuals_mut().selection.stroke.color = p.on_accent;
+}
+
+fn setup_palette(ctx: &egui::Context) -> Palette {
+    let mut p = Palette::of(ctx);
+    if !p.dark {
+        p.warn = p.warn.lerp_to_gamma(p.text, 0.22);
+        p.ok = p.ok.lerp_to_gamma(p.text, 0.22);
+    }
+    p
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 enum Step {
@@ -162,7 +180,9 @@ impl Onboarding {
     }
 
     pub fn tick(&mut self, devices: &mut DeviceManager, chain: &[PedalInstance], settings: &mut AppSettings) {
-        self.buffer.tick(devices, chain, settings);
+        if self.buffer.in_flight() || (self.open && self.step == Step::Buffer) {
+            self.buffer.tick(devices, chain, settings);
+        }
     }
 
     pub fn feed_input(&mut self, samples: &[f32], rate: u32) {
@@ -190,10 +210,12 @@ impl Onboarding {
                 } else {
                     &io.devices.selected_output
                 };
-                if name.is_empty() {
+                if !name.is_empty() {
+                    name
+                } else if io.devices.busy() {
                     tr("System default", "Padrão do sistema")
                 } else {
-                    name
+                    tr("(none)", "(nenhum)")
                 }
             }
         }
@@ -236,7 +258,7 @@ impl Onboarding {
     }
 
     pub fn show(&mut self, ctx: &egui::Context, mut io: SetupFrame<'_>) -> SetupOutput {
-        let palette = Palette::of(ctx);
+        let palette = setup_palette(ctx);
         let wide = ctx.screen_rect().width() >= style::NARROW_WIDTH;
         let n = self.step as u8;
         // Make the normal first-install path end with a playable tone. Never give
@@ -258,6 +280,9 @@ impl Onboarding {
                     ui.colored_label(palette.danger, error);
                 }
                 ui.horizontal_wrapped(|ui| {
+                    if wide {
+                        ui.add_space(RAIL_WIDTH + space::XL - space::M);
+                    }
                     if n > 1 && ui.button(tr("Back", "Voltar")).clicked() {
                         nav = Some(Nav::Go(Step::saved(n - 1)));
                     }
@@ -302,7 +327,7 @@ impl Onboarding {
             });
         if wide {
             egui::SidePanel::left("setup_steps")
-                .exact_width(190.0)
+                .exact_width(RAIL_WIDTH)
                 .resizable(false)
                 .frame(
                     egui::Frame::new()
@@ -310,6 +335,7 @@ impl Onboarding {
                         .inner_margin(egui::Margin::same(16)),
                 )
                 .show(ctx, |ui| {
+                    selected_colors(ui, &palette);
                     ui.add_space(space::M);
                     ui.label(
                         RichText::new("GUITAR VIRTUAL AMP")
@@ -344,6 +370,7 @@ impl Onboarding {
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(palette.background).inner_margin(egui::Margin::same(if wide { 24 } else { 12 })))
             .show(ctx, |ui| {
+                selected_colors(ui, &palette);
                 // Scroll the body, never the exit/navigation controls. The step-specific ID
                 // prevents a long calibration explanation from scrolling the next step away.
                 egui::ScrollArea::vertical().id_salt(("setup_body", n)).auto_shrink([false, false]).show(ui, |ui| {

@@ -30,8 +30,8 @@ impl Signal {
     fn hint(self) -> &'static str {
         match self {
             Self::Missing => tr(
-                "The meter needs both streams. Select the interface input and a working output.",
-                "O medidor precisa dos dois fluxos. Escolha a entrada da interface e uma saída disponível.",
+                "No meter yet. Reconnect the interface and check microphone permission in system settings. You can continue offline.",
+                "Ainda sem medição. Reconecte a interface e confira a permissão do microfone nos ajustes do sistema. Pode continuar sem áudio.",
             ),
             Self::Silent => tr(
                 "No signal yet. Strum a chord. Check the instrument cable, guitar volume and interface input (Hi-Z).",
@@ -55,7 +55,7 @@ impl Signal {
 
 impl Onboarding {
     pub(super) fn devices_ui(&mut self, ui: &mut Ui, io: &mut SetupFrame<'_>, protected: bool, out: &mut SetupOutput) {
-        let palette = Palette::of(ui.ctx());
+        let palette = setup_palette(ui.ctx());
         ui.horizontal_wrapped(|ui| {
             ui.label(tr("Language", "Idioma"));
             for (choice, label) in [
@@ -84,10 +84,19 @@ impl Onboarding {
                 ui.spinner();
                 ui.label(tr("Connecting audio…", "Conectando o áudio…"));
             });
-        } else if self.view != View::Example
-            && let Some(issue) = io.devices.error.as_deref().or_else(|| status.message())
-        {
-            ui.colored_label(palette.warn, issue);
+        } else if self.view != View::Example {
+            // Translate the status at paint time, even if language changed after
+            // startup. Keep the actual device diagnostic available on touch, too.
+            if let Some(summary) = status.message() {
+                ui.colored_label(palette.warn, summary);
+                if let Some(detail) = &io.devices.error {
+                    ui.collapsing(tr("Device details", "Detalhes do dispositivo"), |ui| {
+                        ui.label(detail);
+                    });
+                }
+            } else if let Some(issue) = &io.devices.error {
+                ui.colored_label(palette.warn, issue);
+            }
         }
         let mut choose = |ui: &mut Ui, input: bool| {
             let label = if input {
@@ -200,6 +209,22 @@ impl Onboarding {
                 self.tone_sent = Some(Instant::now());
             }
             output_switch(ui, io.muted, out);
+        });
+        ui.collapsing(tr("Master volume", "Volume geral"), |ui| {
+            if ui
+                .add(
+                    egui::Slider::new(&mut io.settings.ui.output_volume_db, -60.0..=12.0)
+                        .suffix(" dB")
+                        .text(tr("Output", "Saída")),
+                )
+                .changed()
+            {
+                out.levels_changed = true;
+            }
+            ui.small(tr(
+                "The speaker check is capped even when the master is boosted.",
+                "O sinal de teste continua limitado mesmo com reforço no volume geral.",
+            ));
         });
         if self.tone_sent.is_some_and(|t| t.elapsed().as_secs_f32() < 1.8) {
             ui.label(tr(

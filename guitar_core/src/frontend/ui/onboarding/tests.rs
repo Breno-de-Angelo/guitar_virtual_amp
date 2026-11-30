@@ -57,6 +57,37 @@ fn onboarding_can_pause_resume_restart_and_finish_with_no_devices() {
 }
 
 #[test]
+fn onboarding_selections_and_status_text_keep_readable_contrast_in_both_themes() {
+    fn luminance(c: egui::Color32) -> f64 {
+        let linear = |channel: u8| {
+            let s = f64::from(channel) / 255.0;
+            if s < 0.04045 {
+                s / 12.92
+            } else {
+                ((s + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * linear(c.r()) + 0.7152 * linear(c.g()) + 0.0722 * linear(c.b())
+    }
+    for visuals in [egui::Visuals::dark(), egui::Visuals::light()] {
+        let ctx = egui::Context::default();
+        ctx.set_visuals(visuals);
+        let p = setup_palette(&ctx);
+        let _ = ctx.run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                selected_colors(ui, &p);
+                let s = ui.visuals().selection;
+                for (fg, bg) in [(s.stroke.color, s.bg_fill), (p.ok, p.card), (p.warn, p.card)] {
+                    let (a, b) = (luminance(fg), luminance(bg));
+                    let ratio = (a.max(b) + 0.05) / (a.min(b) + 0.05);
+                    assert!(ratio >= 4.5, "{fg:?} on {bg:?}: {ratio}");
+                }
+            });
+        });
+    }
+}
+
+#[test]
 fn onboarding_unknown_bookmark_still_has_a_start_and_exit() {
     for n in [0, 6, 255] {
         assert_eq!(Step::saved(n), Step::Devices);

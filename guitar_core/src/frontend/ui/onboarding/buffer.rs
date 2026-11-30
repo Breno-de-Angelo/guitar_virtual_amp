@@ -492,7 +492,7 @@ impl BufferTrial {
         settings: &mut AppSettings,
     ) {
         let now = Instant::now();
-        let palette = Palette::of(ui.ctx());
+        let palette = super::setup_palette(ui.ctx());
         let audio = Audio::read(devices);
         let mut action = Action::None;
         let total = candidates().count();
@@ -575,17 +575,14 @@ impl BufferTrial {
                         ui.horizontal_wrapped(|ui| {
                             if ui
                                 .add_enabled(
-                                    !example && audio.running && !audio.busy,
+                                    example || (audio.running && !audio.busy),
                                     egui::Button::new(trf!("Apply {n} frames", "Aplicar {n} frames")),
                                 )
-                                .clicked()
+                                .clicked() && !example
                             {
                                 action = self.apply(now, audio);
                             }
-                            if ui
-                                .add_enabled(!example, egui::Button::new(tr("Keep current", "Manter o atual")))
-                                .clicked()
-                            {
+                            if ui.button(tr("Keep current", "Manter o atual")).clicked() && !example {
                                 *self = Self::default();
                             }
                         });
@@ -599,10 +596,10 @@ impl BufferTrial {
                 }
                 if ui
                     .add_enabled(
-                        !example && audio.running && !audio.busy,
+                        example || (audio.running && !audio.busy),
                         egui::Button::new(tr("Test again", "Testar de novo")),
                     )
-                    .clicked()
+                    .clicked() && !example
                 {
                     action = self.start(now, audio);
                 }

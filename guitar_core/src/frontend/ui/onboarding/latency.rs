@@ -90,7 +90,7 @@ impl Onboarding {
                 }
             }
             ProbeState::Failed(why) => {
-                ui.colored_label(Palette::of(ui.ctx()).warn, why);
+                ui.colored_label(setup_palette(ui.ctx()).warn, why);
             }
             _ => {}
         }

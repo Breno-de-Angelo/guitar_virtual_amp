@@ -72,9 +72,10 @@ impl Style {
                 "Play a short lick. Leave a gap at the end to hear the echo.",
                 "Toque uma frase curta. Faça uma pausa no final para ouvir o eco.",
             ),
+            // This clean, bass-boosted factory amp is also useful on electric bass.
             Self::Bass => tr(
-                "There’s no dedicated bass preset. Clean Jazz pairs a clean amp with compression and a bass boost. Try a low note.",
-                "Não há um preset específico para baixo. Clean Jazz combina amplificador limpo, compressão e reforço nos graves. Toque uma nota grave.",
+                "Clean Jazz pairs a clean amp with compression and a bass boost. Try a low note and listen to the sustain.",
+                "Clean Jazz combina amplificador limpo, compressão e reforço nos graves. Toque uma nota grave e ouça a sustentação.",
             ),
             Self::Acoustic => tr(
                 "Pick an arpeggio. Listen for the bright attack and a little room reverb.",

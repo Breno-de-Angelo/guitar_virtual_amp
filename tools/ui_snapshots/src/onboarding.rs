@@ -144,14 +144,24 @@ fn walkthrough() -> Result<(), String> {
     };
     let next = tr("Continue", "Continuar");
     let setup = tr("Sound check…", "Passagem de som…");
+    let (other, original, heading) = if language() == LanguagePref::Portuguese {
+        ("English", "Português", "Connect your guitar")
+    } else {
+        ("Português", "English", "Conecte sua guitarra")
+    };
+    click(&mut app, other)?;
+    if app.query_by_label(heading).is_none() {
+        return Err("language did not change in place".into());
+    }
+    click(&mut app, original)?;
     if app.query_by_label(tr("Retry audio", "Tentar áudio de novo")).is_none() {
         return Err("no way to retry without audio".into());
     }
     click(&mut app, next)?;
     click(&mut app, tr("Later", "Depois"))?;
     let paused = saved_when(&|s| s.onboarding_done && s.onboarding_step == 2)?;
-    if !paused.onboarding_done || paused.onboarding_step != 2 {
-        return Err("Later did not remember the buffer step".into());
+    if paused.ui.language != language() {
+        return Err("language did not survive the bookmark".into());
     }
     // Real restart: no first-run popup, and F1 resumes the bookmark.
     drop(app);

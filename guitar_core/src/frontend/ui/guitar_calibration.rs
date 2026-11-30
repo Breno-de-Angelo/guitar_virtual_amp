@@ -251,11 +251,12 @@ impl GuitarCalibrationPanel {
                 } else {
                     tr("Calibrate...", "Calibrar...")
                 };
-                if ui.small_button(label).clicked() {
+                let response = if matches!(source, Source::Live { .. }) { ui.button(label) } else { ui.small_button(label) };
+                if response.clicked() {
                     self.expanded = true;
                     self.error = None;
                 }
-                if settings.tone_guitar.is_some()
+                if matches!(source, Source::LiveOrFile) && settings.tone_guitar.is_some()
                     && ui
                         .small_button(tr("Forget", "Esquecer"))
                         .on_hover_text(tr("Fit tones for an average guitar again.", "Voltar a ajustar os timbres para uma guitarra média."))
