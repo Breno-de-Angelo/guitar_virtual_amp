@@ -38,6 +38,13 @@ enum Msg {
     Done(Result<GuitarCalibration, String>),
 }
 
+/// Transcribe also accepts DI files; the setup wizard only uses live input.
+#[derive(Clone, Copy)]
+enum Source {
+    LiveOrFile,
+    Live { available: bool },
+}
+
 struct Job {
     rx: Receiver<Msg>,
     cancel: Arc<AtomicBool>,
@@ -186,7 +193,30 @@ impl GuitarCalibrationPanel {
         }
     }
 
+    /// Discard the take and detach its worker without waiting on the UI thread.
+    /// Dropping the receiver also prevents a queued result changing settings later.
+    pub(super) fn cancel(&mut self) {
+        if let Some(job) = &self.job {
+            job.cancel.store(true, Ordering::Relaxed);
+        }
+        *self = Self::default();
+    }
+
     pub fn ui(&mut self, ui: &mut Ui, settings: &mut AppSettings) {
+        self.show(ui, settings, Source::LiveOrFile);
+    }
+
+    pub(super) fn record_only_ui(&mut self, ui: &mut Ui, settings: &mut AppSettings, available: bool) {
+        if !available && self.take.take().is_some() {
+            self.error = Some(tr(
+                "Recording stopped: live input is unavailable.",
+                "Gravação interrompida: a entrada de áudio está indisponível.",
+            ).into());
+        }
+        self.show(ui, settings, Source::Live { available });
+    }
+
+    fn show(&mut self, ui: &mut Ui, settings: &mut AppSettings, source: Source) {
         self.poll(settings);
         if self.is_busy() {
             ui.ctx().request_repaint_after(Duration::from_millis(100));
@@ -240,7 +270,7 @@ impl GuitarCalibrationPanel {
             ui.indent("guitar_calibration", |ui| {
                 // Long help text wraps instead of widening the form.
                 ui.set_max_width(ui.available_width().min(MAX_TEXT_WIDTH));
-                self.expanded_ui(ui, settings)
+                self.expanded_ui(ui, settings, source)
             });
         }
         if let Some(e) = &self.error {
@@ -251,9 +281,9 @@ impl GuitarCalibrationPanel {
         }
     }
 
-    fn expanded_ui(&mut self, ui: &mut Ui, settings: &mut AppSettings) {
+    fn expanded_ui(&mut self, ui: &mut Ui, settings: &mut AppSettings, source: Source) {
         if let Some(job) = &self.job {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label(tr("Measuring your guitar...", "Medindo sua guitarra..."));
                 ui.add(egui::ProgressBar::new(job.progress).desired_width(160.0).show_percentage());
                 if ui.small_button(tr("Cancel", "Cancelar")).clicked() {
@@ -332,11 +362,12 @@ impl GuitarCalibrationPanel {
             .small(),
         ).wrap());
         ui.horizontal_wrapped(|ui| {
-            if ui.button(tr("⏺ Record", "⏺ Gravar")).clicked() {
+            let can_record = !matches!(source, Source::Live { available: false });
+            if ui.add_enabled(can_record, egui::Button::new(tr("⏺ Record", "⏺ Gravar"))).clicked() {
                 self.start_recording(settings);
             }
             #[cfg(not(target_os = "android"))]
-            if ui
+            if matches!(source, Source::LiveOrFile) && ui
                 .button(tr("📂 Use a DI recording...", "📂 Usar uma gravação DI..."))
                 .on_hover_text(tr(
                     "A recording of the guitar straight from the interface, without effects or amp (15 s or more).",
@@ -394,5 +425,27 @@ mod tests {
         assert_eq!(take.samples.len(), 960);
         assert!((take.seconds() - 0.02).abs() < 1e-9);
         assert!((take.level - 0.5).abs() < 1e-6);
+        panel.cancel();
+        panel.feed_input(&[0.5; 480], 48_000);
+        assert!(!panel.is_busy(), "leaving a recording must release the take");
+    }
+
+    #[test]
+    fn leaving_calibration_cancels_worker_and_drops_queued_results() {
+        let (tx, rx) = unbounded();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut panel = GuitarCalibrationPanel {
+            job: Some(Job { rx, cancel: cancel.clone(), progress: 0.0, gain_db: 0.0 }),
+            expanded: true,
+            ..Default::default()
+        };
+        tx.send(Msg::Done(Ok(GuitarCalibration { level: Some(0.01), ..Default::default() }))).unwrap();
+        panel.cancel();
+        assert!(cancel.load(Ordering::Relaxed));
+        assert!(tx.send(Msg::Progress(1.0)).is_err(), "receiver is detached");
+        let mut settings = AppSettings::default();
+        panel.poll(&mut settings);
+        assert_eq!(settings, AppSettings::default(), "a late result cannot change calibration or gain");
+        assert!(!panel.is_busy() && !panel.expanded && panel.error.is_none());
     }
 }

@@ -21,6 +21,26 @@ use crate::shared::settings::{AppSettings, save_settings};
 
 type StreamResult<T = cpal::Stream> = Result<T, String>;
 
+/// An exited worker is a completed failure, not a permanently busy device.
+fn finished<T>(job: &mut Option<Receiver<T>>) -> Option<StreamResult<T>> {
+    let result = match job.as_ref()?.try_recv() {
+        Ok(value) => Ok(value),
+        Err(crossbeam::channel::TryRecvError::Empty) => return None,
+        Err(crossbeam::channel::TryRecvError::Disconnected) => {
+            Err(tr("Audio restart failed. Press Retry.", "Falha ao reiniciar o áudio. Tente de novo.").into())
+        }
+    };
+    *job = None;
+    Some(result)
+}
+
+struct RebuiltStreams {
+    input: StreamResult,
+    output: StreamResult<OutputStream>,
+    /// Retry also refreshes the menus and falls back to the system defaults.
+    menus: Option<[(Vec<String>, String); 2]>,
+}
+
 fn is_valid_device(name: &str, input: bool) -> bool {
     let lower = name.to_lowercase();
     let blocked = [
@@ -175,7 +195,19 @@ fn default_device(input: bool) -> Option<String> {
     device.map(|d| d.to_string())
 }
 
+/// CPAL enumeration can block (including when the host has no devices).
+/// Run this on a worker both at startup and on Retry.
+fn device_menu(input: bool, wanted: String) -> (Vec<String>, String) {
+    let mut names = list_devices(input);
+    let selected = if names.contains(&wanted) { wanted } else { default_device(input).unwrap_or_default() };
+    if !selected.is_empty() && !names.contains(&selected) {
+        names.push(selected.clone()); // e.g. ALSA's non-enumerated default
+    }
+    (names, selected)
+}
+
 pub struct DeviceManager {
+    initial_menus: Option<Receiver<[(Vec<String>, String); 2]>>,
     pub available_inputs: Vec<String>,
     pub selected_input: String,
     pub available_outputs: Vec<String>,
@@ -189,7 +221,9 @@ pub struct DeviceManager {
     pub configured_latency_secs: f32,
     switching_input: Option<Receiver<StreamResult>>,
     switching_output: Option<Receiver<StreamResult<OutputStream>>>,
-    switching_buffer: Option<Receiver<(StreamResult, StreamResult<OutputStream>)>>,
+    switching_buffer: Option<Receiver<RebuiltStreams>>,
+    /// Manual reconfiguration invalidates a wizard measurement, even on the same devices.
+    pub(super) manual_revision: u64,
     refreshing_inputs: Option<Receiver<Vec<String>>>,
     refreshing_outputs: Option<Receiver<Vec<String>>>,
     /// Why the last stream (re)build failed, shown on the Settings page and
@@ -199,31 +233,19 @@ pub struct DeviceManager {
 
 impl DeviceManager {
     pub fn new(setup: &mut AudioSetup, settings: &AppSettings) -> Self {
-        let mut available_inputs = list_devices(true);
-        let selected_input = settings
-            .input_device
-            .clone()
-            .filter(|name| available_inputs.contains(name))
-            .or_else(|| default_device(true))
-            .unwrap_or_default();
-        if !selected_input.is_empty() && !available_inputs.contains(&selected_input) {
-            available_inputs.push(selected_input.clone());
-        }
-        let mut available_outputs = list_devices(false);
-        let selected_output = settings
-            .output_device
-            .clone()
-            .filter(|name| available_outputs.contains(name))
-            .or_else(|| default_device(false))
-            .unwrap_or_default();
-        if !selected_output.is_empty() && !available_outputs.contains(&selected_output) {
-            available_outputs.push(selected_output.clone());
-        }
+        let selected_input = settings.input_device.clone().unwrap_or_default();
+        let selected_output = settings.output_device.clone().unwrap_or_default();
+        let (input, output) = (selected_input.clone(), selected_output.clone());
+        let (tx, rx) = bounded(1);
+        std::thread::spawn(move || {
+            let _ = tx.send([device_menu(true, input), device_menu(false, output)]);
+        });
         let error = startup_error(setup.input_stream.is_some(), setup.output_stream.is_some()).map(str::to_string);
         Self {
-            available_inputs,
+            initial_menus: Some(rx),
+            available_inputs: Vec::new(),
             selected_input,
-            available_outputs,
+            available_outputs: Vec::new(),
             selected_output,
             input_stream: setup.input_stream.take(),
             output_stream: setup.output_stream.take(),
@@ -234,6 +256,7 @@ impl DeviceManager {
             switching_input: None,
             switching_output: None,
             switching_buffer: None,
+            manual_revision: 0,
             refreshing_inputs: None,
             refreshing_outputs: None,
             error,
@@ -304,11 +327,17 @@ impl DeviceManager {
 
     /// Applies finished background work. Call every frame.
     pub fn poll(&mut self) {
-        if let Some(rx) = &self.switching_input
-            && let Ok(result) = rx.try_recv()
-        {
-            self.switching_input = None;
+        if let Some(result) = finished(&mut self.initial_menus) {
             match result {
+                Ok([input, output]) => {
+                    (self.available_inputs, self.selected_input) = input;
+                    (self.available_outputs, self.selected_output) = output;
+                }
+                Err(e) => self.error = Some(e),
+            }
+        }
+        if let Some(result) = finished(&mut self.switching_input) {
+            match result.flatten() {
                 Ok(stream) => {
                     self.input_stream = Some(stream);
                     self.error = None;
@@ -316,11 +345,8 @@ impl DeviceManager {
                 Err(e) => self.error = Some(trf!("Input device: {e}", "Dispositivo de entrada: {e}")),
             }
         }
-        if let Some(rx) = &self.switching_output
-            && let Ok(result) = rx.try_recv()
-        {
-            self.switching_output = None;
-            match result {
+        if let Some(result) = finished(&mut self.switching_output) {
+            match result.flatten() {
                 Ok(stream) => {
                     self.output_stream = Some(stream);
                     self.error = None;
@@ -328,18 +354,24 @@ impl DeviceManager {
                 Err(e) => self.error = Some(trf!("Output device: {e}", "Dispositivo de saída: {e}")),
             }
         }
-        if let Some(rx) = &self.switching_buffer
-            && let Ok((input, output)) = rx.try_recv()
-        {
-            self.switching_buffer = None;
-            self.error = None;
-            match input {
-                Ok(stream) => self.input_stream = Some(stream),
-                Err(e) => self.error = Some(trf!("Input device: {e}", "Dispositivo de entrada: {e}")),
-            }
-            match output {
-                Ok(stream) => self.output_stream = Some(stream),
-                Err(e) => self.error = Some(trf!("Output device: {e}", "Dispositivo de saída: {e}")),
+        if let Some(result) = finished(&mut self.switching_buffer) {
+            match result {
+                Ok(RebuiltStreams { input, output, menus }) => {
+                    self.error = None;
+                    if let Some([inputs, outputs]) = menus {
+                        (self.available_inputs, self.selected_input) = inputs;
+                        (self.available_outputs, self.selected_output) = outputs;
+                    }
+                    match input {
+                        Ok(stream) => self.input_stream = Some(stream),
+                        Err(e) => self.error = Some(trf!("Input device: {e}", "Dispositivo de entrada: {e}")),
+                    }
+                    match output {
+                        Ok(stream) => self.output_stream = Some(stream),
+                        Err(e) => self.error = Some(trf!("Output device: {e}", "Dispositivo de saída: {e}")),
+                    }
+                }
+                Err(e) => self.error = Some(e),
             }
         }
         if let Some(e) = self.output_stream.as_ref().and_then(OutputStream::take_error) {
@@ -366,27 +398,31 @@ impl DeviceManager {
     }
 
     fn spawn_input(&mut self) {
-        self.input_stream = None;
+        let old = self.input_stream.take();
         let (tx, rx) = bounded(1);
         let (name, frames, input_tx) = (self.selected_input.clone(), self.buffer_frames, self.input_tx.clone());
         std::thread::spawn(move || {
+            drop(old);
             let _ = tx.send(switch_input_device(&name, frames, input_tx));
         });
         self.switching_input = Some(rx);
     }
 
     fn spawn_output(&mut self, chain: &[PedalInstance]) {
-        self.output_stream = None;
+        let old = self.output_stream.take();
         let (tx, rx) = bounded(1);
         let (name, frames, shared, chain) =
             (self.selected_output.clone(), self.buffer_frames, self.shared.clone(), chain.to_vec());
         std::thread::spawn(move || {
+            drop(old);
             let _ = tx.send(switch_output_device(&name, frames, shared, chain));
         });
         self.switching_output = Some(rx);
     }
 
     pub fn switch_input(&mut self, name: String, settings: &mut AppSettings) {
+        if self.busy() { return; }
+        self.manual_revision = self.manual_revision.wrapping_add(1);
         self.selected_input = name;
         settings.input_device = Some(self.selected_input.clone());
         save_settings(settings);
@@ -394,50 +430,68 @@ impl DeviceManager {
     }
 
     pub fn switch_output(&mut self, name: String, chain: &[PedalInstance], settings: &mut AppSettings) {
+        if self.busy() { return; }
+        self.manual_revision = self.manual_revision.wrapping_add(1);
         self.selected_output = name;
         settings.output_device = Some(self.selected_output.clone());
         save_settings(settings);
         self.spawn_output(chain);
     }
 
-    /// Rebuilds both streams with a new buffer size.
+    /// Rebuilds both streams with a new manually selected buffer size.
     pub fn set_buffer_frames(&mut self, frames: u32, chain: &[PedalInstance], settings: &mut AppSettings) {
+        if self.busy() { return; }
+        self.manual_revision = self.manual_revision.wrapping_add(1);
+        self.remember_buffer(frames, frames as f64 / f64::from(GLOBAL_CONFIG.sample_rate), settings);
+        self.rebuild_both(frames, chain, false);
+    }
+
+    /// Keep the usual nominal symmetric-buffer estimate for the rest of the app.
+    /// Onboarding supplies the measured output period, never the unclamped request.
+    pub(super) fn remember_buffer(&mut self, frames: u32, output_period_secs: f64, settings: &mut AppSettings) {
         self.buffer_frames = frames;
-        // The background rebuild may clamp this to what the device supports.
-        self.configured_latency_secs = 2.0 * frames as f32 / GLOBAL_CONFIG.sample_rate;
+        self.configured_latency_secs = (2.0 * output_period_secs) as f32;
         settings.buffer_frames = Some(frames);
         save_settings(settings);
-        self.rebuild_both(chain);
     }
 
-    /// Reopens both streams (after an error, or a device was plugged in).
+    /// Reopen without changing the committed request, latency estimate or settings file.
+    pub(super) fn preview_buffer(&mut self, frames: u32, chain: &[PedalInstance]) {
+        debug_assert!(!self.busy());
+        self.rebuild_both(frames, chain, false);
+    }
+
+    /// Refreshes device lists, falls back to available defaults and reopens both, all off-thread.
     pub fn retry(&mut self, chain: &[PedalInstance]) {
-        self.available_inputs = list_devices(true);
-        self.available_outputs = list_devices(false);
-        if !self.available_inputs.contains(&self.selected_input) {
-            self.selected_input = default_device(true).unwrap_or_default();
-        }
-        if !self.available_outputs.contains(&self.selected_output) {
-            self.selected_output = default_device(false).unwrap_or_default();
-        }
-        self.rebuild_both(chain);
+        if self.busy() { return; }
+        self.manual_revision = self.manual_revision.wrapping_add(1);
+        self.initial_menus = None;
+        self.refreshing_inputs = None;
+        self.refreshing_outputs = None;
+        self.rebuild_both(self.buffer_frames, chain, true);
     }
 
-    fn rebuild_both(&mut self, chain: &[PedalInstance]) {
-        self.input_stream = None;
-        self.output_stream = None;
+    fn rebuild_both(&mut self, frames: u32, chain: &[PedalInstance], refresh: bool) {
+        // Some hosts join their callback thread in Drop. Move both handles to the worker.
+        let old = (self.input_stream.take(), self.output_stream.take());
         let (tx, rx) = bounded(1);
-        let (input, output, frames) = (self.selected_input.clone(), self.selected_output.clone(), self.buffer_frames);
+        let (mut input, mut output) = (self.selected_input.clone(), self.selected_output.clone());
         let (input_tx, shared, chain) = (self.input_tx.clone(), self.shared.clone(), chain.to_vec());
         std::thread::spawn(move || {
-            let input_res = switch_input_device(&input, frames, input_tx);
-            let output_res = switch_output_device(&output, frames, shared, chain);
-            let _ = tx.send((input_res, output_res));
+            drop(old);
+            let menus = refresh.then(|| [device_menu(true, input.clone()), device_menu(false, output.clone())]);
+            if let Some([i, o]) = &menus {
+                input.clone_from(&i.1);
+                output.clone_from(&o.1);
+            }
+            let input = switch_input_device(&input, frames, input_tx);
+            let output = switch_output_device(&output, frames, shared, chain);
+            let _ = tx.send(RebuiltStreams { input, output, menus });
         });
         self.switching_buffer = Some(rx);
     }
 
-    fn refresh(&mut self, input: bool) {
+    pub(super) fn refresh(&mut self, input: bool) {
         let (tx, rx) = bounded(1);
         std::thread::spawn(move || {
             let _ = tx.send(list_devices(input));
@@ -498,6 +552,7 @@ impl DeviceManager {
         // so the row fits on a phone.
         let combo_width = (ui.available_width() - 140.0).clamp(120.0, 280.0);
         egui::Grid::new("device_grid").num_columns(3).spacing([12.0, 8.0]).show(ui, |ui| {
+            if self.busy() { ui.disable(); } // Never start overlapping stream rebuilds.
             ui.label(tr("Input", "Entrada"));
             if self.switching_input.is_some() {
                 ui.horizontal(|ui| {
@@ -607,6 +662,15 @@ impl DeviceManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn disconnected_rebuild_releases_busy_state_for_retry() {
+        let (tx, rx) = bounded::<u32>(1);
+        let mut job = Some(rx);
+        assert!(finished(&mut job).is_none() && job.is_some());
+        drop(tx);
+        assert!(finished(&mut job).unwrap().is_err() && job.is_none());
+    }
 
     #[test]
     fn filters_pseudo_devices() {
