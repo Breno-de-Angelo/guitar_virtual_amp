@@ -18,16 +18,22 @@ pub enum TabToneChoice {
 }
 
 fn draft(score: &Score, track: &ScoreTrack, tone: &FileTone) -> Option<Preset> {
-    let label = if tone.sound.is_empty() {
-        track.name.trim()
+    // Two tracks often call their sound the same thing; give each Save As
+    // draft a distinct name without relying on the user to avoid a collision.
+    let track_name = track.name.trim();
+    let sound = tone.sound.trim();
+    let label = if sound.is_empty() || sound.eq_ignore_ascii_case(track_name) {
+        track_name.to_owned()
+    } else if track_name.is_empty() {
+        sound.to_owned()
     } else {
-        &tone.sound
+        format!("{track_name} ({sound})")
     };
     let title = score.title.trim();
     let name = match (title.is_empty(), label.is_empty()) {
         (false, false) => format!("{title} - {label}"),
         (false, true) => title.to_owned(),
-        (true, false) => label.to_owned(),
+        (true, false) => label,
         (true, true) => tr("Tab tone", "Timbre da tab").into(),
     };
     Some(Preset {
@@ -52,14 +58,16 @@ pub(super) fn chips(ui: &mut Ui, score: &Score, track: &ScoreTrack) -> Option<Ta
                           "Use o som inicial desta faixa na sua pedaleira. A reprodução da tab não muda."))
         .clicked();
     let n = tone.slots.iter().filter(|s| s.pedal.is_none()).count();
-    let label = if n == 0 {
+    let label = if tone.issue.is_some() {
+        tr("File tone unavailable", "Timbre do arquivo indisponível").to_owned()
+    } else if n == 0 {
         tr("Rig details", "Detalhes do timbre").to_owned()
     } else {
         trf!("Rig details · skipped: {n}", "Detalhes · ignorados: {n}")
     };
     ui.menu_button(label, |ui| {
         ui.set_max_width((ui.ctx().screen_rect().width() - 48.0).clamp(180.0, 320.0));
-        ui.strong(tr("From the file's amp settings", "Do timbre gravado na tab"));
+        ui.strong(tr("From the file's amp settings", "Ajustes de amp do arquivo"));
         if !tone.sound.is_empty() { ui.label(&tone.sound); }
         if let Some(issue) = &tone.issue {
             let text = match issue {
@@ -69,15 +77,20 @@ pub(super) fn chips(ui: &mut Ui, score: &Score, track: &ScoreTrack) -> Option<Ta
             };
             ui.label(text);
         } else {
-            for slot in &tone.slots {
-                let mapped = match &slot.pedal {
-                    None => tr("not mapped", "sem equivalente"),
-                    Some(PedalDescription::LowPass(_)) => tr("Low Pass (speaker roll-off, not an IR)", "Low Pass (corte de agudos, não é uma IR)"),
-                    Some(p) => p.name(),
-                };
-                let off = if slot.enabled { "" } else { tr(" (bypassed)", " (desligado)") };
-                ui.add(egui::Label::new(format!("{}: {mapped}{off}", slot.name)).wrap());
-            }
+            // Long slot names must stay reachable on a short touchscreen.
+            egui::ScrollArea::vertical().max_height(ui.ctx().screen_rect().height() * 0.45).show(ui, |ui| {
+                for slot in &tone.slots {
+                    let mapped = match &slot.pedal {
+                        None => tr("not mapped", "sem equivalente").to_owned(),
+                        Some(PedalDescription::Amp(p)) => format!("Amp · {:?} · Gain {:.1}", p.voicing, p.gain),
+                        Some(PedalDescription::Delay(p)) => format!("Delay · {:.0} ms", p.delay_ms),
+                        Some(PedalDescription::LowPass(p)) => trf!("Low Pass · {:.1} kHz (speaker roll-off, not an IR)", "Low Pass · {:.1} kHz (corte de agudos, sem IR)", p.frequency / 1000.0),
+                        Some(p) => p.name().to_owned(),
+                    };
+                    let off = if slot.enabled { "" } else { tr(" (bypassed)", " (desligado)") };
+                    ui.add(egui::Label::new(format!("{}: {mapped}{off}", slot.name)).wrap());
+                }
+            });
             if !tone.has_active_pedals() {
                 ui.label(tr("No active mapped pedals in this sound.", "Nenhum pedal compatível está ligado neste timbre."));
             }
@@ -118,7 +131,12 @@ mod tests {
             issue: None,
         };
         let preset = draft(&score, &track, &tone).unwrap();
-        assert_eq!(preset.name, "Soundcheck - Stage");
+        assert_eq!(preset.name, "Soundcheck - Lead (Stage)");
+        let other = ScoreTrack {
+            name: "Rhythm".into(),
+            ..Default::default()
+        };
+        assert_ne!(draft(&score, &other, &tone).unwrap().name, preset.name);
         assert_eq!(preset.pedals, tone.chain().unwrap());
         assert!(crate::shared::tab::tone::preset_fits_song(
             &preset,
