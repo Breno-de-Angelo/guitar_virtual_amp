@@ -9,6 +9,10 @@ Active means nonzero reference energy. Backing positives use the stereo role-ene
 share >= 0.10. On strictly absent backing, leakage_ratio = E(estimated backing) /
 E(true lead), linear stereo energy, lower is better. Faint nonzero backing below
 0.10 is a detection negative, not an absent stem. Detection uses estimated mono mids.
+The karaoke primary (karaoke.mean_sdr) averages lead and backing SDR in dB per
+backing-positive song with an active lead. Paired comparisons are row minus baseline.
+For detection.accuracy, wins/losses count discordant songs, mean and ci95 are in
+accuracy fractions, and p is the two-sided exact McNemar p-value.
 """
 import argparse
 import importlib.util
@@ -24,7 +28,7 @@ for _var in ('OPENBLAS_NUM_THREADS', 'OMP_NUM_THREADS', 'MKL_NUM_THREADS', 'BLIS
 
 import numpy as np
 import soundfile as sf
-from scipy.stats import rankdata, wilcoxon
+from scipy.stats import binomtest, rankdata, wilcoxon
 
 from bench_sep_signal import METRICS, bootstrap, score
 from bench_voice import RATE, load, output, token, write_json
@@ -119,22 +123,47 @@ def reference(target, split, refs):
                    'backing': inactive or (None if share >= TRUE_SHARE else 'below_true_threshold'),
                    'no_backing': inactive or ('nonzero_backing' if back_energy else None),
                    'detection': inactive}
+        reasons['karaoke'] = reasons['backing'] or reasons['lead']
     truth['excluded'] = {k: why for k, why in reasons.items() if why is not None}
     return truth, lead_energy
 
 
-def paired(d):
+def paired_mean(d):
     if not len(d):
-        return {'n': 0, 'mean': None, 'ci95': None, 'p': None}
+        return {'n': 0, 'mean': None, 'ci95': None}
     # Same song draws for every row/metric on this cohort, independent of CLI order/mode.
     ci = bootstrap(d, np.random.default_rng(0), n=10000)
-    p = float(wilcoxon(d, alternative='two-sided').pvalue) if len(d) > 1 and np.any(d) else 1.0
-    return {'n': len(d), 'mean': float(d.mean()), 'ci95': list(ci), 'p': p}
+    return {'n': len(d), 'mean': float(d.mean()), 'ci95': list(ci)}
+
+
+def paired(d):
+    if len(d) > 1 and np.any(d):
+        p = float(wilcoxon(d, alternative='two-sided').pvalue)
+    else:
+        p = 1.0 if len(d) else None
+    return {**paired_mean(d), 'p': p}
+
+
+def detects_backing(shares):
+    return np.asarray(shares, dtype=np.float64) >= PRED_SHARE
+
+
+def paired_accuracy(labels, shares, baseline_shares):
+    """Bootstrap over all paired songs; the exact McNemar test uses only discordants."""
+    correct = detects_backing(shares) == labels
+    baseline_correct = detects_backing(baseline_shares) == labels
+    d = correct.astype(np.int8) - baseline_correct.astype(np.int8)
+    wins, losses = int((d > 0).sum()), int((d < 0).sum())
+    if wins or losses:
+        p = float(binomtest(wins, wins + losses, 0.5, alternative='two-sided').pvalue)
+    else:
+        p = 1.0 if len(d) else None
+    return {**paired_mean(d), 'wins': wins, 'losses': losses, 'p': p}
 
 
 def detection(labels, shares):
     labels, shares = np.asarray(labels, dtype=bool), np.asarray(shares, dtype=np.float64)
-    pred = shares >= PRED_SHARE
+    pred = detects_backing(shares)
     pos, neg = int(labels.sum()), int((~labels).sum())
     # Mann-Whitney AUC on continuous scores; ties get half credit. One class has no AUC.
     auc = (rankdata(shares)[labels].sum() - pos * (pos + 1) / 2) / (pos * neg) if pos and neg else None
@@ -151,8 +180,11 @@ def summarize(report, groups):
         report['cohorts'][group] = {'n': len(songs), 'excluded': dict(exclusions)}
         if group == 'detection':
             labels = [truth[s]['true_backing_share'] >= TRUE_SHARE for s in songs]
-            for row in rows.values():
-                row['detection'] = detection(labels, [row['per_song'][s]['pred_backing_share'] for s in songs])
+            shares = {r: [row['per_song'][s]['pred_backing_share'] for s in songs] for r, row in rows.items()}
+            for r, row in rows.items():
+                row['detection'] = detection(labels, shares[r])
+                if r != base:
+                    row['vs_baseline']['detection'] = {'accuracy': paired_accuracy(labels, shares[r], shares[base])}
             continue
         for mt in metrics:
             values = {r: np.array([row['per_song'][s][group][mt] for s in songs]) for r, row in rows.items()}
@@ -176,7 +208,7 @@ def evaluate(data, runs, songs, rows, baseline, target, msst=None):
               'n_songs': len(songs), 'songs': songs, 'truth': {}, 'cohorts': {},
               'rows': {r: {'per_song': {}, 'summary': {}, 'vs_baseline': {}} for r in rows}}
     if target == 'lead':
-        groups.update(no_backing=['leakage_ratio'], detection=[])
+        groups.update(karaoke=['mean_sdr'], no_backing=['leakage_ratio'], detection=[])
         report['thresholds'] = {'true_stereo_share': TRUE_SHARE, 'pred_mid_share': PRED_SHARE}
     for i, (song, (ref_paths, estimates, frames, split)) in enumerate(plan.items(), 1):
         refs = read_stems(ref_paths, frames)
@@ -193,8 +225,11 @@ def evaluate(data, runs, songs, rows, baseline, target, msst=None):
                         if not np.isfinite(value):
                             raise ValueError(f'{r}/{song}/{k}: non-finite {mt}')
                     result[k] = v
-            if target == 'lead' and 'detection' not in excluded:
-                result['pred_backing_share'] = mid_share(est['lead'], est['backing'])
+            if target == 'lead':
+                if 'karaoke' not in excluded:
+                    result['karaoke'] = {'mean_sdr': (result['lead']['sdr'] + result['backing']['sdr']) / 2}
+                if 'detection' not in excluded:
+                    result['pred_backing_share'] = mid_share(est['lead'], est['backing'])
                 if 'no_backing' not in excluded:
                     result['no_backing'] = {'leakage_ratio': energy(est['backing']) / lead_energy}
             report['rows'][r]['per_song'][song] = result
