@@ -247,6 +247,8 @@ impl Toast {
 pub struct AudioApp {
     pub audio_rx: Receiver<i16>,
     pub pedal_tx: Sender<Vec<PedalInstance>>,
+    /// When samples last reached the live tuner/analyzer window.
+    last_samples: Option<Instant>,
     buffer: VecDeque<f64>,
     pedal_chain: Vec<PedalInstance>,
     devices: DeviceManager,
@@ -360,6 +362,7 @@ impl AudioApp {
             show_shortcuts: false,
             applied_style: None,
             applied_language: settings.ui.language,
+            last_samples: None,
             received_total: 0,
             latency_probe: LatencyProbe::new(crate::shared::config::GLOBAL_CONFIG.sample_rate as f64),
             warned_clipping: false,
@@ -960,8 +963,30 @@ impl AudioApp {
         }
     }
 
+    /// Drain the live display window independently of whether a page is visible.
+    /// Two maximum-size callback periods without input mean the trace is stale.
+    fn drain_analysis(&mut self, now: Instant) -> Vec<f32> {
+        if self.last_samples.is_some_and(|last| now.duration_since(last) >= Duration::from_millis(200)) {
+            self.buffer.clear();
+            self.last_samples = None;
+        }
+        let mut fresh = Vec::with_capacity(self.audio_rx.len());
+        while let Ok(sample) = self.audio_rx.try_recv() {
+            if self.buffer.len() >= SAMPLE_WINDOW {
+                self.buffer.pop_front();
+            }
+            let normalized = sample as f64 / i16::MAX as f64;
+            self.buffer.push_back(normalized);
+            fresh.push(normalized as f32);
+        }
+        if !fresh.is_empty() {
+            self.last_samples = Some(now);
+        }
+        fresh
+    }
+
     /// Draws the current page. Returns whether the chain changed.
-    fn central(&mut self, ui: &mut egui::Ui) -> bool {
+    fn central(&mut self, ui: &mut egui::Ui, fresh: bool) -> bool {
         let mut chain_changed = false;
         if self.page != Page::Tabs && self.page != Page::Spotify {
             self.page_title(ui);
@@ -998,7 +1023,11 @@ impl AudioApp {
                     let mut tuner_card = |ui: &mut egui::Ui, app: &mut Self| {
                         style::card_frame(&palette).show(ui, |ui| {
                             ui.set_width(ui.available_width());
-                            save |= app.tuner.ui(ui, &app.buffer, &mut app.settings.ui, tab_tuning.clone());
+                            // The tuner holds its own reading. A repaint without any
+                            // samples is not another pitched block or time spent in tune.
+                            let empty = VecDeque::new();
+                            let buffer = if fresh { &app.buffer } else { &empty };
+                            save |= app.tuner.ui(ui, buffer, &mut app.settings.ui, tab_tuning.clone());
                         });
                     };
                     let metronome_card = |ui: &mut egui::Ui, app: &mut Self| {
@@ -1116,15 +1145,7 @@ impl eframe::App for AudioApp {
         // shortcuts) is found by comparing with this at the end.
         let frame_start_chain = self.pedal_chain.clone();
         // Guitar samples since the last frame.
-        let mut fresh: Vec<f32> = Vec::with_capacity(self.audio_rx.len());
-        while let Ok(sample) = self.audio_rx.try_recv() {
-            if self.buffer.len() >= SAMPLE_WINDOW {
-                self.buffer.pop_front();
-            }
-            let normalized = sample as f64 / i16::MAX as f64;
-            self.buffer.push_back(normalized);
-            fresh.push(normalized as f32);
-        }
+        let fresh = self.drain_analysis(Instant::now());
         // Tab practice mode needs every sample, not just the display window.
         self.tab_panel.feed_input(&fresh, self.devices.configured_latency_secs);
         self.tab_panel.poll_batch_transcription(&mut self.settings);
@@ -1224,7 +1245,7 @@ impl eframe::App for AudioApp {
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(palette.background).inner_margin(egui::Margin::same(if narrow { 8 } else { 14 })))
             .show(ctx, |ui| {
-                chain_changed |= self.central(ui);
+                chain_changed |= self.central(ui, !fresh.is_empty());
             });
 
         if let Some(loaded) = self.tone3000_panel.show(ctx) {
@@ -1321,7 +1342,7 @@ mod tests {
             app.page = page;
             let _ = ctx.run(egui::RawInput::default(), |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
-                    app.central(ui);
+                    app.central(ui, false);
                     app.top_bar(ui, false);
                     app.nav_rail(ui);
                     app.bottom_bar(ui);
@@ -1337,6 +1358,22 @@ mod tests {
         for _ in 0..100 {
             app.devices.send_chain(&app.pedal_tx, &[PedalInstance::new(PedalDescription::Reverb(Default::default()))]);
         }
+    }
+
+    #[test]
+    fn empty_polls_do_not_turn_a_stopped_stream_into_fresh_audio() {
+        let (tx, rx) = crossbeam::channel::bounded(64);
+        let mut app = AudioApp::new(rx, AudioSetup::without_audio(tx.clone()), AppSettings::default());
+        for i in 0..32 { tx.send(i).unwrap(); }
+        let start = Instant::now();
+        assert_eq!(app.drain_analysis(start).len(), 32);
+        assert!(app.drain_analysis(start + Duration::from_millis(50)).is_empty());
+        assert_eq!(app.buffer.len(), 32, "keep the scope between normal callbacks");
+        assert!(app.drain_analysis(start + Duration::from_millis(201)).is_empty());
+        assert!(app.buffer.is_empty(), "a stopped input must not appear live forever");
+        tx.send(123).unwrap();
+        assert_eq!(app.drain_analysis(start + Duration::from_secs(1)).len(), 1);
+        assert_eq!(app.buffer.len(), 1, "do not splice audio from an old stream into a new one");
     }
 
     #[test]
