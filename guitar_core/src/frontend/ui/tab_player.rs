@@ -1832,12 +1832,17 @@ impl TabPlayerPanel {
                         }
                         if has_audio {
                             ui.separator();
-                            ui.add_enabled_ui(fits_backing, |ui| {
+                            let use_original = fits_backing && self.use_track_audio[i];
+                            ui.scope(|ui| {
                                 ui.spacing_mut().item_spacing.x = 2.0;
-                                ui.selectable_value(&mut self.use_track_audio[i], false, synth_label)
-                                    .on_hover_text(tr("The synth plays the tab's notes", "O sintetizador toca as notas da tab"));
-                                let original = ui
-                                    .selectable_value(&mut self.use_track_audio[i], true, original_label)
+                                if ui.selectable_label(!use_original, synth_label)
+                                    .on_hover_text(tr("The synth plays the tab's notes", "O sintetizador toca as notas da tab")).clicked()
+                                {
+                                    self.use_track_audio[i] = false;
+                                }
+                                let original = ui.add_enabled(
+                                    fits_backing, egui::Button::selectable(use_original, original_label),
+                                )
                                     .on_hover_text(tr(
                                         "This instrument isolated from the recording (separated by the transcription)",
                                         "Este instrumento isolado da gravação (separado na transcrição)",
@@ -1846,7 +1851,10 @@ impl TabPlayerPanel {
                                         "The isolated tracks come from the transcription's recording: remove the other audio below to use them",
                                         "As faixas isoladas vêm da gravação da transcrição: remova o outro áudio abaixo para usá-las",
                                     ));
-                                chose_original |= original.clicked();
+                                if original.clicked() {
+                                    self.use_track_audio[i] = true;
+                                    chose_original = true;
+                                }
                             });
                             let loading = self.loading_track_audio.iter().any(|(t, _)| *t == i);
                             if loading {
