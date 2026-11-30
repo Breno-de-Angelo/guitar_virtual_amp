@@ -223,7 +223,7 @@ impl OutputRenderer {
                 peak = peak.max(sample.saturating_abs()).max(raw_clip);
             }
             self.controls.record_input_peak(peak as f32 / i16::MAX as f32);
-            let dry_tap = self.controls.analysis_dry();
+            let dry_tap = self.controls.analysis_dry() || self.controls.probe_monitor();
             if dry_tap {
                 self.dry[..len].copy_from_slice(block);
             }
@@ -289,12 +289,16 @@ fn render_mix(
     tone_requested: bool,
     mut write: impl FnMut(usize, f32),
 ) -> usize {
+    let probe_only = shared.controls.probe_monitor();
     let volume = shared.controls.effective_volume();
-    tone.begin_callback(tone_requested, volume);
+    tone.begin_callback(tone_requested && !probe_only, if probe_only { 0.0 } else { volume });
     let record = shared.controls.record_source();
     let mut peak = 0.0f32;
     let missing = renderer.render(song.len(), &shared.pedal_rx, &shared.input_rx, &shared.audio_tx, |i, guitar, click| {
-        let (out, recorded) = mix_frame(guitar, click, song[i], volume, record, tone.next_sample());
+        let (mixed, recorded) = mix_frame(guitar, click, song[i], volume, record, tone.next_sample());
+        // Never feed a loopback cable/microphone back to the speakers while checking
+        // round trip. The wizard stops the metronome before requesting pulses.
+        let out = if probe_only { click as f32 / i16::MAX as f32 * 0.25 * volume.min(1.0) } else { mixed };
         peak = peak.max(out.abs());
         if record.is_some() {
             let _ = shared.record_tx.try_send(recorded);
@@ -1264,6 +1268,29 @@ mod tests {
         assert_eq!(audio_rx.try_iter().collect::<Vec<_>>(), [1000, -2000, 3000, 0]);
         assert!((setup.controls.take_input_peak() - 3000.0 / i16::MAX as f32).abs() < 1e-6);
         assert!((setup.controls.take_output_peak() - 3000.0 / i16::MAX as f32).abs() < 1e-6);
+    }
+
+    #[test]
+    fn onboarding_loopback_is_speaker_isolated_but_analysis_still_hears_the_input() {
+        let frames = 512;
+        let (audio_tx, audio_rx) = bounded(frames);
+        let setup = AudioSetup::without_audio(audio_tx);
+        let mut output = OfflineOutput::new(&setup, Vec::new());
+        setup.controls.set_output_volume(4.0);
+        setup.controls.set_analysis_dry(false);
+        setup.controls.set_probe_monitor(true);
+        for _ in 0..frames { setup.input_tx.send(8192).unwrap(); }
+        output.request_test_tone();
+        assert!(output.render(frames).iter().all(|&s| s == 0.0), "no feedback or speaker check");
+        assert!(audio_rx.try_iter().eq(std::iter::repeat_n(8192, frames)), "loopback input remains measurable");
+        setup.controls.request_pulse();
+        let pulse = output.render(frames);
+        assert!(pulse[..96].iter().any(|&s| s.abs() > 0.1));
+        assert!(pulse.iter().all(|&s| s.abs() <= 0.1251), "even +12 dB master cannot boost the pulse");
+        assert!(pulse[96..].iter().all(|&s| s == 0.0));
+        setup.controls.request_pulse();
+        setup.controls.set_probe_monitor(false);
+        assert!(output.render(frames).iter().all(|&s| s == 0.0), "no parked pulse after cancel");
     }
 
     #[test]

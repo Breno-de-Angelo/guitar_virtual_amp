@@ -191,6 +191,10 @@ pub(super) struct BufferTrial {
 }
 
 impl BufferTrial {
+    pub(super) fn in_flight(&self) -> bool {
+        matches!(self.phase, Phase::Opening(..) | Phase::Warming(..) | Phase::Measuring(..) | Phase::Restoring { .. })
+    }
+
     fn start(&mut self, now: Instant, audio: Audio) -> Action {
         if !audio.running || audio.busy || !matches!(self.phase, Phase::Idle | Phase::Review | Phase::Applied) {
             return Action::None;

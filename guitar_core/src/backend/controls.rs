@@ -48,6 +48,9 @@ pub struct AudioControls {
     /// A latency-test pulse was requested / the `analysis_sent` count at
     /// which the last one went out.
     pulse_requested: AtomicBool,
+    /// Wizard loopback test: send only calibration pulses to speakers, never the
+    /// returned input, and listen to the unprocessed tap regardless of UI prefs.
+    probe_monitor: AtomicBool,
     pulse_sent_at: AtomicU64,
 }
 
@@ -67,6 +70,7 @@ impl Default for AudioControls {
             analysis_dry: AtomicBool::new(true),
             analysis_sent: AtomicU64::new(0),
             pulse_requested: AtomicBool::new(false),
+            probe_monitor: AtomicBool::new(false),
             pulse_sent_at: AtomicU64::new(u64::MAX),
         }
     }
@@ -160,6 +164,14 @@ impl AudioControls {
     /// compares it with how many it received to place the latency pulse).
     pub fn analysis_sent(&self) -> u64 {
         self.analysis_sent.load(Ordering::Relaxed)
+    }
+    pub(crate) fn probe_monitor(&self) -> bool {
+        self.probe_monitor.load(Ordering::Acquire)
+    }
+    pub(crate) fn set_probe_monitor(&self, on: bool) {
+        // Do not let a cancelled pulse request reach a replacement stream.
+        self.pulse_requested.store(false, Ordering::Release);
+        self.probe_monitor.store(on, Ordering::Release);
     }
     /// Asks the output callback to play one latency-test pulse.
     pub fn request_pulse(&self) {

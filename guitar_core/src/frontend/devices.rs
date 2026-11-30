@@ -492,6 +492,9 @@ impl DeviceManager {
     }
 
     pub(super) fn refresh(&mut self, input: bool) {
+        if self.initial_menus.is_some() || (if input { &self.refreshing_inputs } else { &self.refreshing_outputs }).is_some() {
+            return;
+        }
         let (tx, rx) = bounded(1);
         std::thread::spawn(move || {
             let _ = tx.send(list_devices(input));

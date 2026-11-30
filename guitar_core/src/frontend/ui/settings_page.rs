@@ -152,6 +152,7 @@ pub struct SettingsOutput {
     /// The dry/processed analysis choice changed.
     pub analysis_changed: bool,
     pub start_latency_probe: bool,
+    pub open_onboarding: bool,
     pub cancel_latency_probe: bool,
     /// Practice mode's extra latency should become this (ms).
     pub use_extra_latency_ms: Option<f32>,
@@ -182,6 +183,7 @@ impl SettingsPage {
         let narrow = ui.ctx().screen_rect().width() < style::NARROW_WIDTH;
         // Section index, outside the scroll area so it stays put.
         ui.horizontal_wrapped(|ui| {
+            if ui.button(tr("Sound check…", "Passagem de som…")).clicked() { out.open_onboarding = true; }
             for section in Section::ALL {
                 if ui.button(section.title()).clicked() {
                     self.jump_to = Some(section);

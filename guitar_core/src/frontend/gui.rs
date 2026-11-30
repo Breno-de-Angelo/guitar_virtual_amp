@@ -5,6 +5,9 @@
 //! `AudioApp` owns the UI-side copy of the pedal chain; every change is sent
 //! whole to the audio thread through `pedal_tx` (see `backend::capture`).
 
+mod setup;
+use crate::frontend::ui::onboarding::Onboarding;
+
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -242,6 +245,7 @@ pub struct AudioApp {
     analyzer: AnalyzerPage,
     pedalboard: PedalboardPage,
     settings_page: SettingsPage,
+    onboarding: Onboarding,
     tab_panel: TabPlayerPanel,
     spotify_panel: SpotifyPanel,
     page: Page,
@@ -323,6 +327,7 @@ impl AudioApp {
             analyzer: AnalyzerPage::new(),
             pedalboard: PedalboardPage::default(),
             settings_page: SettingsPage::default(),
+            onboarding: Onboarding::new(&settings),
             tab_panel: TabPlayerPanel::new(setup.song_player.clone(), &settings),
             spotify_panel: SpotifyPanel::new(),
             page: settings
@@ -371,6 +376,13 @@ impl AudioApp {
     /// Saves the settings soon (debounced, for continuous controls).
     fn save_soon(&mut self) {
         self.save_due = Some(Instant::now() + Duration::from_millis(600));
+    }
+
+    fn flush_pending_settings(&mut self) {
+        if self.save_due.is_some_and(|due| Instant::now() >= due) {
+            self.save_due = None;
+            save_settings(&self.settings);
+        }
     }
 
     fn toast(&mut self, text: impl Into<String>, error: bool) {
@@ -1049,6 +1061,7 @@ impl AudioApp {
                     &self.latency_probe,
                     muted,
                 );
+                if out.open_onboarding { self.open_sound_check(); }
                 if out.levels_changed {
                     self.apply_levels();
                 }
@@ -1102,6 +1115,7 @@ impl eframe::App for AudioApp {
         self.received_total += fresh.len() as u64;
         self.latency_probe.feed(&fresh, &self.controls);
         self.devices.poll();
+        self.poll_sound_check(&fresh);
 
         // Pages may turn the dry tap on through the settings (the guitar
         // calibration records the guitar before the pedals).
@@ -1136,6 +1150,12 @@ impl eframe::App for AudioApp {
             );
         }
 
+        if self.onboarding.open {
+            self.sound_check(ctx, &frame_start_chain);
+            self.flush_pending_settings();
+            ctx.request_repaint();
+            return;
+        }
         let mut chain_changed = false;
         for (trigger, value) in self.midi.poll() {
             chain_changed |= self.handle_midi(trigger, value);
@@ -1199,11 +1219,15 @@ impl eframe::App for AudioApp {
 
         if self.show_shortcuts {
             let mut open = true;
+            let mut setup = false;
             egui::Window::new(tr("Keyboard shortcuts", "Atalhos de teclado"))
                 .id(egui::Id::new("shortcuts_window")).open(&mut open).collapsible(false).resizable(false).show(ctx, |ui| {
+                setup = ui.button(tr("Sound check…", "Passagem de som…")).clicked();
+                ui.separator();
                 shortcuts_grid(ui);
             });
             self.show_shortcuts = open;
+            if setup { self.open_sound_check(); }
         }
 
         if let Some(toast) = &self.toast {
@@ -1248,10 +1272,7 @@ impl eframe::App for AudioApp {
         self.controls.set_muted(self.user_muted || tuning_mute);
 
         self.finish_frame(&frame_start_chain, chain_changed);
-        if self.save_due.is_some_and(|due| Instant::now() >= due) {
-            self.save_due = None;
-            save_settings(&self.settings);
-        }
+        self.flush_pending_settings();
 
         ctx.request_repaint();
     }

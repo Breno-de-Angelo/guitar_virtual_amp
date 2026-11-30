@@ -17,3 +17,4 @@ pub mod tab_player;
 pub mod tab_start;
 pub mod tab_view;
 pub mod widgets;
+pub(crate) mod onboarding;

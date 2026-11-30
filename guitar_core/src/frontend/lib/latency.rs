@@ -166,6 +166,9 @@ impl LatencyProbe {
                 self.pending = None;
                 self.next_pulse_at = Some(Instant::now() + GAP);
                 self.state = ProbeState::Running { done: self.pulses_sent, of: PULSES };
+            } else if self.requested_at.elapsed() > Duration::from_secs(3) {
+                self.running = false;
+                self.state = ProbeState::Failed(tr("Audio stopped during the measurement. Reconnect the devices and try again.", "O áudio parou durante a medição. Reconecte os dispositivos e tente de novo.").into());
             }
         }
     }
@@ -252,6 +255,18 @@ mod tests {
         probe.next_pulse_at = Some(Instant::now());
         probe.feed(&[], &controls);
         probe.requested_at = Instant::now() - Duration::from_secs(3);
+        probe.feed(&[], &controls);
+        assert!(matches!(probe.state(), ProbeState::Failed(_)));
+        assert!(!probe.running());
+    }
+
+    #[test]
+    fn onboarding_latency_stops_if_analysis_disappears_after_pulse_went_out() {
+        let controls = AudioControls::default();
+        let mut probe = LatencyProbe::new(48_000.0);
+        probe.start(0);
+        probe.pending = Some(0);
+        probe.requested_at = Instant::now() - Duration::from_secs(4);
         probe.feed(&[], &controls);
         assert!(matches!(probe.state(), ProbeState::Failed(_)));
         assert!(!probe.running());
