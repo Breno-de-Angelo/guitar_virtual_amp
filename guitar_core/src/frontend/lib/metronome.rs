@@ -40,7 +40,7 @@ impl Metronome {
     /// [`Metronome::tap`] at a given time (tests use it to avoid sleeping).
     fn tap_at(&mut self, now: Instant) {
         self.tap_times
-            .retain(|t| now.duration_since(*t) < TAP_TIMEOUT);
+            .retain(|t| now.duration_since(*t) <= TAP_TIMEOUT);
         self.tap_times.push(now);
 
         if self.tap_times.len() >= 2 {
@@ -83,6 +83,18 @@ mod tests {
             "expected ~120 BPM, got {}",
             metronome.bpm
         );
+    }
+
+    #[test]
+    fn thirty_bpm_is_reachable_and_a_later_tap_starts_over() {
+        let mut m = Metronome::new();
+        let start = Instant::now();
+        m.tap_at(start);
+        m.tap_at(start + Duration::from_secs(2));
+        assert_eq!(m.bpm, 30.0);
+        m.tap_at(start + Duration::from_secs(5));
+        m.tap_at(start + Duration::from_millis(5500));
+        assert_eq!(m.bpm, 120.0);
     }
 
     #[test]
