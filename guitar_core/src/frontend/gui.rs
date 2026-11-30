@@ -479,10 +479,15 @@ impl AudioApp {
 
     fn toggle_recording(&mut self) {
         if self.recorder.is_recording() {
+            let overflow = self.recorder.overflowed();
             match self.recorder.stop() {
                 Some(Ok(path)) => {
                     let name = path.strip_prefix(recordings_dir().unwrap_or_default()).unwrap_or(&path).display();
-                    self.toast(trf!("Saved {name} · Settings > Recordings", "Gravação salva: {name} · Ajustes > Gravações"), false);
+                    if overflow {
+                        self.toast(trf!("Buffer full. Saved audio up to the dropout: {name}", "Buffer cheio. Áudio salvo até a falha: {name}"), true);
+                    } else {
+                        self.toast(trf!("Saved {name} · Settings > Recordings", "Gravação salva: {name} · Ajustes > Gravações"), false);
+                    }
                 }
                 Some(Err(e)) => self.toast(trf!("Recording failed: {e}", "Falha na gravação: {e}"), true),
                 None => {}
@@ -561,7 +566,21 @@ impl AudioApp {
     fn toggle_looper(&mut self) -> bool {
         for pedal in &mut self.pedal_chain {
             if let PedalDescription::Looper(params) = &mut pedal.description {
-                params.command = looper_cycle(params.command);
+                use crate::shared::pedals::LooperCommand as Cmd;
+                let status = params.session.as_ref().map(|s| s.status()).unwrap_or_default();
+                // A stopped loop resumes; a footswitch must not silently replace
+                // the player's layers. Fixed-bar recording can auto-enter Play.
+                let next = match status.command {
+                    Cmd::Stop if status.layers > 0 => Cmd::Play,
+                    Cmd::Play if !status.can_overdub() => Cmd::Stop,
+                    other => looper_cycle(other),
+                };
+                params.timing = (self.devices.output_rate(), self.settings.ui.metronome_bpm, self.settings.ui.metronome_beats_per_bar);
+                if let Err(e) = params.press_transport(next) {
+                    self.toast(e, true);
+                    return false;
+                }
+                pedal.enabled = true;
                 return true;
             }
         }
@@ -958,7 +977,18 @@ impl AudioApp {
         }
         match self.page {
             Page::Pedalboard => {
+                // This clock is latched only on Record; tempo changes don't
+                // stretch a sealed loop or mark the preset as edited.
+                for pedal in &mut self.pedal_chain {
+                    if let PedalDescription::Looper(p) = &mut pedal.description {
+                        p.timing = (self.devices.output_rate(), self.settings.ui.metronome_bpm, self.settings.ui.metronome_beats_per_bar);
+                    }
+                }
+                use crate::frontend::ui::loop_station;
+                loop_station::set_pcm24(ui.ctx(), self.settings.ui.loop_pcm24);
                 let out = self.pedalboard.ui(ui, &mut self.pedal_chain);
+                let pcm24 = loop_station::pcm24(ui.ctx());
+                if self.settings.ui.loop_pcm24 != pcm24 { self.settings.ui.loop_pcm24 = pcm24; self.save_soon(); }
                 chain_changed |= out.chain_changed;
                 if let Some((index, request)) = out.tone3000 {
                     self.tone3000_panel.handle_request(index, request);
@@ -1122,6 +1152,17 @@ impl eframe::App for AudioApp {
         self.received_total += fresh.len() as u64;
         self.latency_probe.feed(&fresh, &self.controls);
         self.devices.poll();
+        if self.recorder.needs_stop() { self.toggle_recording(); }
+        if let Some(result) = crate::frontend::ui::loop_station::poll_export(ctx) {
+            match result {
+                Ok(path) => {
+                    self.settings_page.invalidate_recordings();
+                    let name = path.file_name().unwrap_or_default().to_string_lossy();
+                    self.toast(trf!("Saved {name} · Settings > Recordings", "Loop salvo: {name} · Ajustes > Gravações"), false);
+                }
+                Err(e) => self.toast(e, true),
+            }
+        }
         if let Some(result) = self.settings_page.recordings.poll_work() {
             match result {
                 Ok(message) => self.toast(message, false),
@@ -1399,6 +1440,33 @@ mod tests {
         settings.ui.last_page = Some("Tuner".into());
         let app = AudioApp::new(audio_rx, AudioSetup::without_audio(audio_tx), settings);
         assert_eq!(app.page, Page::Tuner);
+    }
+
+    #[test]
+    fn looper_shortcut_uses_the_meter_and_the_audio_threads_automatic_punch_out() {
+        use crate::backend::capture::OfflineOutput;
+        use crate::shared::pedals::{LooperCommand as Cmd, LooperParams};
+        let (tx, rx) = crossbeam::channel::bounded(128);
+        let setup = AudioSetup::without_audio(tx);
+        let mut output = OfflineOutput::new(&setup, Vec::new());
+        let mut app = AudioApp::new(rx, setup, AppSettings::default());
+        app.settings.ui.metronome_bpm = 150.0;
+        app.settings.ui.metronome_beats_per_bar = 3;
+        let p = LooperParams { bars: 2, ..Default::default() };
+        app.pedal_chain = vec![PedalInstance::new(PedalDescription::Looper(p))];
+        let before = app.pedal_chain.clone();
+        assert!(app.toggle_looper());
+        app.finish_frame(&before, true);
+        output.render(115_200); // two 3/4 bars at 150 BPM at the actual 48 kHz stream rate
+        let PedalDescription::Looper(p) = &app.pedal_chain[0].description else { unreachable!() };
+        let session = p.session.clone().unwrap();
+        assert_eq!((p.command, session.status().command, session.status().length_samples), (Cmd::Record, Cmd::Play, 115_200));
+        assert!(!app.pedalboard.history.can_undo(), "transport is not a preset edit");
+        let before = app.pedal_chain.clone();
+        assert!(app.toggle_looper());
+        app.finish_frame(&before, true);
+        output.render(128);
+        assert_eq!((session.status().command, session.status().layers), (Cmd::Overdub, 2));
     }
 
     #[test]

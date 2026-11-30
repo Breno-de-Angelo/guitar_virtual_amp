@@ -90,7 +90,9 @@ fn gains_saturation_and_repeated_undo_redo_are_nondestructive() {
     r.base(&[0]);
     r.command(Cmd::Overdub);
     for sample in [i16::MAX, -i16::MAX] {
-        for _ in 0..65_539 { r.dsp.apply_effect(sample); }
+        for _ in 0..65_539 {
+            r.dsp.apply_effect(sample);
+        }
     }
     r.command(Cmd::Play);
     assert_eq!(r.silence(1), [0]);
@@ -116,6 +118,12 @@ fn gains_saturation_and_repeated_undo_redo_are_nondestructive() {
         assert_eq!(r.silence(4), base);
     }
     r.params.levels = [0.5, 0.25, 0.0, 1.0];
+    r.send();
+    assert_eq!(r.silence(4), [22_500, -22_500, 13_000, -13_000]);
+    r.params.muted[0] = true; // remove and restore just the base, without moving the other layers
+    r.send();
+    assert_eq!(r.silence(4), [7500, -7500, 7000, -7000]);
+    r.params.muted[0] = false;
     r.send();
     assert_eq!(r.silence(4), [22_500, -22_500, 13_000, -13_000]);
     r.params.levels = [0.0, 0.0, 0.5, 1.0];
@@ -275,6 +283,26 @@ fn playback_direction_interpolation_and_explicit_unsupported_punch() {
 }
 
 #[test]
+fn past_board_snapshots_do_not_replay_a_record_or_undo_edge() {
+    let mut r = Rig::new(1000);
+    r.command(Cmd::Record);
+    let old_record = r.params.clone();
+    r.feed(&[10, 20]);
+    r.command(Cmd::Play);
+    r.dub(&[100, -100]);
+    r.undo();
+    let old_undo = r.params.clone();
+    r.redo();
+    for old in [old_record, old_undo] {
+        r.params = old;
+        r.send();
+        assert_eq!(r.silence(2), [110, -80]);
+    }
+    r.undo(); // a new press from a stale UI snapshot must still work
+    assert_eq!(r.silence(2), [10, 20]);
+}
+
+#[test]
 fn bipolar_fixture_reduces_seam_jump_and_adjacent_slopes_without_shortening() {
     const N: usize = 1000;
     let mut r = Rig::new(10_000);
@@ -314,12 +342,22 @@ fn old_presets_are_cheap_and_runtime_audio_and_edges_never_roundtrip() {
     r.params.half_speed = true;
     r.params.reverse = true;
     r.params.levels = [0.5, 0.25, 0.75, 1.0];
+    r.params.muted[2] = true;
     let json = serde_json::to_value(&r.params).unwrap();
-    for name in ["session", "timing", "transport_id", "edit", "samples"] {
+    for name in [
+        "command",
+        "session",
+        "timing",
+        "transport_id",
+        "edit",
+        "samples",
+    ] {
         assert!(json.get(name).is_none());
     }
     let restored: LooperParams = serde_json::from_value(json).unwrap();
     assert!(restored.session.is_none());
+    assert_eq!(restored, r.params); // every saved mix/length/export preference
+    assert_eq!(restored.command, Cmd::Idle);
     assert_eq!((restored.edit.0, restored.transport_id), (0, 0));
     assert_eq!(
         (
@@ -380,13 +418,23 @@ fn wav_roundtrips_actual_rate_both_depths_and_refuses_busy_empty_or_existing() {
             (2205, 1, bits, hound::SampleFormat::Int)
         );
         let actual: Vec<_> = wav.samples::<i32>().map(Result::unwrap).collect();
-        assert_eq!(
-            actual,
-            expected
-                .iter()
-                .map(|&v| i32::from(v) << (bits - 16))
-                .collect::<Vec<_>>()
-        );
+        if bits == 16 {
+            assert_eq!(
+                actual,
+                expected.iter().map(|&s| i32::from(s)).collect::<Vec<_>>()
+            );
+        } else {
+            // Mixed source samples [-32868, 10500, -3750, 33267], in reverse
+            // with interpolated half steps, independently quantized to PCM24.
+            let wet: [f64; 8] = [
+                33267.0, 14758.5, -3750.0, 3375.0, 10500.0, -11184.0, -32868.0, 199.5,
+            ];
+            assert_eq!(
+                actual,
+                wet.map(|v| (v * 256.0).round().clamp(-8_388_608.0, 8_388_607.0) as i32)
+            );
+            assert_eq!(actual[1] & 255, 128, "half a PCM16 unit survives");
+        }
         drop(wav);
         let before = fs::read(&path).unwrap();
         assert!(session.export_wav(&path, bits).is_err());

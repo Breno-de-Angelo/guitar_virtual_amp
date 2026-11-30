@@ -118,6 +118,9 @@ pub struct UiPrefs {
     pub metronome_volume: f32,
     /// Record everything heard (guitar + metronome + song) instead of the guitar alone.
     pub record_mix: bool,
+    /// Default PCM word length when exporting a loop (false = 16, true = 24).
+    #[serde(default)]
+    pub loop_pcm24: bool,
     /// The tuner, practice mode and analyzer hear the guitar before the
     /// pedals (effects confuse pitch detection).
     pub analysis_dry: bool,
@@ -146,6 +149,7 @@ impl Default for UiPrefs {
             metronome_beats_per_bar: 4,
             metronome_volume: 1.0,
             record_mix: false,
+            loop_pcm24: false,
             analysis_dry: true,
             last_page: None,
             setlist: Vec::new(),
@@ -303,6 +307,15 @@ mod tests {
         let json = serde_json::to_string(&settings).expect("serialize");
         let restored: AppSettings = serde_json::from_str(&json).expect("deserialize");
         assert_eq!(settings, restored);
+    }
+
+    #[test]
+    fn looper_export_depth_persists_without_changing_old_recording_preferences() {
+        let legacy: UiPrefs = serde_json::from_str(r#"{"record_mix":true}"#).unwrap();
+        assert!(legacy.record_mix && !legacy.loop_pcm24);
+        let prefs = UiPrefs { loop_pcm24: true, ..legacy };
+        let saved = serde_json::to_string(&prefs).unwrap();
+        assert_eq!(serde_json::from_str::<UiPrefs>(&saved).unwrap(), prefs);
     }
 
     #[test]

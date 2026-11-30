@@ -89,7 +89,7 @@ impl View {
         }
     }
 
-    fn mix(&self, storage: &Storage, phase: usize, dry: i16) -> i16 {
+    fn wet(&self, storage: &Storage, phase: usize) -> f64 {
         let frame = phase / 2;
         let mut wet = self.at_frame(storage, frame);
         if phase % 2 != 0 {
@@ -100,8 +100,12 @@ impl View {
             };
             wet = (wet + self.at_frame(storage, next)) * 0.5;
         }
+        wet
+    }
+
+    fn mix(&self, storage: &Storage, phase: usize, dry: i16) -> i16 {
         // Clamp once, *after* summing every layer and the dry monitor.
-        (wet + f64::from(dry))
+        (self.wet(storage, phase) + f64::from(dry))
             .round()
             .clamp(f64::from(i16::MIN), f64::from(i16::MAX)) as i16
     }
@@ -276,14 +280,13 @@ impl Engine {
 
     fn sync(&mut self, p: &LooperParams, store: &Storage) {
         let transport = (p.command, p.transport_id);
-        let new_transport = self.last_transport != Some(transport);
-        let new_edit = self.last_edit != p.edit.0;
-        let levels = p.levels.map(|x| {
-            if x.is_finite() {
-                x.clamp(0.0, 2.0)
-            } else {
-                1.0
-            }
+        let new_transport = self.last_transport.is_none_or(|(cmd, id)| {
+            p.transport_id > id || (id == 0 && p.transport_id == 0 && p.command != cmd)
+        });
+        let new_edit = p.edit.0 > self.last_edit;
+        let levels = std::array::from_fn(|i| {
+            let x = p.levels[i];
+            if p.muted[i] { 0.0 } else if x.is_finite() { x.clamp(0.0, 2.0) } else { 1.0 }
         });
         let s = &self.view.status;
         if !new_transport
@@ -410,15 +413,17 @@ impl Looper {
             }
         }
     }
-}
 
-impl Drop for Looper {
-    fn drop(&mut self) {
+    fn detach(&mut self) {
         if let (Some(session), Some(engine)) = (&self.session, self.engine.take()) {
             let result = session.0.engines.push(engine);
             debug_assert!(result.is_ok());
         }
     }
+}
+
+impl Drop for Looper {
+    fn drop(&mut self) { self.detach(); }
 }
 
 impl Pedal for Looper {
@@ -432,13 +437,26 @@ impl Pedal for Looper {
         }
     }
 
+    fn process_block(&mut self, block: &mut [i16]) {
+        // Transport can change only at a description boundary, except for
+        // Record automatically sealing during a block. Idle/bypassed banks
+        // need no per-frame branch or atomic read at all.
+        if self.engine.is_none() { self.attach(); }
+        let (Some(engine), Some(session)) = (&mut self.engine, &self.session) else { return };
+        if matches!(engine.view.status.command, Cmd::Idle | Cmd::Stop | Cmd::Clear) { return; }
+        for sample in block { *sample = engine.sample(*sample, &session.0); }
+    }
+
     fn update_in_place(&mut self, description: &PedalDescription) -> bool {
         let PedalDescription::Looper(p) = description else {
             return false;
         };
         // Same discriminant at the same index does not imply the same pedal.
         if self.live && p.session != self.params.session {
-            return false;
+            // Arming/growing the bank or swapping two loopers doesn't require
+            // a new boxed pedal in the callback. Take the prepared writer.
+            self.detach();
+            self.session = p.session.clone();
         }
         self.params = p.clone();
         if !self.live {

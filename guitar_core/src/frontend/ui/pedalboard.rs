@@ -342,19 +342,28 @@ impl PedalboardPage {
         {
             let pedal = chain.remove(from);
             chain.insert(to.min(chain.len()), pedal);
+            out.chain_changed = true;
             return;
         }
         // One structural action per frame is all a user can do; apply the
         // first so indices stay valid.
         for (i, action) in actions {
             match action {
-                PedalAction::None | PedalAction::Updated => {}
+                PedalAction::None => {}
+                // Transport edges also need sending, but are not preset edits.
+                PedalAction::Updated => out.chain_changed = true,
                 PedalAction::Deleted => {
                     chain.remove(i);
                     return;
                 }
                 PedalAction::Duplicate => {
-                    let copy = chain[i].clone();
+                    let mut copy = chain[i].clone();
+                    if let PedalDescription::Looper(p) = &mut copy.description {
+                        // Copy the controls, not an active writer or an old punch.
+                        p.session = None;
+                        p.set_transport(crate::shared::pedals::LooperCommand::Idle);
+                        p.edit = (0, false);
+                    }
                     chain.insert(i + 1, copy);
                     return;
                 }
@@ -362,6 +371,7 @@ impl PedalboardPage {
                     let to = (i as isize + by).clamp(0, chain.len() as isize - 1) as usize;
                     let pedal = chain.remove(i);
                     chain.insert(to, pedal);
+                    out.chain_changed = true;
                     return;
                 }
                 PedalAction::Tone3000(request) => out.tone3000 = Some((i, request)),

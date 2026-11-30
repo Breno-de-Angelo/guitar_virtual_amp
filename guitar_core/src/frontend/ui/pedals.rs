@@ -135,7 +135,11 @@ pub fn pedal_card(
 
         if !collapsed {
             ui.add_space(style::space::XS);
+            let old_edge = match &instance.description { PedalDescription::Looper(p) => p.transport_id, _ => 0 };
             let (changed, request) = pedal_controls(ui, &mut instance.description, stripe);
+            if let PedalDescription::Looper(p) = &instance.description && p.transport_id != old_edge
+                && matches!(p.command, LooperCommand::Record | LooperCommand::Play | LooperCommand::Overdub)
+            { instance.enabled = true; }
             if let Some(request) = request {
                 action = PedalAction::Tone3000(request);
             } else if changed && action == PedalAction::None {
@@ -203,7 +207,9 @@ fn reset_to_defaults(description: &mut PedalDescription) {
         PedalDescription::Octaver(p) => *p = OctaverParams::default(),
         PedalDescription::PitchShift(p) => *p = PitchShifterParams::default(),
         PedalDescription::Looper(p) => {
-            p.max_loop_seconds = LooperParams::default().max_loop_seconds;
+            let d = LooperParams::default();
+            (p.max_loop_seconds, p.bars, p.half_speed, p.reverse, p.levels, p.muted) =
+                (d.max_loop_seconds, d.bars, d.half_speed, d.reverse, d.levels, d.muted);
         }
         PedalDescription::Cabinet(p) => p.mix = CabinetParams::default().mix,
         PedalDescription::Nam(p) => {
@@ -239,7 +245,7 @@ pub fn pedal_controls(
         PedalDescription::Phaser(params) => phaser_ui(ui, params, color),
         PedalDescription::Octaver(params) => octaver_ui(ui, params, color),
         PedalDescription::PitchShift(params) => pitch_shifter_ui(ui, params, color),
-        PedalDescription::Looper(params) => looper_ui(ui, params, color),
+        PedalDescription::Looper(params) => super::loop_station::ui(ui, params, color),
         PedalDescription::Cabinet(params) => {
             let (updated, cabinet_request) = cabinet_ui(ui, params, color);
             request = cabinet_request;
@@ -515,47 +521,6 @@ fn octaver_ui(ui: &mut Ui, params: &mut OctaverParams, color: Color32) -> bool {
         c |= k.unit(ui, &mut params.tone, "Tone", d.tone);
         c
     })
-}
-
-fn looper_ui(ui: &mut Ui, params: &mut LooperParams, color: Color32) -> bool {
-    let palette = Palette::of(ui.ctx());
-    let mut changed = false;
-    let (status, status_color) = match params.command {
-        LooperCommand::Idle | LooperCommand::Clear => (tr("Empty", "Vazio"), palette.text_dim),
-        LooperCommand::Record => (tr("⏺ Recording", "⏺ Gravando"), palette.danger),
-        LooperCommand::Play => (tr("▶ Playing", "▶ Tocando"), palette.ok),
-        LooperCommand::Overdub => (tr("⏺ Overdubbing", "⏺ Gravando por cima"), palette.warn),
-        LooperCommand::Stop => (tr("■ Stopped", "■ Parado"), palette.text_dim),
-    };
-    ui.label(RichText::new(status).color(status_color).strong());
-    ui.horizontal_wrapped(|ui| {
-        let buttons = [
-            ("⏺", LooperCommand::Record, tr("Record", "Gravar")),
-            ("▶", LooperCommand::Play, tr("Play", "Tocar")),
-            ("⏺+", LooperCommand::Overdub, tr("Overdub", "Gravar por cima")),
-            ("⏹", LooperCommand::Stop, tr("Stop", "Parar")),
-            ("🗑", LooperCommand::Clear, tr("Clear the loop", "Apagar o loop")),
-        ];
-        for (label, command, hover) in buttons {
-            let selected = params.command == command;
-            if ui.selectable_label(selected, label).on_hover_text(hover).clicked() {
-                params.command = command;
-                changed = true;
-            }
-        }
-    });
-    let d = LooperParams::default();
-    changed |= knobs(ui, |ui| {
-        ui.add(
-            Knob::new(&mut params.max_loop_seconds, 1.0..=60.0, "Max length")
-                .suffix(" s")
-                .decimals(0)
-                .default_value(d.max_loop_seconds)
-                .color(color),
-        )
-        .changed()
-    });
-    changed
 }
 
 /// The next looper command in the record → play → overdub → play cycle

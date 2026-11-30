@@ -50,13 +50,11 @@ pub struct PedalChain {
     live_loopers: bool,
 }
 
-/// One live pedal in the chain: whether it's bypassed, the discriminant of
-/// the `PedalDescription` variant it was built from (used by
-/// `apply_description` to detect a pedal-type change without needing
-/// downcasting/`Any`), and the pedal instance itself.
+/// Keep the last description so a transport/layer edit does not reset or
+/// reallocate an unrelated delay, amp or cabinet on the audio thread.
 struct PedalEntry {
     enabled: bool,
-    kind: std::mem::Discriminant<PedalDescription>,
+    description: PedalDescription,
     pedal: Box<dyn Pedal>,
 }
 
@@ -90,8 +88,8 @@ impl PedalChain {
                 .into_iter()
                 .map(|instance| PedalEntry {
                     enabled: instance.enabled,
-                    kind: std::mem::discriminant(&instance.description),
-                    pedal: Self::build_pedal(instance.description, live_loopers),
+                    pedal: Self::build_pedal(instance.description.clone(), live_loopers),
+                    description: instance.description,
                 })
                 .collect(),
         }
@@ -112,13 +110,17 @@ impl PedalChain {
 
         for (entry, instance) in self.pedals.iter_mut().zip(description) {
             entry.enabled = instance.enabled;
-            let new_kind = std::mem::discriminant(&instance.description);
-            let updated_in_place =
-                new_kind == entry.kind && entry.pedal.update_in_place(&instance.description);
-            if !updated_in_place {
-                entry.kind = new_kind;
-                entry.pedal = Self::build_pedal(instance.description, self.live_loopers);
+            let next = instance.description;
+            // Looper's transport edges are deliberately not preset parameters.
+            if !matches!(next, PedalDescription::Looper(_)) && entry.description == next {
+                continue;
             }
+            if std::mem::discriminant(&next) != std::mem::discriminant(&entry.description)
+                || !entry.pedal.update_in_place(&next)
+            {
+                entry.pedal = Self::build_pedal(next.clone(), self.live_loopers);
+            }
+            entry.description = next;
         }
     }
 

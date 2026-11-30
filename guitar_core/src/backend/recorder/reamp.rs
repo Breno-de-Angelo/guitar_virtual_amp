@@ -36,6 +36,23 @@ pub fn reamp_take(
     }
     let frames = reader.duration();
     super::check_wav_frames(u64::from(frames))?;
+    // Live DSP bypasses a missing file. Don't publish a successful but wrong
+    // re-amp if a file the player selected can't be loaded for this render.
+    for pedal in pedals.iter().filter(|p| p.enabled) {
+        use crate::shared::pedals::PedalDescription;
+        match &pedal.description {
+            PedalDescription::Nam(p) => {
+                if let Some(path) = &p.model_path { crate::backend::pedals::nam::preload(path).map_err(|e| file_error(Path::new(path), e))?; }
+            }
+            PedalDescription::Cabinet(p) => {
+                if let Some(path) = &p.ir_path {
+                    let ir = hound::WavReader::open(path).map_err(|e| file_error(Path::new(path), e))?;
+                    if ir.duration() == 0 { return Err(tr("The cabinet impulse response is empty", "A resposta ao impulso do gabinete está vazia").into()); }
+                }
+            }
+            _ => {}
+        }
+    }
     let mut pending = PendingTake::reserve(dir, &format!("{}-reamp", stem.to_string_lossy()), false, true)?;
     let path = pending.playable();
     let mut writer = pending.writer(false, spec)?;
@@ -132,6 +149,21 @@ mod tests {
         let rendered = reamp_take(&dry, pedals, &dir.0, |_| true).unwrap().unwrap();
         assert_eq!(pcm(&rendered).1, input);
         assert_eq!(live.status(), before);
+    }
+
+    #[test]
+    fn reamp_reports_missing_enabled_cabinet_instead_of_saving_a_dry_copy() {
+        use crate::shared::pedals::CabinetParams;
+        let dir = TestDir::new();
+        let dry = dir.0.join("DI.wav");
+        write_pcm(&dry, 48_000, &[10; 500]);
+        let missing = dir.0.join("missing.wav").display().to_string();
+        let mut pedal = PedalInstance::new(PedalDescription::Cabinet(CabinetParams { ir_path: Some(missing.clone()), ..Default::default() }));
+        let error = reamp_take(&dry, vec![pedal.clone()], &dir.0, |_| true).unwrap_err();
+        assert!(error.contains(&missing));
+        assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 1);
+        pedal.enabled = false;
+        assert!(reamp_take(&dry, vec![pedal], &dir.0, |_| true).unwrap().is_some());
     }
 
     #[test]

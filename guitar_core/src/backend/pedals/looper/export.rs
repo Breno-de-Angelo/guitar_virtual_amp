@@ -46,7 +46,7 @@ impl<'a> Ticket<'a> {
         }
     }
 
-    fn render(&self) -> Result<Vec<i16>, String> {
+    fn render(&self, bits: u16) -> Result<Vec<i32>, String> {
         let frames =
             self.view.status.length_samples * if self.view.status.half_speed { 2 } else { 1 };
         let mut samples = Vec::new();
@@ -61,7 +61,15 @@ impl<'a> Ticket<'a> {
             if i % 1024 == 0 {
                 self.check()?;
             }
-            samples.push(self.view.mix(&self.session.0, phase, 0));
+            samples.push(if bits == 24 {
+                // The DI is PCM16, but gains, ramps and half-frame reads are
+                // fractional: quantize the actual mix once, not padded PCM16.
+                (self.view.wet(&self.session.0, phase) * 256.0)
+                    .round()
+                    .clamp(-8_388_608.0, 8_388_607.0) as i32
+            } else {
+                i32::from(self.view.mix(&self.session.0, phase, 0))
+            });
             phase = self.view.advance(phase);
         }
         self.check()?;
@@ -71,8 +79,8 @@ impl<'a> Ticket<'a> {
 
 impl LooperSession {
     /// Worker thread only. Export exactly one period from its natural start,
-    /// without live input, at the rate captured at Record. PCM24 is exact
-    /// left-aligned PCM16, matching the chain's output on both signed rails.
+    /// without live input, at the rate captured at Record. PCM24 preserves the
+    /// fractional part of the layer mix/fade before the live PCM16 rounding.
     /// Never overwrites an existing path. No changes to transport/playhead.
     pub fn export_wav(&self, path: impl AsRef<Path>, bits: u16) -> Result<(), String> {
         if !matches!(bits, 16 | 24) {
@@ -85,7 +93,7 @@ impl LooperSession {
         let ticket = Ticket::new(self)?;
         // The last generation check in render seals a private copy before any
         // file is opened. Edits during later disk I/O cannot affect that copy.
-        let samples = ticket.render()?;
+        let samples = ticket.render(bits)?;
         let path = path.as_ref();
         let file = OpenOptions::new()
             .write(true)
@@ -115,9 +123,9 @@ impl LooperSession {
             let mut wav = hound::WavWriter::new(BufWriter::new(file), spec)?;
             for x in samples {
                 if bits == 16 {
-                    wav.write_sample(x)?;
+                    wav.write_sample(x as i16)?;
                 } else {
-                    wav.write_sample(i32::from(x) << 8)?;
+                    wav.write_sample(x)?;
                 }
             }
             wav.finalize()
@@ -147,10 +155,10 @@ mod tests {
         let ticket = Ticket::new(&session).unwrap();
         r.params.levels[0] = 0.5;
         r.send();
-        assert_eq!(ticket.render(), Err(changed()));
+        assert_eq!(ticket.render(16), Err(changed()));
         let ticket = Ticket::new(&session).unwrap();
         r.command(Cmd::Clear);
         r.base(&[-60, -70, -80]);
-        assert_eq!(ticket.render(), Err(changed()));
+        assert_eq!(ticket.render(16), Err(changed()));
     }
 }

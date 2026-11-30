@@ -38,8 +38,8 @@ impl LooperIssue {
                 "A memória preparada não basta para essa taxa. Encurte a tomada ou apague o loop e prepare-o de novo.",
             ),
             Self::Meter => tr(
-                "Choose 1, 2 or 4 bars, a positive tempo and a metronome meter to record fixed bars.",
-                "Escolha 1, 2 ou 4 compassos, um andamento positivo e uma fórmula de compasso no metrônomo para gravar.",
+                "Fixed bars need a tempo and meter. Choose beats per bar in the metronome.",
+                "Compassos fixos precisam de andamento e métrica. Escolha os tempos por compasso no metrônomo.",
             ),
             Self::TooLong => tr(
                 "These bars exceed 60 seconds. Choose fewer bars or a faster tempo.",
@@ -318,25 +318,51 @@ impl LooperSession {
             }
         });
         if prepare {
-            let session = Self::allocate(capacity)?;
-            // The callback may drop the last chain/description during removal.
-            // Keep one off-thread owner so that never reclaims the sample bank.
-            // No callback notification, queue, OS wake or global device needed.
-            let bank = session.0.clone();
-            std::thread::Builder::new()
-                .name("looper-storage".into())
-                .spawn(move || {
-                    while Arc::strong_count(&bank) > 1 {
-                        std::thread::sleep(std::time::Duration::from_millis(250));
-                    }
-                })
-                .map_err(|_| tr(
-                    "Could not start the looper memory worker.",
-                    "Não foi possível iniciar a tarefa de memória do looper.",
-                ))?;
-            p.session = Some(session);
+            Self::reserve(p, capacity)?;
         }
         p.timing = (rate, bpm, beats);
+        Ok(())
+    }
+
+    /// Only called for an explicit Record press. Validate before replacing
+    /// any live audio; a 1-bar loop doesn't need 60 seconds of storage.
+    pub(crate) fn arm(
+        p: &mut LooperParams,
+        rate: u32,
+        bpm: f32,
+        beats: u32,
+    ) -> Result<(), &'static str> {
+        if !(1..=384_000).contains(&rate) {
+            return Err(LooperIssue::SampleRate.message());
+        }
+        p.timing = (rate, bpm, beats);
+        let capacity = super::recording_target(p).map_err(LooperIssue::message)?;
+        if p.session.as_ref().is_none_or(|s| s.0.capacity < capacity) {
+            Self::reserve(p, capacity)?;
+        }
+        Ok(())
+    }
+
+    fn reserve(p: &mut LooperParams, capacity: usize) -> Result<(), &'static str> {
+        let session = Self::allocate(capacity)?;
+        // The callback may drop the last chain/description during removal.
+        // Keep one off-thread owner so that never reclaims the sample bank.
+        // No callback notification, queue, OS wake or global device needed.
+        let bank = session.0.clone();
+        std::thread::Builder::new()
+            .name("looper-storage".into())
+            .spawn(move || {
+                while Arc::strong_count(&bank) > 1 {
+                    std::thread::sleep(std::time::Duration::from_millis(250));
+                }
+            })
+            .map_err(|_| {
+                tr(
+                    "Could not start the looper memory worker.",
+                    "Não foi possível iniciar a tarefa de memória do looper.",
+                )
+            })?;
+        p.session = Some(session);
         Ok(())
     }
 

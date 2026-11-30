@@ -1,5 +1,6 @@
 pub mod analyzer;
 pub mod guitar_calibration;
+pub(crate) mod loop_station;
 pub mod metronome;
 pub mod music_glyphs;
 pub mod notation;

@@ -193,9 +193,8 @@ impl AudioControls {
     }
 
     pub(crate) fn claim_record_queue(&self) -> bool {
-        self.record_state.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |s| {
-            (s & 3 == 0).then_some(s | 3)
-        }).is_ok()
+        let state = self.record_state.load(Ordering::SeqCst);
+        state & 3 == 0 && self.record_state.compare_exchange(state, state | 3, Ordering::SeqCst, Ordering::SeqCst).is_ok()
     }
 
     /// Disarm producers but keep ownership until the worker's final drain.
@@ -210,9 +209,14 @@ impl AudioControls {
         if source.is_some() {
             self.record_overflow.store(false, Ordering::Relaxed);
         }
-        let _ = self.record_state.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |s| {
-            Some((s & !3).wrapping_add(4) | mode)
-        });
+        let mut state = self.record_state.load(Ordering::SeqCst);
+        loop {
+            let next = (state & !3).wrapping_add(4) | mode;
+            match self.record_state.compare_exchange_weak(state, next, Ordering::SeqCst, Ordering::SeqCst) {
+                Ok(_) => break,
+                Err(actual) => state = actual,
+            }
+        }
     }
 
     /// Admit a whole callback or none of it. The generation rejects an old
@@ -221,6 +225,7 @@ impl AudioControls {
     pub(crate) fn record_block(&self) -> Option<RecordBlock<'_>> {
         let state = self.record_state.load(Ordering::SeqCst);
         let source = record_source(state)?;
+        if self.record_overflowed() { return None; }
         self.record_callbacks.fetch_add(1, Ordering::SeqCst);
         let block = RecordBlock { controls: self, source };
         (self.record_state.load(Ordering::SeqCst) == state).then_some(block)

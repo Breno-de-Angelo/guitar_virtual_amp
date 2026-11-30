@@ -56,6 +56,16 @@ fn name_for_now() -> String {
     format!("take-{y:04}{mo:02}{d:02}-{h:02}{mi:02}{s:02}")
 }
 
+/// Write one sealed pass in the same library as the recorder. Stage the WAV
+/// so that a scan never exposes a half-written file, even on cancellation/error.
+/// Worker thread only; `PendingTake` numbers collisions without clobbering files.
+pub fn export_loop(session: &crate::shared::pedals::LooperSession, bits: u16, dir: &Path) -> Result<PathBuf, String> {
+    let name = name_for_now().replacen("take-", "loop-", 1);
+    let mut pending = PendingTake::reserve(dir, &name, false, true)?;
+    pending.write_loop(session, bits)?;
+    pending.publish()
+}
+
 /// UTC calendar date and time for a Unix timestamp (Howard Hinnant's
 /// days-from-civil algorithm, inverted), to avoid a date-time dependency.
 fn civil_from_unix(secs: i64) -> (i64, u32, u32, u32, u32, u32) {
@@ -134,6 +144,14 @@ impl Recorder {
 
     pub fn is_recording(&self) -> bool { self.active.is_some() }
 
+    pub fn overflowed(&self) -> bool { self.active.is_some() && self.controls.record_overflowed() }
+
+    /// Stop and report a disk error or an overrun immediately, not when the
+    /// player finally clicks Stop after a long take.
+    pub fn needs_stop(&self) -> bool {
+        self.active.as_ref().is_some_and(|a| a.worker.is_finished() || self.controls.record_overflowed())
+    }
+
     pub fn elapsed_secs(&self) -> Option<f64> {
         self.active.as_ref().map(|a| a.started.elapsed().as_secs_f64())
     }
@@ -181,8 +199,8 @@ impl Recorder {
                 if closing { break; }
                 std::thread::sleep(Duration::from_millis(4));
             }
-            if controls.record_overflowed() {
-                return Err(tr("Recording buffer overflow; the incomplete take was discarded", "Buffer de gravação cheio; a gravação incompleta foi descartada").into());
+            if frames == 0 && controls.record_overflowed() {
+                return Err(tr("Recording buffer filled before any frames were saved", "O buffer de gravação encheu antes de salvar o primeiro quadro").into());
             }
             files.finish(&worker_path)
         }).map_err(|e| trf!("Can't start recording: {e}", "Não foi possível iniciar a gravação: {e}"))?;
@@ -220,7 +238,7 @@ mod tests {
             loop {
                 let path = std::env::temp_dir().join(format!("gva-take-test-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
                 match fs::create_dir(&path) {
-                    Ok(()) => return Self(path),
+                    Ok(()) => return Self(std::fs::canonicalize(path).unwrap()),
                     Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
                     Err(e) => panic!("test directory: {e}"),
                 }
@@ -336,7 +354,7 @@ mod tests {
     }
 
     #[test]
-    fn overflow_discards_incomplete_take_and_next_recording_recovers() {
+    fn overflow_rejects_empty_take_and_next_recording_recovers() {
         use crate::backend::capture::{AudioSetup, OfflineOutput};
         let dir = TestDir::new();
         let (tx, _rx) = crossbeam::channel::bounded(16);
@@ -358,6 +376,22 @@ mod tests {
         output.render(2);
         assert_eq!(recorder.stop().unwrap().unwrap(), path);
         assert_eq!(pcm(&path).1, [0, 0]);
+    }
+
+    #[test]
+    fn overflow_keeps_the_aligned_prefix_and_never_splices_later_frames() {
+        let dir = TestDir::new();
+        let controls = Arc::new(AudioControls::default());
+        let (tx, rx) = record_channel();
+        let mut recorder = Recorder::new(rx, controls.clone());
+        let path = recorder.start(&dir.0, RecordSource::Guitar, 48_000).unwrap();
+        tx.push(RecordFrame { dry: -99, processed: 33 }).unwrap();
+        controls.record_block().unwrap().mark_overflow();
+        assert!(recorder.needs_stop());
+        assert!(controls.record_block().is_none(), "no subsequent callback can record across the gap");
+        assert_eq!(recorder.stop().unwrap().unwrap(), path);
+        assert_eq!(pcm(&path).1, [33]);
+        assert_eq!(pcm(&path.with_file_name("di.wav")).1, [-99]);
     }
 
     #[test]

@@ -267,7 +267,7 @@ impl<'a> OutputMix<'a> {
     }
 
     #[inline]
-    fn frame(&self, dry: i16, guitar: i16, click: i16, song: f32) -> f32 {
+    fn frame(&mut self, dry: i16, guitar: i16, click: i16, song: f32) -> f32 {
         let full = guitar as f32 / i16::MAX as f32 + click as f32 / i16::MAX as f32 + song;
         if let Some(block) = &self.recording {
             let processed = match block.source {
@@ -275,14 +275,19 @@ impl<'a> OutputMix<'a> {
                 // The float-to-i16 cast saturates at *both* PCM rails.
                 RecordSource::Mix => (full * i16::MAX as f32) as i16,
             };
-            if self.queue.push(RecordFrame { dry, processed }).is_err() { block.mark_overflow(); }
+            if self.queue.push(RecordFrame { dry, processed }).is_err() {
+                // Keep the contiguous, synchronized prefix. Never resume
+                // after a missing frame and silently splice two moments.
+                block.mark_overflow();
+                self.recording = None;
+            }
         }
         (full * self.volume).clamp(-1.0, 1.0)
     }
 }
 
-/// Length of the metronome's click sound, in samples at `GLOBAL_CONFIG.sample_rate`.
-const METRONOME_CLICK_SAMPLES: u32 = 1440; // ~30ms at 48kHz
+/// Duration of the audible click, independent of the negotiated output rate.
+const METRONOME_CLICK_SECS: f32 = 0.030;
 /// Tone frequency of the metronome click, in Hz.
 const METRONOME_CLICK_FREQ_HZ: f32 = 1500.0;
 /// Peak amplitude of the metronome click, as a fraction of `i16::MAX` (kept
@@ -296,7 +301,11 @@ struct MetronomeClick {
     running: Arc<AtomicBool>,
     bpm_bits: Arc<AtomicU32>,
     controls: Arc<AudioControls>,
-    samples_into_beat: u64,
+    sample_rate: f32,
+    click_frames: u32,
+    /// Fractional frames are carried across beats, so a fixed-bar loop and
+    /// its audible metronome agree even at a non-integer frames-per-beat.
+    until_beat: f64,
     beat_in_bar: u32,
     click_remaining: u32,
     click_phase: f32,
@@ -309,11 +318,18 @@ const METRONOME_ACCENT_FREQ_HZ: f32 = 2200.0;
 
 impl MetronomeClick {
     fn new(running: Arc<AtomicBool>, bpm_bits: Arc<AtomicU32>, controls: Arc<AudioControls>) -> Self {
+        Self::at_rate(running, bpm_bits, controls, GLOBAL_CONFIG.sample_rate as u32)
+    }
+
+    fn at_rate(running: Arc<AtomicBool>, bpm_bits: Arc<AtomicU32>, controls: Arc<AudioControls>, rate: u32) -> Self {
+        let sample_rate = rate.max(1) as f32;
         Self {
             running,
             bpm_bits,
             controls,
-            samples_into_beat: 0,
+            sample_rate,
+            click_frames: (sample_rate * METRONOME_CLICK_SECS).round().max(1.0) as u32,
+            until_beat: 0.0,
             beat_in_bar: 0,
             click_remaining: 0,
             click_phase: 0.0,
@@ -326,9 +342,9 @@ impl MetronomeClick {
     /// (silence outside of a click envelope, or when stopped) to mix in.
     fn next_sample(&mut self) -> i16 {
         if self.running.load(Ordering::Relaxed) {
-            let bpm = f32::from_bits(self.bpm_bits.load(Ordering::Relaxed)).clamp(1.0, 1000.0);
-            let period_samples = ((GLOBAL_CONFIG.sample_rate * 60.0 / bpm) as u64).max(1);
-            if self.samples_into_beat == 0 {
+            if self.until_beat < 0.5 {
+                let bpm = f32::from_bits(self.bpm_bits.load(Ordering::Relaxed)).clamp(1.0, 1000.0);
+                self.until_beat += (f64::from(self.sample_rate) * 60.0 / f64::from(bpm)).max(1.0);
                 let beats_per_bar = self.controls.metronome_beats_per_bar();
                 if beats_per_bar == 0 || self.beat_in_bar >= beats_per_bar {
                     self.beat_in_bar = 0;
@@ -337,22 +353,22 @@ impl MetronomeClick {
                 let volume = self.controls.metronome_volume();
                 self.click_freq = if accent { METRONOME_ACCENT_FREQ_HZ } else { METRONOME_CLICK_FREQ_HZ };
                 self.click_gain = METRONOME_CLICK_GAIN * volume * if accent { 1.0 } else { 0.7 };
-                self.click_remaining = METRONOME_CLICK_SAMPLES;
+                self.click_remaining = self.click_frames;
                 self.click_phase = 0.0;
                 self.controls.publish_metronome_click(self.beat_in_bar);
                 self.beat_in_bar += 1;
             }
-            self.samples_into_beat = (self.samples_into_beat + 1) % period_samples;
+            self.until_beat -= 1.0;
         } else {
-            self.samples_into_beat = 0;
+            self.until_beat = 0.0;
             self.beat_in_bar = 0;
             self.click_remaining = 0;
         }
 
         if self.click_remaining > 0 {
-            let envelope = self.click_remaining as f32 / METRONOME_CLICK_SAMPLES as f32;
+            let envelope = self.click_remaining as f32 / self.click_frames as f32;
             let value = (self.click_phase * 2.0 * std::f32::consts::PI * self.click_freq
-                / GLOBAL_CONFIG.sample_rate)
+                / self.sample_rate)
                 .sin()
                 * envelope
                 * envelope
@@ -723,7 +739,7 @@ fn build_output_stream(
     let mut song_buffer: Vec<f32> = vec![0.0; 8192];
 
     let pedal_chain = PedalChain::from_live_description(initial_pedals);
-    let metronome_click = MetronomeClick::new(metronome_running, metronome_bpm, controls.clone());
+    let metronome_click = MetronomeClick::at_rate(metronome_running, metronome_bpm, controls.clone(), stream_config.sample_rate);
     let mut renderer = OutputRenderer::new(pedal_chain, metronome_click, controls.clone());
     let channels_usize = (channels as usize).max(1);
 
@@ -735,7 +751,7 @@ fn build_output_stream(
                 let callback_start = Instant::now();
                 let frames = data.len() / channels_usize;
                 let song = render_song_block(&song_player, &mut song_buffer, frames);
-                let mix = OutputMix::new(&controls, &record_tx);
+                let mut mix = OutputMix::new(&controls, &record_tx);
                 let mut peak = 0.0f32;
                 renderer.render(frames, &pedal_rx, &input_rx, &audio_tx, |i, dry, guitar, click| {
                     let out = mix.frame(dry, guitar, click, song[i]);
@@ -797,7 +813,7 @@ impl OfflineOutput {
     pub fn render(&mut self, frames: usize) -> &[f32] {
         let OutputShared { input_rx, audio_tx, pedal_rx, song_player, controls, record_tx, .. } = &self.shared;
         let song = render_song_block(song_player, &mut self.song_buffer, frames);
-        let mix = OutputMix::new(controls, record_tx);
+        let mut mix = OutputMix::new(controls, record_tx);
         self.out.clear();
         self.out.resize(frames, 0.0);
         let out = &mut self.out;
@@ -1276,6 +1292,29 @@ mod tests {
                 (0, METRONOME_ACCENT_FREQ_HZ)
             ]
         );
+    }
+
+    #[test]
+    fn looper_bars_end_on_the_audible_click_at_the_device_rate() {
+        use crate::shared::pedals::{LooperCommand, LooperParams, PedalDescription};
+        // A non-48 kHz stream and a fractional frames/beat catch both
+        // hard-wiring the sample rate and truncating the period on each beat.
+        let (rate, bpm, beats) = (44_100, 137.0_f32, 7);
+        let mut p = LooperParams { bars: 2, ..Default::default() };
+        p.set_transport(LooperCommand::Record);
+        p.arm_take(rate, bpm, beats).unwrap();
+        let live = p.session.clone().unwrap();
+        let mut chain = PedalChain::from_live_description(vec![PedalInstance::new(PedalDescription::Looper(p))]);
+        let controls = Arc::new(AudioControls::default());
+        controls.set_metronome_beats_per_bar(beats);
+        let mut clock = MetronomeClick::at_rate(Arc::new(AtomicBool::new(true)), Arc::new(AtomicU32::new(bpm.to_bits())), controls.clone(), rate);
+        let length = live.status().target_samples;
+        for _ in 0..length { clock.next_sample(); chain.process_sample(1234); }
+        assert_eq!(live.status().command, LooperCommand::Play);
+        assert_eq!(controls.metronome_position(), (6, 14));
+        clock.next_sample();
+        assert_eq!(controls.metronome_position(), (0, 15));
+        assert_eq!(chain.process_sample(0), 0); // faded frame zero
     }
 
     #[test]

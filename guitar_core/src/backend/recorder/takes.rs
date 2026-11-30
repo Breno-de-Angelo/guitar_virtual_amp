@@ -154,9 +154,20 @@ impl Location {
     }
 }
 
+/// Normalize a caller-provided library root before deriving a managed take
+/// path. A legitimate XDG/TMPDIR can contain `..`; individual take paths and
+/// user-supplied names still must not contain traversal components.
+fn library_root(dir: &Path) -> io::Result<std::borrow::Cow<'_, Path>> {
+    if dir.components().any(|c| c == Component::ParentDir) {
+        fs::canonicalize(dir).map(std::borrow::Cow::Owned)
+    } else {
+        Ok(std::borrow::Cow::Borrowed(dir))
+    }
+}
+
 /// Finished paired takes and legacy/standalone WAVs in `dir`, newest first.
 pub fn list_recordings(dir: &Path) -> Vec<Recording> {
-    let Ok(entries) = fs::read_dir(dir) else { return Vec::new() };
+    let Ok(entries) = library_root(dir).and_then(fs::read_dir) else { return Vec::new() };
     let mut found: Vec<_> = entries.flatten().filter_map(|e| {
         let outer = e.path();
         let paired = extension(&outer, PACKAGE);
@@ -209,6 +220,8 @@ impl PendingTake {
             return Err(tr("Use a safe file name without a path", "Use um nome de arquivo seguro, sem caminho").into());
         }
         fs::create_dir_all(dir).map_err(|e| file_error(dir, e))?;
+        let root = library_root(dir).map_err(|e| file_error(dir, e))?;
+        let dir = root.as_ref();
         for n in 1..=u32::MAX {
             let stem = if n == 1 { name.to_owned() } else { format!("{name}-{n}") };
             let wav = dir.join(format!("{stem}.wav"));
@@ -240,6 +253,13 @@ impl PendingTake {
         let file = File::create_new(&path).map_err(|e| file_error(&path, e))?;
         if dry { self.wrote_di = true; } else { self.wrote_processed = true; }
         hound::WavWriter::new(BufWriter::new(file), spec).map_err(|e| file_error(&path, e))
+    }
+
+    /// The stage was exclusively created by this reservation. Let the loop
+    /// snapshot writer create its WAV there, out of view of the take list.
+    pub(super) fn write_loop(&mut self, session: &crate::shared::pedals::LooperSession, bits: u16) -> Result<(), String> {
+        self.wrote_processed = true;
+        session.export_wav(self.stage.join(PROCESSED), bits)
     }
 
     fn check_available(&self) -> Result<(), String> {
@@ -385,6 +405,18 @@ mod tests {
         assert_eq!(pcm(&archive.path).1, [77]);
         delete_take(archive).unwrap();
         assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn an_aliased_library_root_still_yields_renameable_takes() {
+        let dir = TestDir::new();
+        let sub = dir.0.join("sub");
+        fs::create_dir(&sub).unwrap();
+        let root = sub.join("..");
+        let _ = pair(&root);
+        let take = list_recordings(&root).pop().unwrap();
+        rename_take(&take, "Verse 2").unwrap();
+        assert_eq!(list_recordings(&root)[0].name(), "Verse 2");
     }
 
     #[test]

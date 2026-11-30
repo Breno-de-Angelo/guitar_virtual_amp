@@ -373,11 +373,13 @@ pub enum LooperCommand {
 
 /// Persist preferences, not sample data, pending edits or metronome snapshots.
 /// An unprepared description is cheap to construct, clone and deserialize.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LooperParams {
     /// Free recording limit. Fixed bars override this preference, not the 60 s physical limit.
     pub max_loop_seconds: f32,
+    /// Read old presets, but never save a pending transport action in a new one.
+    #[serde(skip_serializing)]
     pub command: LooperCommand,
     /// First-take length: 0 = free, or exactly 1, 2 or 4 whole bars.
     pub bars: u8,
@@ -385,6 +387,8 @@ pub struct LooperParams {
     pub reverse: bool,
     /// Linear playback gains, 0 (mute) through 2; 1 is unity.
     pub levels: [f32; LOOPER_LAYERS],
+    /// Drop or restore a single layer without losing its independent gain.
+    pub muted: [bool; LOOPER_LAYERS],
     #[serde(skip)]
     pub session: Option<LooperSession>,
     #[doc(hidden)]
@@ -398,6 +402,24 @@ pub struct LooperParams {
     pub edit: (u64, bool), // edge id, true = redo
 }
 
+// Preset dirty state and board edit history compare *settings*. Recording,
+// editing a layer and attaching its sample bank are not preset edits.
+impl PartialEq for LooperParams {
+    fn eq(&self, other: &Self) -> bool {
+        self.max_loop_seconds == other.max_loop_seconds && self.bars == other.bars
+            && self.reverse == other.reverse && self.half_speed == other.half_speed
+            && self.levels == other.levels && self.muted == other.muted
+    }
+}
+
+fn next_loop_action() -> u64 {
+    // Board undo or an A/B snapshot can bring back old params. A fresh button
+    // press must always be newer than those, even after restoring a snapshot.
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
 impl Default for LooperParams {
     fn default() -> Self {
         Self {
@@ -407,6 +429,7 @@ impl Default for LooperParams {
             half_speed: false,
             reverse: false,
             levels: [1.0; LOOPER_LAYERS],
+            muted: [false; LOOPER_LAYERS],
             session: None,
             timing: (crate::shared::config::GLOBAL_CONFIG.sample_rate as u32, 120.0, 4),
             transport_id: 0,
@@ -422,19 +445,35 @@ impl LooperParams {
         LooperSession::prepare(self, sample_rate, bpm, beats_per_bar)
     }
 
+    /// Arm a first take on the UI thread. Only allocate what this take could
+    /// actually use; an idle pedal or a preset in the browser needs no bank.
+    pub fn arm_take(&mut self, rate: u32, bpm: f32, beats: u32) -> Result<(), &'static str> {
+        LooperSession::arm(self, rate, bpm, beats)
+    }
+
     /// Also works for repeated requests for the same command, e.g. Record after
     /// the previous first take automatically entered Play. Resending params alone is inert.
+    pub fn press_transport(&mut self, command: LooperCommand) -> Result<(), &'static str> {
+        if command == LooperCommand::Record {
+            let (rate, bpm, beats) = self.timing;
+            self.arm_take(rate, bpm, beats)?;
+        }
+        self.set_transport(command);
+        Ok(())
+    }
+
     pub fn set_transport(&mut self, command: LooperCommand) {
         self.command = command;
-        self.transport_id = self.transport_id.wrapping_add(1);
+        if command == LooperCommand::Record { self.edit = (0, false); }
+        self.transport_id = next_loop_action();
     }
 
     pub fn undo(&mut self) {
-        self.edit = (self.edit.0.wrapping_add(1), false);
+        self.edit = (next_loop_action(), false);
     }
 
     pub fn redo(&mut self) {
-        self.edit = (self.edit.0.wrapping_add(1), true);
+        self.edit = (next_loop_action(), true);
     }
 }
 
