@@ -64,10 +64,20 @@ impl TabEntry {
     /// from an "Artist - Title" file name.
     fn new(path: PathBuf, meta: Option<&TabMetadata>, folder: String) -> Self {
         let (guessed_artist, guessed_title) = crate::transcribe::guess_artist_title(&path);
-        let (title, artist) = match meta.filter(|m| !m.title.trim().is_empty()) {
+        let (mut title, artist) = match meta.filter(|m| !m.title.trim().is_empty()) {
             Some(m) => (m.title.trim().to_string(), m.artist.trim().to_string()),
             None => (guessed_title, guessed_artist),
         };
+        if meta.is_some_and(|m| m.origin == repository::EDITED_ORIGIN) {
+            // Sidecar titles stay unchanged for song matching. Label the copy
+            // in Recent, repository and search, including its revision number.
+            let revision = path.file_stem().and_then(|s| s.to_str()).and_then(|s| s.rsplit_once(" (edited "))
+                .and_then(|(_, n)| n.strip_suffix(')')).and_then(|n| n.parse::<u64>().ok());
+            title = match revision {
+                Some(n) => trf!("{title} · edit {n}", "{title} · edição {n}"),
+                None => trf!("{title} · edited copy", "{title} · cópia editada"),
+            };
+        }
         let transcribed = meta.is_some_and(|m| m.origin == "transcription");
         let file = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let folded = words(&format!("{title} {artist} {file}")).join(" ");
@@ -125,12 +135,7 @@ fn list_local(recent: Vec<PathBuf>, repo: Option<PathBuf>) -> Result<LocalListin
         .map(|dir| repository::list_tabs(&dir))
         .unwrap_or_default()
         .into_iter()
-        .map(|(path, meta)| {
-            let mut entry = TabEntry::new(path, Some(&meta), String::new());
-            // Everything in the repository was made by the app.
-            entry.transcribed = true;
-            entry
-        })
+        .map(|(path, meta)| TabEntry::new(path, Some(&meta), String::new()))
         .collect();
     Ok(LocalListing { recent, transcribed })
 }
@@ -368,7 +373,7 @@ impl TabStartPage {
 
     fn transcribed_card(&mut self, ui: &mut Ui) -> Option<PathBuf> {
         ui.horizontal(|ui| {
-            style::section_title(ui, tr("Transcribed by the app", "Transcritas pelo app"));
+            style::section_title(ui, tr("Transcriptions & edits", "Transcrições e edições"));
             if self.loading_local.is_some() {
                 ui.spinner();
             }
@@ -385,7 +390,7 @@ impl TabStartPage {
         let shown = if self.show_all_transcribed { self.transcribed.len() } else { TRANSCRIBED_SHOWN };
         let mut open = None;
         for entry in self.transcribed.iter().take(shown) {
-            // Every one is transcribed: the artist is enough.
+            // Edited versions are distinguished in the title.
             if tab_link(ui, &entry.title, &entry.artist, &entry.path) {
                 open = Some(entry.path.clone());
             }
@@ -567,6 +572,15 @@ mod tests {
         assert_eq!(entry.detail(), "Metallica · transcribed by the app");
         let plain = TabEntry::new(PathBuf::from("/lib/rock/Song.gp"), None, "rock".into());
         assert_eq!(plain.detail(), "rock");
+    }
+
+    #[test]
+    fn edited_tabs_show_the_revision_without_changing_song_metadata() {
+        let m = TabMetadata { title: "Etude".into(), origin: repository::EDITED_ORIGIN.into(), ..Default::default() };
+        let entry = TabEntry::new("/repo/Etude (edited 2).gp5".into(), Some(&m), String::new());
+        assert_eq!(entry.title, "Etude · edit 2");
+        assert!(!entry.transcribed);
+        assert_eq!(m.title, "Etude");
     }
 
     #[test]

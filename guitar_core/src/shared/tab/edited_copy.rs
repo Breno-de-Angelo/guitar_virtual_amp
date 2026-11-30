@@ -695,6 +695,48 @@ mod tests {
         assert_eq!(serde_json::from_str::<Value>(&json).unwrap()["nested"]["odd"], "},\"x");
     }
 
+    /// Read-only compatibility/timing measurement for the handoff. No song
+    /// names, notes or fixture bytes are printed or written. Split by source
+    /// basename hash so a case always lands in the same development/test half.
+    #[test]
+    #[ignore = "set GVA_EDIT_EVAL_DIR to a folder of local GP5 tabs"]
+    fn measure_edited_copies() {
+        use super::super::edit::{Cell, Edit, EditHistory};
+        use sha2::{Digest, Sha256};
+        let dir = std::env::var_os("GVA_EDIT_EVAL_DIR").expect("set GVA_EDIT_EVAL_DIR");
+        let split = std::env::var("GVA_EDIT_EVAL_SPLIT").unwrap_or_else(|_| "dev".into());
+        assert!(matches!(split.as_str(), "dev" | "test"));
+        let mut paths: Vec<_> = fs::read_dir(dir).unwrap().flatten().map(|e| e.path()).filter(|p| {
+            p.extension().is_some_and(|s| s.eq_ignore_ascii_case("gp5")) &&
+            (Sha256::digest(p.file_name().unwrap().as_encoded_bytes())[0] % 2 == u8::from(split == "test"))
+        }).collect();
+        paths.sort();
+        let (mut edited, mut round_trips, mut verified_bars, mut anchors, mut body_refused, mut metadata_refused) = (0, 0, 0, 0, 0, 0);
+        let mut ms = vec![];
+        for path in &paths {
+            let mut score = load_score_file(path).unwrap();
+            let cell = score.tracks.iter().enumerate().filter(|(_, t)| !t.percussion).find_map(|(track, t)| {
+                t.bars.iter().enumerate().find_map(|(bar, b)| b.voices.first()?.iter().enumerate().find_map(|(beat, b)| {
+                    b.notes.iter().find(|n| !n.tie && n.harmonic.is_none() && n.fret < 24).map(|n| (Cell { track, bar, beat, string: n.string }, n.fret))
+                }))
+            });
+            let Some((cell, before)) = cell else { continue };
+            if EditHistory::default().apply(&mut score, cell, Edit::SetFret(before + 1)).is_err() { continue; }
+            edited += 1;
+            let start = std::time::Instant::now();
+            let Ok(bytes) = edited_gp5(path, &score) else { body_refused += 1; continue };
+            let Ok((meta, _)) = metadata(path, &score) else { metadata_refused += 1; continue };
+            ms.push(start.elapsed().as_secs_f64() * 1000.0);
+            let reloaded = load_score_bytes(&bytes, Some("gp5")).unwrap();
+            check_reloaded(&score, &reloaded).unwrap();
+            let beat = &reloaded.tracks[cell.track].bars[cell.bar].voices[0][cell.beat];
+            assert_eq!(beat.notes.iter().find(|n| n.string == cell.string).unwrap().fret, before + 1);
+            verified_bars += score.bars.len(); anchors += meta.bar_audio_secs.len(); round_trips += 1;
+        }
+        ms.sort_by(f64::total_cmp);
+        println!("split={split} tabs={} fret_changed={edited} round_trips={round_trips} bars={verified_bars} anchors={anchors} gp5_refused={body_refused} sidecar_refused={metadata_refused} median_encode_verify_ms={:.2}", paths.len(), ms.get(ms.len()/2).copied().unwrap_or(0.0));
+    }
+
     #[test]
     fn simultaneous_saves_respect_existing_files_and_orphan_siblings() {
         let scratch = Scratch::new();

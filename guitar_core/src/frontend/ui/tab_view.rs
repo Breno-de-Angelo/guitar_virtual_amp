@@ -14,12 +14,13 @@ use super::notation::{self, Notation, TieState, STAFF_HEIGHT};
 use crate::frontend::lib::practice::NoteKey;
 use crate::shared::settings::StaffView;
 use crate::shared::tab::chords;
+use crate::shared::tab::edit::Cell;
 use crate::shared::tab::model::{
     bend_label, Bend, Harmonic, MasterBar, Score, ScoreTrack, SlideIn, SlideOut, TabBeat, TabNote, TrackBar,
     TICKS_PER_QUARTER,
 };
 
-const LINE_SPACING: f32 = 13.0;
+pub(super) const LINE_SPACING: f32 = 13.0;
 /// Space above the top string for bar numbers, markers and P.M. labels.
 const ROW_TOP: f32 = 38.0;
 /// Space below the bottom string for rhythm stems, beams and tuplets.
@@ -171,7 +172,9 @@ impl TabLayout {
                     bar: i,
                     row: 0,
                     x: 0.0,
-                    width: width.min(usable),
+                    // Stretch beat positions and the bar by the same factor,
+                    // even when a single dense bar fills a phone row.
+                    width,
                     beats,
                     length_ticks: master.length_ticks(),
                     lead: 0.0,
@@ -243,6 +246,10 @@ impl TabLayout {
         row as f32 * (self.row_height + ROW_GAP)
     }
 
+    pub(super) fn string_y(&self, bar: &BarLayout, string: u8) -> f32 {
+        self.row_top(bar.row) + self.tab_top + f32::from(string.saturating_sub(1)) * LINE_SPACING
+    }
+
     pub fn total_height(&self) -> f32 {
         self.row_top(self.rows.len()) + ROW_GAP
     }
@@ -286,6 +293,8 @@ pub struct CursorPos {
 pub struct TabViewResponse {
     /// Bar the user clicked, if any.
     pub clicked_bar: Option<usize>,
+    /// Main-voice beat/string, only when the editor requested hit testing.
+    pub clicked_cell: Option<Cell>,
 }
 
 pub(super) struct Palette {
@@ -482,6 +491,8 @@ pub struct TabOverlay<'a> {
     pub bar_heat: Option<&'a HashMap<usize, f32>>,
     /// First and last bar (0-based, inclusive) of the practice loop.
     pub loop_bars: Option<(usize, usize)>,
+    /// The editor's selected beat/string (including an empty string).
+    pub edit_cell: Option<Cell>,
 }
 
 /// Red (0) to green (1) tint for a bar's accuracy.
@@ -508,6 +519,7 @@ pub fn tab_view(
     let marks = overlay.marks;
     let palette = Palette::from_ui(ui);
     let mut clicked_bar = None;
+    let mut clicked_cell = None;
     egui::ScrollArea::vertical()
         .auto_shrink([false, false])
         .id_salt(("tab_scroll", scroll_id))
@@ -699,13 +711,20 @@ pub fn tab_view(
             if response.clicked()
                 && let Some(pos) = response.interact_pointer_pos()
             {
-                clicked_bar = hit_test(layout, pos - origin.to_vec2());
+                let local = pos - origin.to_vec2();
+                clicked_bar = hit_test(layout, local);
+                if let (Some(cell), Some(bar)) = (overlay.edit_cell, clicked_bar) {
+                    clicked_cell = super::tab_edit::hit_cell(layout, bar, local, cell.track, strings);
+                }
+            }
+            if let Some(cell) = overlay.edit_cell {
+                super::tab_edit::paint_selection(ui, &painter, layout, origin, cell, follow_row);
             }
             if response.hovered() {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
             }
         });
-    TabViewResponse { clicked_bar }
+    TabViewResponse { clicked_bar, clicked_cell }
 }
 
 fn hit_test(layout: &TabLayout, local: Pos2) -> Option<usize> {

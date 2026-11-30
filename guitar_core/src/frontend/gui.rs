@@ -1140,7 +1140,14 @@ impl eframe::App for AudioApp {
         for (trigger, value) in self.midi.poll() {
             chain_changed |= self.handle_midi(trigger, value);
         }
-        chain_changed |= self.handle_shortcuts(ctx);
+        if ctx.input(|i| i.viewport().close_requested()) && self.tab_panel.guard_editor_close() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.page = Page::Tabs;
+        }
+        // In the editor, digits are frets and Undo/Save belong to the tab, not the pedalboard.
+        if self.page != Page::Tabs || !self.tab_panel.editing() {
+            chain_changed |= self.handle_shortcuts(ctx);
+        }
         chain_changed |= self.handle_dropped_files(ctx);
 
         egui::TopBottomPanel::top("top_bar")
