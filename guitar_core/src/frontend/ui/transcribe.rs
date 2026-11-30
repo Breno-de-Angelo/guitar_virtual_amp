@@ -206,6 +206,31 @@ fn format_secs(secs: f64) -> String {
     format!("{}:{:02}", s / 60, s % 60)
 }
 
+/// Song and artist labels stay attached to their inputs when the card is too
+/// narrow for both pairs. Avoid egui's generic wrap between a label and field.
+fn recording_fields(ui: &mut Ui, artist: &mut String, song: &mut String) {
+    let fields = [(tr("Artist:", "Artista:"), artist, 180.0), (tr("Song:", "Música:"), song, 220.0)];
+    if ui.available_width() < 540.0 {
+        let field_width = (ui.available_width() - 72.0).clamp(68.0, 320.0);
+        egui::Grid::new("transcribe_recording_fields").num_columns(2).show(ui, |ui| {
+            for (caption, value, _) in fields {
+                let label = ui.label(caption);
+                let field = egui::TextEdit::singleline(value).desired_width(field_width)
+                    .min_size(egui::vec2(0.0, ui.spacing().interact_size.y)).vertical_align(egui::Align::Center);
+                ui.add(field).labelled_by(label.id);
+                ui.end_row();
+            }
+        });
+    } else {
+        ui.horizontal(|ui| {
+            for (caption, value, width) in fields {
+                let label = ui.label(caption);
+                ui.add(egui::TextEdit::singleline(value).desired_width(width)).labelled_by(label.id);
+            }
+        });
+    }
+}
+
 /// Keep the timestamp readable and give the rail what remains of the row.
 fn preview_seek(ui: &mut Ui, pos: &mut f64, duration: f64) -> egui::Response {
     ui.horizontal(|ui| {
@@ -901,12 +926,7 @@ impl TranscribePanel {
                 Source::File => self.file_source_ui(ui),
                 Source::YouTube => self.youtube_source_ui(ui),
             }
-            ui.horizontal_wrapped(|ui| {
-                ui.label(tr("Artist:", "Artista:"));
-                ui.add(egui::TextEdit::singleline(&mut self.artist).desired_width(180.0));
-                ui.label(tr("Song:", "Música:"));
-                ui.add(egui::TextEdit::singleline(&mut self.title).desired_width(220.0));
-            });
+            recording_fields(ui, &mut self.artist, &mut self.title);
             // Collapsed, the header says what will be made and with what.
             let (summary, missing) = self.options_summary(settings);
             let mut header = egui::text::LayoutJob::default();
@@ -1410,6 +1430,24 @@ mod tests {
 
     fn new_panel() -> TranscribePanel {
         TranscribePanel::new(SongPlayer::new())
+    }
+
+    #[test]
+    fn compact_recording_fields_keep_each_label_with_its_value() {
+        use crate::frontend::ui::tab_start::row_test::{frame, text_rect};
+        let ctx = egui::Context::default();
+        let (mut artist, mut song) = (String::from("A band"), String::from("A tune"));
+        let mut draw = || frame(&ctx, 320.0, vec![], |ui| recording_fields(ui, &mut artist, &mut song));
+        draw(); // egui Grid measures its columns on the first pass.
+        let out = draw();
+        let artist = text_rect(&out, "Artist:");
+        let song = text_rect(&out, "Song:");
+        assert!(song.top() > artist.bottom());
+        for (label, value) in [(artist, "A band"), (song, "A tune")] {
+            let value = text_rect(&out, value);
+            assert!((value.center().y - label.center().y).abs() < 2.0);
+            assert!(value.left() > label.right());
+        }
     }
 
     #[test]

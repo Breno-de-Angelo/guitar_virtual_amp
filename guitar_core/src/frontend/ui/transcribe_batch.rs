@@ -253,6 +253,18 @@ impl BatchJob {
         )
     }
 
+    fn summary_title(&self) -> String {
+        if self.stop.load(Ordering::Relaxed) {
+            let processed = self.outcomes.iter().flatten().count();
+            let total = self.items.len();
+            trf!("Batch stopped: {processed} of {total} processed", "Lote interrompido: {processed} de {total} processadas")
+        } else if self.outcomes.iter().flatten().any(|o| matches!(o, Outcome::Failed(_))) {
+            tr("Batch finished with errors", "Lote concluído com erros").into()
+        } else {
+            tr("Transcribe all: done", "Transcrever todas: terminado").into()
+        }
+    }
+
     /// Draws the progress, or the summary when over. Returns true when the
     /// user closes the summary.
     pub fn ui(&mut self, ui: &mut Ui) -> bool {
@@ -266,6 +278,7 @@ impl BatchJob {
                     ui.spinner();
                     let song = self.current.and_then(|i| self.items.get(i));
                     let text = match song {
+                        _ if self.stop.load(Ordering::Relaxed) => tr("Stopping… completed tabs are kept.", "Interrompendo… as tabs concluídas serão mantidas.").to_string(),
                         Some(item) => {
                             let stage = self
                                 .progress
@@ -278,7 +291,6 @@ impl BatchJob {
                                 item.title
                             )
                         }
-                        None if self.stop.load(Ordering::Relaxed) => tr("Stopping...", "Parando...").to_string(),
                         None => tr("Transcribing all...", "Transcrevendo todas...").to_string(),
                     };
                     ui.label(RichText::new(text).strong());
@@ -306,12 +318,16 @@ impl BatchJob {
                 ui.label(RichText::new(self.tally()).small().weak());
             } else {
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new(tr("Transcribe all: done", "Transcrever todas: terminado")).strong());
-                    ui.label(self.tally());
+                    ui.label(RichText::new(self.summary_title()).strong());
                     if ui.button(tr("Close", "Fechar")).clicked() {
                         close = true;
                     }
                 });
+                ui.label(self.tally());
+                let not_started = self.outcomes.iter().filter(|o| o.is_none()).count();
+                if not_started != 0 {
+                    ui.label(trf!("Not started: {not_started}", "Não iniciadas: {not_started}"));
+                }
             }
             let problems: Vec<(&BatchItem, &Outcome)> = self
                 .items
@@ -397,6 +413,22 @@ mod tests {
     #[test]
     fn no_results_is_a_failure() {
         assert!(matches!(pick_video(Vec::new(), &item(None)), Err(Outcome::Failed(_))));
+    }
+
+    #[test]
+    fn summary_distinguishes_failure_from_a_partially_stopped_batch() {
+        use crate::frontend::ui::tab_start::row_test::{frame, text_rect};
+        let mut job = BatchJob {
+            items: vec![item(None); 3], outcomes: vec![Some(Outcome::Failed("offline".into())), None, None],
+            rx: unbounded().1, stop: Arc::new(AtomicBool::new(false)), skip: Arc::new(AtomicBool::new(false)),
+            current: None, progress: None, running: false,
+        };
+        assert_eq!(job.summary_title(), "Batch finished with errors");
+        job.stop.store(true, Ordering::Relaxed);
+        let ctx = egui::Context::default();
+        let output = frame(&ctx, 374.0, vec![], |ui| { job.ui(ui); });
+        text_rect(&output, "Batch stopped: 1 of 3 processed");
+        text_rect(&output, "Not started: 2");
     }
 
     #[test]
