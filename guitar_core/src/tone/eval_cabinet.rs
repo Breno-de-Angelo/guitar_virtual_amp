@@ -17,7 +17,7 @@ use crate::shared::pedals::{CabinetParams, PedalDescription};
 use std::collections::BTreeMap;
 use std::path::Path;
 
-fn read_dump(path: &Path) -> Vec<f32> {
+pub(super) fn read_dump(path: &Path) -> Vec<f32> {
     let reader = hound::WavReader::open(path).unwrap_or_else(|e| panic!("{path:?}: {e}"));
     let spec = reader.spec();
     assert_eq!((spec.channels, spec.sample_rate), (1, RENDER_RATE));

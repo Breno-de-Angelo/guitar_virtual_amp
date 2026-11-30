@@ -31,6 +31,8 @@ pub mod template;
 mod eval;
 #[cfg(test)]
 mod eval_cabinet;
+#[cfg(test)]
+mod eval_pair;
 
 #[cfg(test)]
 mod tests {
