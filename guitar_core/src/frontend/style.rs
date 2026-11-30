@@ -20,8 +20,8 @@ pub mod space {
 
 /// Text sizes, in points.
 pub mod text {
-    pub const SMALL: f32 = 11.0;
-    pub const BODY: f32 = 13.5;
+    pub const SMALL: f32 = 12.0;
+    pub const BODY: f32 = 14.0;
     pub const HEADING: f32 = 18.0;
     /// Big readouts: the tuner note, the BPM.
     pub const DISPLAY: f32 = 44.0;
@@ -30,9 +30,9 @@ pub mod text {
 /// Below this window width the navigation moves to a bottom bar and the
 /// controls grow to touch size.
 pub const NARROW_WIDTH: f32 = 720.0;
-/// Minimum height of a tappable control on narrow (phone) layouts: Android
-/// asks for 48 dp, and egui points are dp on Android.
-pub const TOUCH_TARGET: f32 = 44.0;
+/// Minimum side of a standalone touch control: 48 dp (also exceeds the
+/// Apple HIG's 44 pt minimum). A drawn glyph need not fill its hit box.
+pub const TOUCH_TARGET: f32 = 48.0;
 /// Width of a pedal card on the pedalboard.
 pub const PEDAL_CARD_WIDTH: f32 = 212.0;
 /// Diameter of a knob.
@@ -64,6 +64,10 @@ pub struct Palette {
     pub text_dim: Color32,
     /// Knob body and slider rail.
     pub control: Color32,
+    /// Functional outline. `card_stroke` is a quieter, decorative divider.
+    pub control_stroke: Color32,
+    /// Opaque tonal fill under selected text (not the solid primary button).
+    pub selected: Color32,
 }
 
 impl Palette {
@@ -74,7 +78,7 @@ impl Palette {
             on_accent: Color32::from_rgb(30, 22, 10),
             ok: Color32::from_rgb(90, 210, 110),
             warn: Color32::from_rgb(240, 200, 70),
-            danger: Color32::from_rgb(255, 95, 95),
+            danger: Color32::from_rgb(255, 133, 129),
             led_on: Color32::from_rgb(255, 70, 50),
             led_off: Color32::from_rgb(70, 40, 40),
             background: Color32::from_rgb(22, 22, 25),
@@ -82,8 +86,10 @@ impl Palette {
             card: Color32::from_rgb(40, 40, 45),
             card_stroke: Color32::from_rgb(60, 60, 68),
             text: Color32::from_rgb(225, 225, 230),
-            text_dim: Color32::from_rgb(150, 150, 160),
+            text_dim: Color32::from_rgb(171, 171, 180),
             control: Color32::from_rgb(58, 58, 64),
+            control_stroke: Color32::from_rgb(134, 134, 145),
+            selected: Color32::from_rgb(71, 53, 31),
         }
     }
 
@@ -92,11 +98,11 @@ impl Palette {
             dark: false,
             // Dark enough for 4.5:1 against the background and cards, and
             // for white text on it (WCAG AA), like the download page needs.
-            accent: Color32::from_rgb(168, 90, 0),
+            accent: Color32::from_rgb(129, 68, 0),
             on_accent: Color32::WHITE,
-            ok: Color32::from_rgb(20, 140, 50),
-            warn: Color32::from_rgb(170, 120, 0),
-            danger: Color32::from_rgb(200, 30, 30),
+            ok: Color32::from_rgb(21, 99, 50),
+            warn: Color32::from_rgb(120, 85, 0),
+            danger: Color32::from_rgb(172, 37, 40),
             led_on: Color32::from_rgb(230, 40, 30),
             led_off: Color32::from_rgb(200, 180, 180),
             background: Color32::from_rgb(244, 243, 240),
@@ -104,8 +110,10 @@ impl Palette {
             card: Color32::from_rgb(252, 252, 250),
             card_stroke: Color32::from_rgb(205, 202, 196),
             text: Color32::from_rgb(30, 30, 34),
-            text_dim: Color32::from_rgb(105, 105, 115),
+            text_dim: Color32::from_rgb(84, 84, 93),
             control: Color32::from_rgb(215, 212, 206),
+            control_stroke: Color32::from_rgb(120, 115, 107),
+            selected: Color32::from_rgb(246, 229, 206),
         }
     }
 
@@ -116,21 +124,20 @@ impl Palette {
 
     /// Stripe color of a pedal card, by what kind of effect it is.
     pub fn category(&self, category: PedalCategory) -> Color32 {
-        let (r, g, b) = match category {
-            PedalCategory::Dynamics => (90, 170, 230),
-            PedalCategory::Drive => (235, 95, 60),
-            PedalCategory::Amp => (240, 160, 50),
-            PedalCategory::Filter => (190, 120, 230),
-            PedalCategory::Modulation => (80, 200, 170),
-            PedalCategory::Pitch => (230, 110, 170),
-            PedalCategory::Time => (110, 140, 240),
-            PedalCategory::Utility => (150, 150, 160),
+        // Family names also appear as small text on menu, chip and card
+        // surfaces. An 80% brightness copy of the dark hues fails in daylight.
+        let (night, day) = match category {
+            PedalCategory::Dynamics => ((105, 180, 240), (40, 87, 128)),
+            PedalCategory::Drive => ((255, 130, 98), (153, 61, 35)),
+            PedalCategory::Amp => ((240, 160, 50), (126, 79, 2)),
+            PedalCategory::Filter => ((203, 145, 239), (116, 64, 146)),
+            PedalCategory::Modulation => ((80, 200, 170), (22, 103, 84)),
+            PedalCategory::Pitch => ((240, 132, 188), (147, 58, 104)),
+            PedalCategory::Time => ((140, 162, 255), (70, 83, 155)),
+            PedalCategory::Utility => return self.text_dim,
         };
-        if self.dark {
-            Color32::from_rgb(r, g, b)
-        } else {
-            Color32::from_rgb((r as f32 * 0.8) as u8, (g as f32 * 0.8) as u8, (b as f32 * 0.8) as u8)
-        }
+        let (r, g, b) = if self.dark { night } else { day };
+        Color32::from_rgb(r, g, b)
     }
 
     /// Green-yellow-red for a level meter at `level` (0..1 of full scale).
@@ -157,7 +164,8 @@ fn visuals(palette: &Palette) -> egui::Visuals {
     v.window_fill = palette.panel;
     v.extreme_bg_color = if palette.dark { Color32::from_rgb(16, 16, 18) } else { Color32::WHITE };
     v.faint_bg_color = palette.card;
-    v.selection.bg_fill = palette.accent.gamma_multiply(if palette.dark { 0.55 } else { 0.35 });
+    v.selection.bg_fill = palette.selected;
+    v.weak_text_color = Some(palette.text_dim);
     v.selection.stroke = Stroke::new(1.0_f32, palette.accent);
     v.hyperlink_color = palette.accent;
     v.warn_fg_color = palette.warn;
@@ -174,17 +182,19 @@ fn visuals(palette: &Palette) -> egui::Visuals {
         &mut v.widgets.open,
     ] {
         w.corner_radius = radius;
+        w.fg_stroke.color = palette.text;
     }
     v.widgets.inactive.weak_bg_fill = palette.control;
     v.widgets.inactive.bg_fill = palette.control;
-    // Text fields are drawn with the inactive `bg_stroke` around a
-    // `text_edit_bg_color` fill. A 1 px card-colored border makes them
-    // visible on cards and on the page; on buttons the same stroke stays
-    // close to their `control` fill, so they don't look heavier.
-    v.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, palette.card_stroke);
+    v.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, palette.control_stroke);
     v.text_edit_bg_color = Some(text_field_fill(palette));
-    v.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, palette.accent.gamma_multiply(0.7));
-    v.widgets.active.bg_stroke = Stroke::new(1.0_f32, palette.accent);
+    for w in [&mut v.widgets.hovered, &mut v.widgets.open, &mut v.widgets.active] {
+        w.bg_fill = palette.selected;
+        w.weak_bg_fill = palette.selected;
+        w.bg_stroke = Stroke::new(1.0_f32, palette.accent);
+    }
+    // egui also uses the active visuals for keyboard focus.
+    v.widgets.active.bg_stroke.width = 2.0;
     v.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, palette.card_stroke);
     v
 }
@@ -238,6 +248,28 @@ pub fn apply(ctx: &egui::Context, prefs: &UiPrefs, touch: bool, last: &mut Optio
     let zoom = prefs.zoom.clamp(0.5, 3.0);
     if (ctx.zoom_factor() - zoom).abs() > 1e-3 {
         ctx.set_zoom_factor(zoom);
+    }
+}
+
+/// One solid primary action per task. Feedback on custom-painted primary
+/// controls uses `on_accent` so focus doesn't disappear into the fill.
+pub fn primary_button<'a>(label: &'a str, p: &Palette) -> egui::Button<'a> {
+    egui::Button::new(egui::RichText::new(label).strong().color(p.on_accent)).fill(p.accent)
+}
+
+/// Keep small toolbar glyphs legible without making the glyph itself 48 pt.
+pub fn icon_button(ui: &mut egui::Ui, button: egui::Button<'_>, name: &str) -> egui::Response {
+    let button = if ui.ctx().screen_rect().width() < NARROW_WIDTH { button.min_size(Vec2::splat(TOUCH_TARGET)) } else { button };
+    let response = ui.add(button);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, response.enabled(), name));
+    response.on_hover_text(name)
+}
+
+/// Custom-painted controls don't inherit egui's focus stroke. Keep focus
+/// visually distinct from selection, even on an already selected item.
+pub fn focus_ring(ui: &egui::Ui, response: &egui::Response, color: Color32) {
+    if response.has_focus() {
+        ui.painter().rect_stroke(response.rect.shrink(1.0), 5.0, Stroke::new(2.0_f32, color), egui::StrokeKind::Inside);
     }
 }
 
@@ -323,7 +355,43 @@ mod tests {
             let fill = gray(v.text_edit_bg_color());
             assert!((fill - gray(palette.background)).abs() >= 10, "dark: {}", palette.dark);
             assert!((fill - gray(palette.card)).abs() >= 10, "dark: {}", palette.dark);
-            assert_eq!(v.widgets.inactive.bg_stroke, Stroke::new(1.0_f32, palette.card_stroke));
+            assert_eq!(v.widgets.inactive.bg_stroke, Stroke::new(1.0_f32, palette.control_stroke));
+        }
+    }
+
+    /// WCAG relative luminance of opaque sRGB inks, not an average of the channels.
+    fn contrast(a: Color32, b: Color32) -> f64 {
+        let luminance = |c: Color32| {
+            assert_eq!(c.a(), 255, "composite translucent fills before measuring");
+            let linear = |v: u8| {
+                let s = f64::from(v) / 255.0;
+                if s <= 0.04045 { s / 12.92 } else { ((s + 0.055) / 1.055).powf(2.4) }
+            };
+            0.2126 * linear(c.r()) + 0.7152 * linear(c.g()) + 0.0722 * linear(c.b())
+        };
+        let (a, b) = (luminance(a), luminance(b));
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
+    #[test]
+    fn readable_inks_and_control_boundaries_on_every_surface() {
+        use strum::IntoEnumIterator;
+        for p in [Palette::dark(), Palette::light()] {
+            let v = visuals(&p);
+            let surfaces = [p.background, p.panel, p.card, p.control, text_field_fill(&p), p.selected];
+            let inks = [p.text, p.text_dim, p.accent, p.ok, p.warn, p.danger];
+            for surface in surfaces {
+                for ink in inks.into_iter().chain(PedalCategory::iter().map(|c| p.category(c))) {
+                    let ratio = contrast(ink, surface);
+                    assert!(ratio >= 4.5, "{ink:?} on {surface:?}: {ratio:.2}:1");
+                }
+                assert!(contrast(v.widgets.inactive.bg_stroke.color, surface) >= 3.0);
+                assert!(contrast(v.widgets.active.bg_stroke.color, surface) >= 3.0);
+            }
+            assert!(contrast(p.on_accent, p.accent) >= 4.5);
+            assert_eq!(v.weak_text_color(), p.text_dim);
+            assert_eq!(v.selection.bg_fill, p.selected);
+            assert_eq!(v.selection.stroke.color, p.accent);
         }
     }
 
@@ -355,6 +423,8 @@ mod tests {
                 ("text", p.text),
                 ("text-dim", p.text_dim),
                 ("control", p.control),
+                ("control-stroke", p.control_stroke),
+                ("selected", p.selected),
                 ("field", text_field_fill(&p)),
                 ("dynamics", p.category(PedalCategory::Dynamics)),
                 ("drive", p.category(PedalCategory::Drive)),
