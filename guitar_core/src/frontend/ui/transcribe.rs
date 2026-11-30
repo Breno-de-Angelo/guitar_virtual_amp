@@ -437,9 +437,6 @@ impl TranscribePanel {
     /// carried over from an earlier song.
     fn open_for_search(&mut self) {
         self.show_form(None, None, None, None);
-        self.spotify_track_id = None;
-        self.title.clear();
-        self.artist.clear();
         self.source = Source::YouTube;
         self.focus_query = false;
     }
@@ -450,13 +447,21 @@ impl TranscribePanel {
         self.query.clear();
         if self.job.is_none() && self.open && self.source == Source::YouTube && self.query_on_page {
             self.close();
-        } else {
-            self.stop_preview();
         }
+        self.discard_search();
+    }
+
+    /// Forget the old search, not the query text shared with the library.
+    fn discard_search(&mut self) {
+        self.pending_search = false;
+        self.searching = None; // Drop the receiver so the worker can't publish a late page.
+        self.stop_preview();
         self.results.clear();
         self.results_query.clear();
         self.selected = None;
+        self.fetched = 0;
         self.more_results = false;
+        self.existing.clear();
         self.error = None;
     }
 
@@ -469,9 +474,6 @@ impl TranscribePanel {
                 return;
             };
             self.show_form(None, None, None, None);
-            self.spotify_track_id = None;
-            self.title.clear();
-            self.artist.clear();
             self.set_audio(path);
         }
         #[cfg(target_os = "android")]
@@ -514,20 +516,17 @@ impl TranscribePanel {
         spotify_track_id: Option<String>,
         duration_hint: Option<f64>,
     ) -> bool {
+        // A new request needs its own recording, even if the form was already open.
+        self.discard_search();
+        self.audio_path = None;
+        #[cfg(target_os = "android")]
+        self.path_input.clear();
         let prefilled = title.is_some();
-        if let Some(title) = title {
-            self.title = title;
-        }
-        if let Some(artist) = artist {
-            self.artist = artist;
-        }
-        if spotify_track_id.is_some() {
-            self.spotify_track_id = spotify_track_id;
-        }
+        self.title = title.unwrap_or_default();
+        self.artist = artist.unwrap_or_default();
+        self.spotify_track_id = spotify_track_id;
         self.duration_hint = duration_hint;
-        if self.ytdlp.is_some() && self.audio_path.is_none() {
-            self.source = Source::YouTube;
-        }
+        self.source = if self.ytdlp.is_some() { Source::YouTube } else { Source::File };
         if prefilled && self.ytdlp.is_some() {
             self.query = format!("{} {}", self.artist, self.title).trim().to_string();
             return true;
@@ -537,11 +536,12 @@ impl TranscribePanel {
 
     fn set_audio(&mut self, path: PathBuf) {
         let (artist, title) = transcribe::guess_artist_title(&path);
-        // Keep what came from Spotify; fill the rest from the file name.
-        if self.title.trim().is_empty() {
+        // A different file supplies its own names unless this request is linked to Spotify.
+        let replace_names = self.spotify_track_id.is_none() && self.audio_path.as_ref() != Some(&path);
+        if replace_names || self.title.trim().is_empty() {
             self.title = title;
         }
-        if self.artist.trim().is_empty() {
+        if replace_names || self.artist.trim().is_empty() {
             self.artist = artist;
         }
         self.audio_path = Some(path);
@@ -573,12 +573,8 @@ impl TranscribePanel {
             let _ = tx.send(result.map(|videos| SearchPage { videos, existing }));
         });
         if !more {
-            self.stop_preview();
-            self.results.clear();
-            self.selected = None;
+            self.discard_search();
             self.results_query = query;
-            self.fetched = 0;
-            self.more_results = false;
         }
         self.fetched = skip + SEARCH_RESULTS;
         self.error = None;
@@ -804,11 +800,7 @@ impl TranscribePanel {
                 self.audio_path = None;
                 self.title.clear();
                 self.artist.clear();
-                self.query.clear();
-                self.results.clear();
-                self.results_query.clear();
-                self.more_results = false;
-                self.selected = None;
+                self.clear_search();
                 self.spotify_track_id = None;
                 self.duration_hint = None;
                 Some(output)
@@ -1157,7 +1149,10 @@ impl TranscribePanel {
             let enter = field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
             // A pasted link needs no extra click.
             let pasted_link = field.changed() && youtube::parse_video_id(&self.query).is_some();
-            if !self.query.is_empty() && ui.small_button("✖").on_hover_text(tr("Clear", "Limpar")).clicked() {
+            if field.changed() && self.query.is_empty() {
+                // While editing, abandon the old search without closing the form.
+                self.discard_search();
+            } else if !self.query.is_empty() && ui.small_button("✖").on_hover_text(tr("Clear", "Limpar")).clicked() {
                 self.clear_search();
             }
             let new_search = self.searching.as_ref().is_some_and(|s| !s.append);
@@ -1483,6 +1478,94 @@ mod tests {
             duration: Some(447.0),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn spotify_prefill_with_ytdlp_discards_the_old_file_video_and_preview() {
+        let mut panel = new_panel();
+        panel.ytdlp = Some("/unused/yt-dlp".into());
+        panel.results = vec![yt("aaaaaaaaaaa", "Old video")];
+        panel.select(0);
+        let audio = Arc::new(DecodedAudio { samples: vec![0.0; 2], sample_rate: 48_000 });
+        panel.preview = Some(LoadedPreview { id: panel.results[0].id.clone(), duration: audio.duration_secs() });
+        panel.player.start_preview(audio, 0.0); // In-memory player, no output stream.
+        let (tx, rx) = crossbeam::channel::bounded(1);
+        panel.searching = Some(Search { rx, append: true });
+        panel.set_audio("Old artist - Old file.flac".into());
+        assert!(panel.ready());
+
+        assert!(panel.prefill(Some("New song".into()), Some("New artist".into()), Some("new-id".into()), Some(120.0)));
+        assert!(panel.searching.is_none(), "the new search must not wait for the old worker");
+        // A worker finishing after the prefill must not add its old page.
+        let _ = tx.send(Ok(SearchPage { videos: vec![yt("bbbbbbbbbbb", "Late video")], existing: HashMap::new() }));
+        panel.poll_search();
+        assert_eq!(panel.source, Source::YouTube);
+        assert_eq!(panel.query(), "New artist New song");
+        assert_eq!(panel.spotify_track_id.as_deref(), Some("new-id"));
+        assert_eq!(panel.duration_hint, Some(120.0));
+        assert!(panel.audio_path.is_none());
+        assert!(panel.results.is_empty() && panel.selected.is_none());
+        assert!(!panel.has_preview() && !panel.player.status().previewing());
+        assert!(!panel.ready());
+    }
+
+    #[test]
+    fn spotify_prefill_without_ytdlp_waits_for_a_new_local_file() {
+        let mut panel = new_panel();
+        panel.set_audio("Old artist - Old file.flac".into());
+        assert!(panel.ready());
+        panel.source = Source::YouTube; // The last source choice is unavailable now.
+        panel.query = "library filter".into();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (_tx, rx) = unbounded();
+        panel.preview_load = Some(PreviewLoad { id: "aaaaaaaaaaa".into(), rx, cancel: cancel.clone(), progress: 0.5 });
+
+        assert!(!panel.prefill(Some("New song".into()), Some("New artist".into()), Some("new-id".into()), None));
+        assert_eq!(panel.source, Source::File);
+        assert_eq!(panel.query(), "library filter"); // No YouTube search replaces it.
+        assert!(panel.audio_path.is_none() && !panel.ready());
+        assert!(cancel.load(Ordering::Relaxed) && !panel.has_preview());
+        panel.set_audio("Other artist - New file.wav".into());
+        assert!(panel.ready());
+        assert_eq!(panel.spotify_track_id.as_deref(), Some("new-id"));
+        assert_eq!((panel.artist.as_str(), panel.title.as_str()), ("New artist", "New song"));
+    }
+
+    #[test]
+    fn clearing_search_discards_a_page_waiting_to_be_polled() {
+        let mut panel = new_panel();
+        panel.query = "old query".into();
+        panel.results_query = panel.query.clone();
+        panel.pending_search = true;
+        panel.fetched = SEARCH_RESULTS;
+        panel.existing.insert("aaaaaaaaaaa".into(), "old.gp5".into());
+        let (tx, rx) = crossbeam::channel::bounded(1);
+        panel.searching = Some(Search { rx, append: false });
+        let page = SearchPage { videos: vec![yt("aaaaaaaaaaa", "Late video")], existing: panel.existing.clone() };
+        tx.send(Ok(page)).unwrap();
+
+        panel.clear_search();
+        panel.poll_search();
+        assert!(panel.results.is_empty() && panel.selected.is_none());
+        assert!(panel.searching.is_none() && !panel.pending_search);
+        assert!(panel.results_query.is_empty() && !panel.more_results && panel.existing.is_empty());
+        assert_eq!(panel.fetched, 0);
+    }
+
+    #[test]
+    fn switching_unlinked_local_files_refreshes_the_names_not_the_library_query() {
+        let mut panel = new_panel();
+        panel.ytdlp = Some("/unused/yt-dlp".into());
+        panel.query = "library filter".into();
+        assert!(!panel.prefill(None, None, None, None));
+        panel.source = Source::File;
+        panel.set_audio("First artist - First song.wav".into());
+        panel.set_audio("Second artist - Second song.flac".into());
+        assert_eq!((panel.artist.as_str(), panel.title.as_str()), ("Second artist", "Second song"));
+        panel.title = "Edited title".into();
+        panel.set_audio("Second artist - Second song.flac".into());
+        assert_eq!(panel.title, "Edited title");
+        assert_eq!(panel.query(), "library filter");
     }
 
     fn render(panel: &mut TranscribePanel) {
