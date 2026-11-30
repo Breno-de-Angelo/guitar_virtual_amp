@@ -265,8 +265,9 @@ pub(super) fn shots(dir: &Path, scratch: &Path) {
             h.run_steps(2);
             h.get_by_label(tr("Finish", "Concluir")).click();
             h.run_steps(3);
-            output.render(1);
+            output.render(54_000); // 1.125 s into the 2 s loop: beat 3/4
             h.run_steps(3);
+            h.get_by_label(tr("Bar 1/1 · Beat 3/4", "Compasso 1/1 · Tempo 3/4"));
             h.get_by_label(tr("Layers 2/4", "Camadas 2/4"));
             h.get_by_label(tr("Playing", "Tocando"));
             let export = h.get_by_label(tr("Export WAV", "Exportar WAV")).rect();

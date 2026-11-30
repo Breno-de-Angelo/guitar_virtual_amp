@@ -68,6 +68,81 @@ fn export(ctx: &Context, session: LooperSession, bits: u16) {
         });
 }
 
+/// Source position rather than elapsed wall time: reverse moves left, half
+/// speed advances by half a source frame. A free take has no invented meter.
+fn playback_position(s: &crate::shared::pedals::LooperStatus) -> Option<(f32, String)> {
+    if s.length_samples == 0
+        || s.sample_rate == 0
+        || s.layers == 0
+        || !matches!(s.command, Cmd::Play | Cmd::Overdub)
+    {
+        return None;
+    }
+    let period = 2 * s.length_samples;
+    let phase = s.phase.min(period - 1);
+    let fraction = phase as f64 / period as f64;
+    let text = if s.bars > 0 && s.beats_per_bar > 0 {
+        let beats = s.beats_per_bar;
+        let bars = s.bars;
+        let index = (phase as u64 * u64::from(beats) * u64::from(bars) / period as u64) as u32;
+        let bar = index / beats + 1;
+        let beat = index % beats + 1;
+        trf!(
+            "Bar {bar}/{bars} · Beat {beat}/{beats}",
+            "Compasso {bar}/{bars} · Tempo {beat}/{beats}"
+        )
+    } else {
+        let t = phase as f64 / (2.0 * f64::from(s.sample_rate));
+        let end = s.length_samples as f64 / f64::from(s.sample_rate);
+        format!("{t:.2} / {end:.2} s")
+    };
+    Some((fraction as f32, text))
+}
+
+#[cfg(test)]
+mod playhead_tests {
+    use super::*;
+    use crate::shared::pedals::LooperStatus;
+
+    #[test]
+    fn playhead_labels_follow_the_recorded_meter_or_free_phrase_seconds() {
+        let mut s = LooperStatus {
+            command: Cmd::Play,
+            layers: 1,
+            bars: 2,
+            beats_per_bar: 3,
+            length_samples: 3000,
+            sample_rate: 1000,
+            ..Default::default()
+        };
+        for (phase, label) in [
+            (0, "Bar 1/2 · Beat 1/3"),
+            (999, "Bar 1/2 · Beat 1/3"),
+            (1000, "Bar 1/2 · Beat 2/3"),
+            (3000, "Bar 2/2 · Beat 1/3"),
+            (5999, "Bar 2/2 · Beat 3/3"),
+        ] {
+            s.phase = phase;
+            let (fraction, text) = playback_position(&s).unwrap();
+            assert_eq!(text, label);
+            assert_eq!(fraction, phase as f32 / 6000.0);
+        }
+        s.bars = 0;
+        s.phase = 1500;
+        s.half_speed = true;
+        s.command = Cmd::Overdub;
+        assert_eq!(
+            playback_position(&s).unwrap(),
+            (0.25, "0.75 / 3.00 s".to_owned())
+        );
+        s.command = Cmd::Stop;
+        assert!(playback_position(&s).is_none());
+        s.command = Cmd::Play;
+        s.length_samples = 0;
+        assert!(playback_position(&s).is_none());
+    }
+}
+
 pub(crate) fn ui(ui: &mut Ui, p: &mut LooperParams, color: Color32) -> bool {
     let palette = Palette::of(ui.ctx());
     let status = p
@@ -102,6 +177,20 @@ pub(crate) fn ui(ui: &mut Ui, p: &mut LooperParams, color: Color32) -> bool {
             ));
         }
     });
+    if let Some((fraction, text)) = playback_position(&status) {
+        // Real text remains available to screen readers, independently of color.
+        ui.small(text);
+        ui.add(
+            egui::ProgressBar::new(fraction)
+                .fill(color)
+                .desired_width(ui.available_width())
+                .desired_height(5.0),
+        )
+        .on_hover_text(tr(
+            "Position in the recorded phrase",
+            "Posição na frase gravada",
+        ));
+    }
     if status.command == Cmd::Record && status.target_samples > 0 {
         let fraction = status.length_samples as f32 / status.target_samples as f32;
         ui.add(

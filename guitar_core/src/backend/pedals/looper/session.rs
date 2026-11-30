@@ -83,6 +83,8 @@ pub struct LooperStatus {
     pub layers: usize,
     pub redo_layers: usize,
     pub length_samples: usize,
+    /// Source position of the next frame, in half-frame units (no half-speed drift).
+    pub phase: usize,
     /// First-take auto-play boundary, including the limit for free recording.
     pub target_samples: usize,
     pub sample_rate: u32,
@@ -103,6 +105,7 @@ impl Default for LooperStatus {
             layers: 0,
             redo_layers: 0,
             length_samples: 0,
+            phase: 0,
             target_samples: 0,
             sample_rate: 0,
             bpm: 120.0,
@@ -148,7 +151,8 @@ const _: () = {
 
 // The worker/UI sees only published atomics, never the checked-out Engine.
 // Setters publish O(LOOPER_LAYERS) scalars. In steady-state playback no
-// metadata is even written. While recording only length needs live updates.
+// metadata beyond the playhead (once per rendered block) is written. While
+// recording, length is published as it grows.
 #[derive(Default)]
 struct Published {
     command: AtomicCell<LooperCommand>,
@@ -156,6 +160,7 @@ struct Published {
     layers: AtomicCell<usize>,
     redo: AtomicCell<usize>,
     len: AtomicCell<usize>,
+    phase: AtomicUsize,
     target: AtomicCell<usize>,
     rate: AtomicCell<u32>,
     bpm: AtomicCell<f32>,
@@ -202,6 +207,7 @@ impl Published {
                 layers: self.layers.load(),
                 redo_layers: self.redo.load(),
                 length_samples: self.len.load(),
+                phase: self.phase.load(Ordering::Relaxed),
                 target_samples: self.target.load(),
                 sample_rate: self.rate.load(),
                 bpm: self.bpm.load(),
@@ -241,6 +247,10 @@ impl Storage {
     pub(super) fn finish_edit(&self, view: &View) {
         self.published.store(view);
         self.revision.fetch_add(1, Ordering::Release); // even
+    }
+    pub(super) fn publish_phase(&self, phase: usize) {
+        // Telemetry only: advancing playback must not invalidate WAV exports.
+        self.published.phase.store(phase, Ordering::Relaxed);
     }
     pub(super) fn set_length(&self, len: usize) {
         self.published.len.store(len);

@@ -63,6 +63,54 @@ impl Rig {
 }
 
 #[test]
+fn playhead_reports_exact_phase_through_uneven_blocks_wrap_and_speed_changes() {
+    const LEN: usize = 991;
+    let mut r = Rig::new(1000);
+    let input: Vec<i16> = (0..LEN).map(|i| (i * 17 % 4000) as i16).collect();
+    r.base(&input);
+    let sizes = [1, 7, 31, 127, 256, 53];
+    let mut checks = 0;
+    let mut max_delta = 0;
+    for reverse in [false, true] {
+        for half in [false, true] {
+            for overdub in [false, true] {
+                if overdub && (reverse || half) {
+                    continue;
+                }
+                r.params.reverse = reverse;
+                r.params.half_speed = half;
+                r.restart();
+                if overdub {
+                    r.command(Cmd::Overdub);
+                }
+                let mut elapsed = 0_usize;
+                for &n in sizes.iter().cycle().take(64) {
+                    r.dsp.process_block(&mut [0; 256][..n]);
+                    elapsed += n;
+                    let distance = elapsed * if half { 1 } else { 2 };
+                    let expected = if reverse {
+                        ((2 * (LEN - 1)) as isize - distance as isize)
+                            .rem_euclid((2 * LEN) as isize) as usize
+                    } else {
+                        distance % (2 * LEN)
+                    };
+                    let observed = r.status().phase;
+                    max_delta = max_delta.max(observed.abs_diff(expected));
+                    assert_eq!(
+                        observed, expected,
+                        "half={half}, reverse={reverse}, overdub={overdub}, elapsed={elapsed}"
+                    );
+                    checks += 1;
+                }
+            }
+        }
+    }
+    println!(
+        "Playhead: {checks} block boundaries on a {LEN}-frame loop, maximum error {max_delta} half-frames"
+    );
+}
+
+#[test]
 fn tiny_loops_keep_order_monitor_dry_and_replace_instead_of_appending() {
     let mut r = Rig::new(1000);
     let base = [100, 200, -300, 400];

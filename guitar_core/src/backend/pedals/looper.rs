@@ -364,6 +364,7 @@ impl Engine {
             let result = self.edit(p.edit.1);
             self.view.status.issue = result.err();
         }
+        store.publish_phase(self.phase);
         store.finish_edit(&self.view);
     }
 
@@ -544,7 +545,11 @@ impl Pedal for Looper {
             self.attach();
         }
         match (&mut self.engine, &self.session) {
-            (Some(engine), Some(s)) => engine.sample(input, &s.0),
+            (Some(engine), Some(s)) => {
+                let output = engine.sample(input, &s.0);
+                s.0.publish_phase(engine.phase);
+                output
+            }
             _ => input,
         }
     }
@@ -568,6 +573,8 @@ impl Pedal for Looper {
         for sample in block {
             *sample = engine.sample(*sample, &session.0);
         }
+        // The UI sees the real playhead at each rendered block, not a wall clock.
+        session.0.publish_phase(engine.phase);
     }
 
     fn update_in_place(&mut self, description: &PedalDescription) -> bool {
