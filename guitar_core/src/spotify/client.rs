@@ -235,6 +235,8 @@ struct SessionState {
     /// Each successful refresh publishes a distinct token snapshot, even
     /// if Spotify happens to return the same access token string.
     session: Option<Arc<Session>>,
+    /// A save/remove failure must be visible without printing credentials.
+    storage_notice: Option<String>,
 }
 
 impl SessionState {
@@ -300,7 +302,7 @@ impl SpotifyClient {
                 agent: ureq::Agent::new_with_config(config),
                 client_id,
                 redirect_port,
-                auth: Mutex::new(SessionState { epoch: 0, session: session.map(Arc::new) }),
+                auth: Mutex::new(SessionState { epoch: 0, session: session.map(Arc::new), storage_notice: None }),
                 refresh: Mutex::new(()),
                 cooldown: Mutex::new(Cooldown::default()),
                 session_path,
@@ -308,6 +310,10 @@ impl SpotifyClient {
                 loopback_port: None,
             }),
         }
+    }
+
+    pub fn take_storage_notice(&self) -> Option<String> {
+        self.inner.auth.lock().unwrap().storage_notice.take()
     }
 
     pub fn is_signed_in(&self) -> bool {
@@ -343,7 +349,10 @@ impl SpotifyClient {
             && let Err(e) = std::fs::remove_file(path)
             && e.kind() != std::io::ErrorKind::NotFound
         {
-            log::warn!("could not remove Spotify session: {e}");
+            state.storage_notice = Some(trf!(
+                "Could not delete the saved Spotify session: {e}. Revoke access at spotify.com/account/apps.",
+                "Não foi possível apagar a sessão salva do Spotify: {e}. Revogue o acesso em spotify.com/account/apps."
+            ));
         }
     }
 
@@ -351,7 +360,10 @@ impl SpotifyClient {
         if let Some(path) = &self.inner.session_path
             && let Err(e) = save_session(path, &session)
         {
-            log::warn!("could not save Spotify session: {e}");
+            state.storage_notice = Some(trf!(
+                "Connected, but the Spotify session could not be saved: {e}. You may need to sign in next time.",
+                "Conectado, mas não foi possível salvar a sessão do Spotify: {e}. Pode ser preciso conectar de novo na próxima vez."
+            ));
         }
         state.session = Some(Arc::new(session));
     }
@@ -878,7 +890,7 @@ impl SpotifyClient {
 }
 
 #[cfg(test)]
-mod offline_tests;
+pub(crate) mod offline_tests;
 
 #[cfg(test)]
 mod tests {

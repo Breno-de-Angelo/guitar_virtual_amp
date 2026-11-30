@@ -20,8 +20,8 @@ fn session() -> Session {
     }
 }
 
-struct Mock {
-    client: SpotifyClient,
+pub(crate) struct Mock {
+    pub(crate) client: SpotifyClient,
     listener: TcpListener,
 }
 
@@ -47,12 +47,16 @@ impl Drop for SessionFile {
     }
 }
 
-struct Incoming {
+pub(crate) struct Incoming {
     stream: TcpStream,
     body: String,
 }
 
 impl Incoming {
+    pub(crate) fn rate_limit(mut self, seconds: u64) {
+        write!(self.stream, "HTTP/1.1 429 Mock\r\nRetry-After: {seconds}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+    }
+
     fn reply(mut self, status: u16, body: &str) {
         write!(self.stream, "HTTP/1.1 {status} Mock\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
     }
@@ -63,6 +67,14 @@ impl Incoming {
 }
 
 impl Mock {
+    pub(crate) fn signed_in() -> Self {
+        Self::new(session())
+    }
+
+    pub(crate) fn hold_get(&self, path: &str) -> Incoming {
+        self.expect("GET", path, Some(OLD))
+    }
+
     fn new(session: Session) -> Self {
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         listener.set_nonblocking(true).unwrap();

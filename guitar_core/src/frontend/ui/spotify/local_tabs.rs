@@ -41,7 +41,7 @@ impl SpotifyPanel {
         }
     }
 
-    fn choose_tab(&mut self, track: &Track) {
+    pub(super) fn choose_tab(&mut self, track: &Track) {
         let Some(id) = &track.id else { return };
         let mut lookup = TabLookup {
             track_id: id.clone(),
@@ -102,6 +102,15 @@ impl SpotifyPanel {
         let mut action = None;
         ui.horizontal_wrapped(|ui| {
             if let Some((path, manual)) = found {
+                if self.dismissed_tab {
+                    if ui
+                        .small_button(tr("Show local tab", "Mostrar tab local"))
+                        .clicked()
+                    {
+                        self.dismissed_tab = false;
+                    }
+                    return;
+                }
                 if ui
                     .button(RichText::new(tr("Open local tab", "Abrir tab local")).strong())
                     .on_hover_text(path.display().to_string())
@@ -109,9 +118,22 @@ impl SpotifyPanel {
                 {
                     action = Some(SpotifyAction::OpenTab(path.clone()));
                 }
-                if ui.button(tr("Change…", "Trocar…")).clicked() {
-                    self.choose_tab(track);
-                }
+                ui.menu_button(tr("Tab options", "Opções da tab"), |ui| {
+                    if ui
+                        .button(tr("Change linked tab…", "Trocar tab associada…"))
+                        .clicked()
+                    {
+                        self.choose_tab(track);
+                        ui.close();
+                    }
+                    if ui
+                        .button(tr("Hide for this song", "Ocultar nesta música"))
+                        .clicked()
+                    {
+                        self.dismissed_tab = true;
+                        ui.close();
+                    }
+                });
                 if let Some(name) = path.file_name() {
                     let text = name.to_string_lossy();
                     ui.add(egui::Label::new(RichText::new(&*text).small().weak()).truncate())

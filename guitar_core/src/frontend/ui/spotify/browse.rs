@@ -474,9 +474,7 @@ fn catalog_row(
     buttons: impl FnOnce(&mut Ui),
 ) {
     let meta = |ui: &mut Ui| {
-        if let Some(url) = image {
-            remote_image(ui, url, Vec2::splat(36.0));
-        }
+        cover(ui, image, 36.0);
         ui.vertical(|ui| {
             let title = if title.is_empty() {
                 tr("Untitled", "Sem título")

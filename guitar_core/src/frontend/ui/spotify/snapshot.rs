@@ -8,7 +8,7 @@ use crate::spotify::{
 };
 
 impl SpotifyPanel {
-    pub(crate) fn seed_snapshot(&mut self, scene: &str) {
+    pub(crate) fn seed_snapshot(&mut self, scene: &str, tab_folder: Option<&std::path::Path>) {
         self.forget_account();
         self.client = None;
         self.offline_scene = true;
@@ -60,8 +60,14 @@ impl SpotifyPanel {
             device: Some(laptop.clone()),
             ..Default::default()
         });
-        self.library =
-            LibraryIndex::new(vec![PathBuf::from("Demo/Harbor Lights - Copper Skies.gp5")]);
+        let dir = tab_folder.unwrap_or(std::path::Path::new("Demo"));
+        self.library = LibraryIndex::new(vec![dir.join("Harbor Lights - Copper Skies.gp5")]);
+        if scene == "lookup" {
+            self.choose_tab(&songs[1]);
+        }
+        if scene == "permission" {
+            self.denied_scopes.insert("user-library-read");
+        }
         self.view = Some(View::Liked);
         self.browse.liked = Some(songs);
         self.browse.next_offset = Some(50);

@@ -35,7 +35,7 @@ use std::time::{Duration, Instant};
 use crossbeam::channel::{Receiver, Sender, unbounded};
 use eframe::egui::{self, Color32, RichText, Ui, Vec2};
 
-use crate::frontend::ui::tone3000::remote_image;
+use crate::frontend::ui::tone3000::{clear_remote_images, remote_image_in};
 use crate::frontend::ui::transcribe::repository_dir;
 use crate::frontend::ui::transcribe_batch::BatchItem;
 use crate::shared::i18n::tr;
@@ -48,6 +48,26 @@ use crate::transcribe::youtube;
 use crate::trf;
 
 const SPOTIFY_GREEN: Color32 = Color32::from_rgb(30, 215, 96);
+const ART_CACHE: &str = "spotify_session_art";
+
+fn remote_image(ui: &mut Ui, url: &str, size: Vec2) {
+    remote_image_in(ui, url, size, ART_CACHE);
+}
+
+/// Keep the metadata aligned even when Spotify has no artwork. A plain
+/// record symbol is a placeholder, not invented album art.
+fn cover(ui: &mut Ui, image: Option<&str>, side: f32) {
+    if let Some(url) = image {
+        remote_image(ui, url, Vec2::splat(side));
+    } else {
+        let p = Palette::of(ui.ctx());
+        let (rect, _) = ui.allocate_exact_size(Vec2::splat(side), egui::Sense::hover());
+        let paint = ui.painter();
+        paint.rect_filled(rect, 3.0, p.control);
+        paint.circle_stroke(rect.center(), side * 0.33, egui::Stroke::new(1.5, p.text_dim));
+        paint.circle_filled(rect.center(), side * 0.08, p.text_dim);
+    }
+}
 /// Playback state refresh while the page is open.
 const PLAYBACK_POLL: Duration = Duration::from_secs(5);
 /// Shorter refresh right after a play/pause/skip command.
@@ -184,8 +204,13 @@ fn link(ui: &mut Ui, text: impl Into<egui::WidgetText>, url: &str) {
     }
 }
 
+fn spotify_ink(ui: &Ui) -> Color32 {
+    // The bright green wordmark needs a dark background; use monochrome on light.
+    if ui.visuals().dark_mode { SPOTIFY_GREEN } else { ui.visuals().strong_text_color() }
+}
+
 fn spotify_mark(ui: &mut Ui) {
-    ui.label(RichText::new("Spotify").strong().color(SPOTIFY_GREEN));
+    ui.label(RichText::new("Spotify").strong().color(spotify_ink(ui)));
 }
 
 fn format_ms(ms: u64) -> String {
@@ -244,6 +269,9 @@ pub struct SpotifyPanel {
     message: Option<(String, bool)>,
     browse: Browse,
     tab_lookup: Option<TabLookup>,
+    /// Hide the offer for this song only. Repeated polls aren't new suggestions.
+    dismissed_tab: bool,
+    clear_artwork: bool,
     denied_scopes: HashSet<&'static str>,
     /// An explicitly seeded renderer has no client, session or network workers.
     offline_scene: bool,
@@ -292,6 +320,8 @@ impl SpotifyPanel {
             message: None,
             browse: Browse::default(),
             tab_lookup: None,
+            dismissed_tab: false,
+            clear_artwork: false,
             denied_scopes: HashSet::new(),
             offline_scene: false,
             started: false,
@@ -321,8 +351,9 @@ impl SpotifyPanel {
             self.forget_account();
             self.set_message(tr("Spotify session expired: connect again.", "Sessão do Spotify expirada: conecte de novo."), true);
         } else if let SpotifyError::RateLimited { .. } = error {
-            // The shared client provides the live countdown for every view.
-            self.message = None;
+            // The countdown comes from the shared client. Keep a retry hint
+            // even when the page was hidden until after the cooldown expired.
+            self.set_message(tr("Spotify limited this request. Retry when the wait ends.", "O Spotify limitou este pedido. Tente de novo após a espera."), true);
         } else if error != SpotifyError::Cancelled {
             self.set_message(error.to_string(), true);
         }
@@ -365,6 +396,8 @@ impl SpotifyPanel {
         self.filter.clear();
         self.browse = Browse::default();
         self.tab_lookup = None;
+        self.dismissed_tab = false;
+        self.clear_artwork = true;
         self.denied_scopes.clear();
         self.match_cache.clear();
         if let Some((_, cancel)) = self.signing_in.take() {
@@ -651,9 +684,10 @@ impl SpotifyPanel {
                             let before = playing(&self.playback);
                             self.playback = state.map(|s| *s);
                             self.playback_at = Some(Instant::now());
-                            // The queue moves on with each song.
-                            if self.view == Some(View::Queue) && playing(&self.playback) != before {
-                                self.reload_view(View::Queue);
+                            if playing(&self.playback) != before {
+                                self.dismissed_tab = false;
+                                // The queue moves on with each song, not with each poll.
+                                if self.view == Some(View::Queue) { self.reload_view(View::Queue); }
                             }
                         }
                         Err(e) => self.handle_error(e),
@@ -699,12 +733,16 @@ impl SpotifyPanel {
 
     pub fn ui(&mut self, ui: &mut Ui, settings: &mut AppSettings) -> Option<SpotifyAction> {
         self.process_jobs();
+        if let Some(warning) = self.client.as_ref().and_then(SpotifyClient::take_storage_notice) {
+            self.set_message(warning, true);
+        }
         let viewport_height = ui.available_height();
         let action = egui::ScrollArea::vertical().id_salt("spotify_page").auto_shrink([false, false]).show(ui, |ui| {
             ui.set_width(ui.available_width());
             self.page_contents(ui, settings, viewport_height)
         }).inner;
         self.tab_lookup_window(ui.ctx(), settings);
+        if std::mem::take(&mut self.clear_artwork) { clear_remote_images(ui.ctx(), ART_CACHE); }
         action
     }
 
@@ -715,7 +753,11 @@ impl SpotifyPanel {
             ui.weak(tr("Control Spotify Connect and find your local tabs.", "Controle o Spotify Connect e encontre suas tabs locais."));
         });
         if let Some((text, is_error)) = &self.message {
-            ui.colored_label(if *is_error { ui.visuals().error_fg_color } else { ui.visuals().weak_text_color() }, text);
+            let dismiss = ui.horizontal_wrapped(|ui| {
+                ui.colored_label(if *is_error { ui.visuals().error_fg_color } else { ui.visuals().weak_text_color() }, text);
+                ui.small_button(tr("Dismiss", "Fechar")).clicked()
+            }).inner;
+            if dismiss { self.message = None; }
         }
         if let Some(secs) = self.cooldown() {
             ui.colored_label(ui.visuals().warn_fg_color, trf!("Spotify rate limit: requests paused for {secs} s.", "Limite do Spotify: pedidos pausados por {secs} s."));
@@ -775,9 +817,10 @@ impl SpotifyPanel {
                     .small()
                     .weak(),
             );
+            let ink = spotify_ink(ui);
             link(
                 ui,
-                RichText::new("Spotify").small().color(SPOTIFY_GREEN),
+                RichText::new("Spotify").small().color(ink),
                 "https://www.spotify.com",
             );
         });
@@ -940,9 +983,7 @@ impl SpotifyPanel {
             };
             ui.label(RichText::new(status).small().strong());
             ui.horizontal(|ui| {
-                if let Some(url) = pick_image(&track.album.images, 64) {
-                    remote_image(ui, url, Vec2::splat(52.0));
-                }
+                cover(ui, pick_image(&track.album.images, 64), 52.0);
                 ui.vertical(|ui| {
                     ui.add(egui::Label::new(RichText::new(&track.name).heading()).truncate()).on_hover_text(&track.name);
                     let artist = track.artists_label();
@@ -1284,7 +1325,7 @@ impl SpotifyPanel {
                         let is_playing = playing_id.is_some() && playing_id == track.id;
                         let title = RichText::new(&track.name);
                         let title = if is_playing {
-                            title.strong().color(SPOTIFY_GREEN)
+                            title.strong().color(spotify_ink(ui))
                         } else {
                             title.strong()
                         };

@@ -2,7 +2,7 @@ use super::*;
 
 fn scene(name: &str) -> SpotifyPanel {
     let mut panel = SpotifyPanel::with_client(None);
-    panel.seed_snapshot(name);
+    panel.seed_snapshot(name, None);
     panel
 }
 
@@ -152,6 +152,15 @@ fn changing_song_offers_a_different_tab_but_only_a_click_opens_it() {
     let first = h.draw(&mut p, &mut settings, vec![]);
     assert!(first.action.is_none());
     assert!(first.label("Harbor Lights - Copper Skies.gp5").is_some());
+    p.dismissed_tab = true;
+    p.tx.send(Job::Playback(Ok(p.playback.clone().map(Box::new))))
+        .unwrap();
+    let repeat = h.draw(&mut p, &mut settings, vec![]);
+    assert!(repeat.action.is_none() && repeat.label("Show local tab").is_some());
+    assert!(
+        repeat.label("Open local tab").is_none(),
+        "a poll must not re-offer a dismissed song"
+    );
     p.tx.send(Job::Playback(Ok(Some(Box::new(PlaybackState {
         item: Some(track("other")),
         ..Default::default()
@@ -265,6 +274,59 @@ fn artist_results_drill_down_to_an_explicit_track_query_with_local_lookup() {
             .iter()
             .any(|(s, _)| s.contains("Transcribe") || s.contains("YouTube"))
     );
+}
+
+#[test]
+fn a_held_http_response_leaves_frames_interactive_then_shows_the_429_wait() {
+    let mock = crate::spotify::client::offline_tests::Mock::signed_in();
+    let mut p = scene("search");
+    p.client = Some(mock.client.clone());
+    p.browse.kind = SearchKind::Tracks;
+    p.browse.query = "fixture".into();
+    p.submit_search();
+    let held = mock.hold_get("/v1/search?q=fixture&type=track&limit=10");
+    let h = Frame::new();
+    let mut settings = AppSettings::default();
+    // If a frame waits on the HTTP worker, the mock times out before a
+    // response can be released and the assertions below fail.
+    for _ in 0..5 {
+        let frame = h.draw(&mut p, &mut settings, vec![]);
+        assert!(frame.label("Search Spotify").is_some() && p.browse.busy);
+    }
+    held.rate_limit(60);
+    let until = Instant::now() + Duration::from_secs(5);
+    while p.browse.busy && Instant::now() < until {
+        p.process_jobs();
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(!p.browse.busy);
+    let frame = h.draw(&mut p, &mut settings, vec![]);
+    assert!(
+        frame
+            .labels
+            .iter()
+            .any(|(s, _)| s.contains("Spotify rate limit: requests paused for"))
+    );
+    p.request_playback(Duration::ZERO);
+    p.poll_playback_if_due();
+    assert!(!p.polling, "no automatic poll workers during Retry-After");
+}
+
+#[test]
+fn an_expired_session_drops_results_and_shows_a_real_sign_in_action() {
+    let mut p = scene("liked");
+    p.offline_scene = false;
+    p.client = Some(SpotifyClient::with_session("fixture".into(), 0, None, None));
+    p.tx.send(Job::Command(Err(SpotifyError::NotSignedIn)))
+        .unwrap();
+    let frame = Frame::new().draw(&mut p, &mut AppSettings::default(), vec![]);
+    assert!(
+        frame
+            .label("Spotify session expired: connect again.")
+            .is_some()
+    );
+    assert!(frame.label("Connect to Spotify").is_some());
+    assert!(p.browse.liked.is_none() && p.playback.is_none());
 }
 
 #[test]

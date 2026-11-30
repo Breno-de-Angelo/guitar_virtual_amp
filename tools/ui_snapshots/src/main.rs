@@ -101,6 +101,55 @@ fn page_shot_with(shot: &Shot, dir: &Path, mut settings: AppSettings, ppp: f32, 
     save(&mut harness, dir, shot.name);
 }
 
+/// Render populated, local-only Spotify views and exercise one real tab handoff.
+fn spotify_extras_shots(dir: &Path, scratch: &Path) {
+    let tabs = scratch.join("tabs");
+    std::fs::create_dir_all(&tabs).expect("fixture tab folder");
+    let tab = demo_tab_named(&tabs, "Copper Skies", "Harbor Lights");
+    for scene in ["liked", "search", "devices", "lookup", "permission"] {
+        for (theme, theme_name) in [(ThemePref::Dark, "dark"), (ThemePref::Light, "light")] {
+            for (size, size_name) in [(WIDE, "wide"), (PHONE, "phone")] {
+                let name = format!("spotify_extras_{scene}_{theme_name}_{size_name}");
+                let mut settings = AppSettings::default();
+                settings.ui.theme = theme;
+                settings.tab_library_dir = Some(tabs.clone());
+                // Don't open the Spotify page until its fixture is in place.
+                let (mut harness, _tx) = harness_with(settings, size, None, 1.0, true);
+                harness.state_mut().show_spotify_snapshot(scene);
+                harness.run_steps(3);
+
+                let viewport = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
+                let title = match scene {
+                    "liked" => tr("Load more", "Carregar mais"),
+                    "search" => tr("Find tracks", "Ver músicas"),
+                    "devices" => "Studio Monitor",
+                    "lookup" => tr("Filter local filenames", "Filtrar nomes de arquivos locais"),
+                    _ => tr("Connect to Spotify again", "Conectar de novo com o Spotify"),
+                };
+                assert!(
+                    harness.query_all_by_label_contains(title).any(|node| viewport.contains(node.rect().center())),
+                    "{name}: expected {title:?} in the viewport",
+                );
+                save(&mut harness, dir, &name);
+                if scene == "lookup" && size == WIDE && theme == ThemePref::Dark {
+                    // Persist a manual link in scratch, then explicitly open the playing
+                    // song's own valid GP5. The scene never opens the Tabs page by itself.
+                    harness.get_by_role_and_label(egui::accesskit::Role::Button, "Harbor Lights - Copper Skies.gp5").click();
+                    harness.run_steps(3);
+                    assert_eq!(guitar_core::shared::settings::load_settings().spotify_tab_links.get("demo2"), Some(&tab));
+                    harness.get_by_label(tr("Open local tab", "Abrir tab local")).click();
+                    for _ in 0..100 {
+                        harness.step();
+                        if harness.query_by_label("◀ Tabs").is_some() { break; }
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                    assert!(harness.query_by_label("◀ Tabs").is_some(), "the original GP5 should be open");
+                }
+            }
+        }
+    }
+}
+
 /// Opens the add-pedal menu, adds a Phaser, drags its Rate knob and opens
 /// the shortcuts window.
 fn interaction_shots(dir: &Path) {
@@ -317,6 +366,10 @@ fn library_shots(dir: &Path, scratch: &Path, filter: &str) {
 /// A short original tune (A minor, 8 bars of eighths) with a rhythm part,
 /// written as a GP5 file, so the website shows a tab nobody else owns.
 fn demo_tab(dir: &Path) -> PathBuf {
+    demo_tab_named(dir, "Pilot Light", "Guitar Virtual Amp")
+}
+
+fn demo_tab_named(dir: &Path, title: &str, artist: &str) -> PathBuf {
     use guitar_core::shared::tab::model::{Bend, MasterBar, Score, ScoreTrack, TICKS_PER_QUARTER, TabBeat, TabNote, TrackBar};
     const GUITAR: [u8; 6] = [64, 59, 55, 50, 45, 40];
     let eighth = TICKS_PER_QUARTER / 2;
@@ -401,8 +454,8 @@ fn demo_tab(dir: &Path) -> PathBuf {
         .collect();
     let track = |name: &str, program, bars| ScoreTrack { name: name.into(), tuning: GUITAR.to_vec(), program, volume: 100, bars, ..ScoreTrack::default() };
     let score = Score {
-        title: "Pilot Light".into(),
-        artist: "Guitar Virtual Amp".into(),
+        title: title.into(),
+        artist: artist.into(),
         initial_tempo: 96.0,
         bars: (0..8)
             .map(|i| MasterBar { numerator: 4, denominator: 4, tempo_changes: if i == 0 { vec![(0, 96.0)] } else { Vec::new() }, ..MasterBar::default() })
@@ -410,7 +463,7 @@ fn demo_tab(dir: &Path) -> PathBuf {
         tracks: vec![track("Lead guitar", 29, lead_bars), track("Rhythm guitar", 27, rhythm_bars)],
         ..Score::default()
     };
-    let path = dir.join("Guitar Virtual Amp - Pilot Light.gp5");
+    let path = dir.join(format!("{artist} - {title}.gp5"));
     std::fs::write(&path, guitar_core::shared::tab::export::score_to_gp5(&score).expect("gp5")).expect("write tab");
     path
 }
@@ -483,6 +536,11 @@ fn main() {
         std::env::set_var("XDG_DATA_HOME", scratch.join("data"));
     }
 
+    if filter == "spotify_extras" {
+        spotify_extras_shots(&dir, &scratch);
+        let _ = std::fs::remove_dir_all(&scratch);
+        return;
+    }
     if filter == "site" {
         site_shots(&dir, &scratch);
         let _ = std::fs::remove_dir_all(&scratch);
