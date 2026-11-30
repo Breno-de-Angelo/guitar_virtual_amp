@@ -9,13 +9,50 @@ audio. It uses `egui_kittest` with wgpu, so it needs a GPU driver (Vulkan or GL)
 
 ```bash
 cd tools/ui_snapshots
-cargo run                                # all shots into snapshots/
+cargo run                                # ordinary app shots into snapshots/
 cargo run -- /tmp/shots tuner            # only shots whose name contains "tuner"
 GVA_SNAPSHOT_TAB=/path/song.gp5 cargo run -- snapshots tabs_loaded   # tab, notation and both views
 GVA_SNAPSHOT_LANG=pt cargo run -- /tmp/shots_pt          # in Portuguese (default English)
 cargo run -- /tmp/site_en site            # the download page's screenshots (see docs/releasing.md)
 GVA_SNAPSHOT_YOUTUBE="metallica one" GVA_YTDLP=/path/to/yt-dlp cargo run -- snapshots transcribe_youtube  # network
 ```
+
+## Setup wizard (opt-in)
+
+From `tools/ui_snapshots`, render the 24 shots per language to the same directory. The names
+include the language, so the two runs produce 48 distinct PNGs:
+
+```bash
+out=/tmp/gva-onboarding-shots
+export CARGO_TARGET_DIR=/tmp/gva-ui-snapshots-target
+GVA_SNAPSHOT_LANG=en cargo run --release --locked -- "$out" onboarding &&
+GVA_SNAPSHOT_LANG=pt cargo run --release --locked -- "$out" onboarding
+```
+
+Each run covers devices, buffer, latency, starter tone and finish, plus a separate devices
+view with no audio. Each view is captured in dark and light at 390x844 and 1280x820, at one
+pixel per point. `onboarding_<substring>` filters the portion of the PNG name after
+`onboarding_` (without `.png`) *before* creating any app. For example:
+
+```bash
+# Only the four no-audio shots in English
+GVA_SNAPSHOT_LANG=en cargo run --release --locked -- "$out" onboarding_no_audio
+# Exactly one Portuguese phone shot
+GVA_SNAPSHOT_LANG=pt cargo run --release --locked -- "$out" onboarding_03_latency_pt_light_390x844
+```
+
+Only `GVA_SNAPSHOT_LANG=pt` selects Portuguese; English is the default. To test a real, disconnected first launch rather than a staged snapshot, run `cargo run --release --locked -- "$out" onboarding_walkthrough`. It clicks through Later, restart, F1 resume, offline tone selection, finish to Tuner and reopening in Settings; it also checks the saved settings in the scratch config directory. Run it in both languages. No tab, SoundFont,
+YouTube search, or audio hardware is needed. An unmatched wizard filter exits nonzero.
+The default run, `site`, and ordinary page filters do not include wizard shots.
+
+The renderer sets `AppSettings::onboarding_done = true` for all existing captures. Each wizard
+shot instead starts a fresh `AudioApp` with `onboarding_done = false` and calls the single core
+hook `pub fn show_onboarding_snapshot(&mut self, step: u8, no_audio: bool)` before the first
+frame. `step` is one-based (1 devices, 2 buffer, 3 latency, 4 starter tone, 5 finish). With
+`false`, the hook selects that step of the real wizard with a fixed, host-independent preview.
+It must not open devices, start measurements or advance on a timer. With `true` (step 1 only), keep the actual
+`AudioSetup::without_audio` stopped state, startup error and Retry UI. Show no enumerated
+device names in that case; do not replace the error, feed a signal or simulate success.
 
 On Linux the build needs the ALSA headers, like the app.
 

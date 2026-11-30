@@ -39,13 +39,7 @@ impl AudioApp {
         self.onboarding
             .tick(&mut self.devices, &self.pedal_chain, &mut self.settings);
         if self.onboarding.open {
-            let rate = self
-                .devices
-                .output_telemetry()
-                .map_or(crate::shared::config::GLOBAL_CONFIG.sample_rate as u32, |s| {
-                    s.sample_rate
-                });
-            self.onboarding.feed_input(fresh, rate);
+            self.onboarding.feed_input(fresh, self.devices.output_rate());
         }
         if self.controls.probe_monitor() {
             if !self.devices.audio_running() || (self.latency_probe.running() && self.user_muted) {

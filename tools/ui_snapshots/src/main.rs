@@ -5,11 +5,14 @@
 //! it. `GVA_SNAPSHOT_TAB=<file.gp5>` adds a Tabs page shot with that tab
 //! open and the Loop and Practice toggles clicked. `GVA_SNAPSHOT_LANG=pt`
 //! renders in Portuguese (default English). The `site` filter renders
-//! the download page's screenshots instead (`site_shots`).
+//! the download page's screenshots instead (`site_shots`). `onboarding` or
+//! `onboarding_<substring>` opts into the setup wizard matrix instead.
 //!
 //! The app runs without audio devices (`AudioSetup::without_audio`), and
 //! `XDG_CONFIG_HOME`/`XDG_DATA_HOME` point at a scratch folder so it never
 //! reads or writes your real settings and presets.
+
+mod onboarding;
 
 use std::path::{Path, PathBuf};
 
@@ -43,7 +46,9 @@ fn language() -> LanguagePref {
     }
 }
 
-fn harness(settings: AppSettings, size: egui::Vec2, page: Option<Page>) -> (egui_kittest::Harness<'static, AudioApp>, crossbeam::channel::Sender<i16>) {
+type HarnessAndInput = (egui_kittest::Harness<'static, AudioApp>, crossbeam::channel::Sender<i16>);
+
+fn harness(settings: AppSettings, size: egui::Vec2, page: Option<Page>) -> HarnessAndInput {
     harness_with(settings, size, page, 1.0, false)
 }
 
@@ -55,18 +60,33 @@ fn harness_with(
     page: Option<Page>,
     ppp: f32,
     clean: bool,
-) -> (egui_kittest::Harness<'static, AudioApp>, crossbeam::channel::Sender<i16>) {
-    settings.ui.language = language();
-    let (audio_tx, audio_rx) = crossbeam::channel::bounded(VISUALIZER_CHANNEL_SAMPLES);
-    let tx = audio_tx.clone();
-    let harness = egui_kittest::Harness::builder().with_size(size).with_pixels_per_point(ppp).build_eframe(move |_cc| {
-        let mut app = AudioApp::new(audio_rx, AudioSetup::without_audio(audio_tx), settings);
+) -> HarnessAndInput {
+    // Every non-wizard capture, including site and interaction shots, is a
+    // returning user's session. Do this before AudioApp decides its first view.
+    settings.onboarding_done = true;
+    offline_harness(settings, size, ppp, move |app| {
         if clean {
             app.clear_device_error();
         }
         if let Some(page) = page {
             app.set_page(page);
         }
+    })
+}
+
+/// Configure a fresh app before build_eframe draws its first frame.
+fn offline_harness(
+    mut settings: AppSettings,
+    size: egui::Vec2,
+    ppp: f32,
+    configure: impl FnOnce(&mut AudioApp),
+) -> HarnessAndInput {
+    settings.ui.language = language();
+    let (audio_tx, audio_rx) = crossbeam::channel::bounded(VISUALIZER_CHANNEL_SAMPLES);
+    let tx = audio_tx.clone();
+    let harness = egui_kittest::Harness::builder().with_size(size).with_pixels_per_point(ppp).build_eframe(move |_cc| {
+        let mut app = AudioApp::new(audio_rx, AudioSetup::without_audio(audio_tx), settings);
+        configure(&mut app);
         app
     });
     (harness, tx)
@@ -471,7 +491,7 @@ fn site_shots(dir: &Path, scratch: &Path) {
     }
 }
 
-fn main() {
+fn main() -> Result<(), String> {
     let mut args = std::env::args().skip(1);
     let dir = PathBuf::from(args.next().unwrap_or_else(|| "snapshots".into()));
     let filter = args.next().unwrap_or_default();
@@ -483,10 +503,18 @@ fn main() {
         std::env::set_var("XDG_DATA_HOME", scratch.join("data"));
     }
 
+    let result = render(&dir, &scratch, &filter);
+    let _ = std::fs::remove_dir_all(&scratch);
+    result
+}
+
+fn render(dir: &Path, scratch: &Path, filter: &str) -> Result<(), String> {
+    if let Some(needle) = onboarding::selection(filter) {
+        return onboarding::render(dir, needle);
+    }
     if filter == "site" {
-        site_shots(&dir, &scratch);
-        let _ = std::fs::remove_dir_all(&scratch);
-        return;
+        site_shots(dir, scratch);
+        return Ok(());
     }
     let shots = [
         Shot { name: "pedals_dark", size: WIDE, page: Page::Pedalboard, theme: ThemePref::Dark, preset: "Metal High Gain", tone_hz: None },
@@ -505,17 +533,17 @@ fn main() {
         Shot { name: "settings_phone", size: PHONE, page: Page::Settings, theme: ThemePref::Dark, preset: "", tone_hz: None },
         Shot { name: "analyzer_phone", size: PHONE, page: Page::Analyzer, theme: ThemePref::Dark, preset: "", tone_hz: Some(220.0) },
     ];
-    for shot in shots.iter().filter(|s| s.name.contains(&filter)) {
-        page_shot(shot, &dir);
+    for shot in shots.iter().filter(|s| s.name.contains(filter)) {
+        page_shot(shot, dir);
     }
-    if "add_menu knob_drag shortcuts".contains(&filter) || filter.is_empty() {
-        interaction_shots(&dir);
+    if "add_menu knob_drag shortcuts".contains(filter) || filter.is_empty() {
+        interaction_shots(dir);
     }
-    if "transcribe_calibration_open_recording".contains(&filter) || filter.is_empty() {
-        calibration_shots(&dir);
+    if "transcribe_calibration_open_recording".contains(filter) || filter.is_empty() {
+        calibration_shots(dir);
     }
-    if "tabs_library_phone tabs_search presets_library".contains(&filter) || filter.is_empty() {
-        library_shots(&dir, &scratch, &filter);
+    if "tabs_library_phone tabs_search presets_library".contains(filter) || filter.is_empty() {
+        library_shots(dir, scratch, filter);
     }
     if let Ok(tab) = std::env::var("GVA_SNAPSHOT_TAB") {
         for (name, size, view) in [
@@ -525,15 +553,15 @@ fn main() {
             ("tabs_loaded_both", WIDE, StaffView::Both),
             ("tabs_loaded_both_phone", PHONE, StaffView::Both),
         ] {
-            if name.contains(&filter) {
-                tab_shot(&dir, PathBuf::from(&tab), name, size, view);
+            if name.contains(filter) {
+                tab_shot(dir, PathBuf::from(&tab), name, size, view);
             }
         }
     }
     if let Ok(query) = std::env::var("GVA_SNAPSHOT_YOUTUBE")
-        && "transcribe_youtube_preview".contains(&filter)
+        && "transcribe_youtube_preview".contains(filter)
     {
-        youtube_shot(&dir, &query);
+        youtube_shot(dir, &query);
     }
-    let _ = std::fs::remove_dir_all(&scratch);
+    Ok(())
 }
