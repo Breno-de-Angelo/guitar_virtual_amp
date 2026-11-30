@@ -193,7 +193,7 @@ fn keep_part(stage: NamedTempFile, reason: String) -> String {
 const WAV_FRAME_LIMIT: u64 = (u32::MAX as u64 - 36) / 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum End { Stopped, Disconnected, Stalled, SizeLimit }
+enum End { Stopped, DeviceFailed, Disconnected, Stalled, SizeLimit }
 
 struct Written {
     frames: u64,
@@ -245,31 +245,38 @@ fn write_take<W: Write + Seek>(
     Ok(Written { frames, end })
 }
 
-fn incomplete_message(lang: Language, end: End, dropped: u64, recovered: Option<&Path>) -> String {
-    let (reason, lost, kept, empty) = match lang {
+fn incomplete_reason(lang: Language, end: End, dropped: u64) -> String {
+    let (reason, lost) = match lang {
         Language::English => (
             match end {
+                End::DeviceFailed => "Recording interrupted by an audio device failure.",
                 End::Disconnected => "Recording input disconnected.",
                 End::Stalled => "Audio stopped reaching the recorder. Check the output device.",
                 End::SizeLimit => "WAV size limit reached.",
                 End::Stopped => "Incomplete take.",
             },
-            "Dropped samples", "Available audio", "No audio was saved.",
+            "Dropped samples",
         ),
         Language::Portuguese => (
             match end {
+                End::DeviceFailed => "Gravação interrompida por falha no dispositivo de áudio.",
                 End::Disconnected => "A entrada da gravação foi desconectada.",
                 End::Stalled => "O áudio parou de chegar ao gravador. Confira o dispositivo de saída.",
                 End::SizeLimit => "A gravação atingiu o limite de tamanho do WAV.",
                 End::Stopped => "Gravação incompleta.",
             },
-            "Amostras perdidas", "Áudio disponível", "Nenhum áudio foi salvo.",
+            "Amostras perdidas",
         ),
     };
-    let mut msg = reason.to_owned();
-    if dropped != 0 {
-        msg.push_str(&format!(" {lost}: {dropped}."));
-    }
+    if dropped == 0 { reason.to_owned() } else { format!("{reason} {lost}: {dropped}.") }
+}
+
+fn incomplete_message(lang: Language, end: End, dropped: u64, recovered: Option<&Path>) -> String {
+    let msg = incomplete_reason(lang, end, dropped);
+    let (kept, empty) = match lang {
+        Language::English => ("Available audio", "No audio was saved."),
+        Language::Portuguese => ("Áudio disponível", "Nenhum áudio foi salvo."),
+    };
     match recovered {
         Some(path) => format!("{msg} {kept}: {}", path.display()),
         None => format!("{msg} {empty}"),
@@ -286,7 +293,22 @@ struct ActiveRecording {
 }
 
 impl ActiveRecording {
-    fn finish(self, dropped: u64) -> Result<PathBuf, String> {
+    fn finish(self, requested: End, dropped: u64) -> Result<PathBuf, String> {
+        let force_partial = requested != End::Stopped || dropped != 0;
+        let detail = match self.finalize(force_partial) {
+            Ok((End::Stopped, Some(path))) if !force_partial => return Ok(path),
+            Ok((end, path)) if end == End::Stopped || requested == End::Stopped => {
+                let reason = if end == End::Stopped { requested } else { end };
+                return Err(incomplete_message(language(), reason, dropped, path.as_deref()));
+            }
+            Ok((end, path)) => incomplete_message(language(), end, 0, path.as_deref()),
+            Err(error) => error,
+        };
+        // A device failure or overrun must not hide an independent writer error (or vice versa).
+        Err(if force_partial { format!("{} {detail}", incomplete_reason(language(), requested, dropped)) } else { detail })
+    }
+
+    fn finalize(self, force_partial: bool) -> Result<(End, Option<PathBuf>), String> {
         self.stop.store(true, Ordering::Release);
         let written = match self.worker.join() {
             Ok(Ok(written)) => written,
@@ -294,18 +316,13 @@ impl ActiveRecording {
             Err(_) => return Err(keep_part(self.stage, tr("The recording thread crashed", "A thread de gravação travou").into())),
         };
         if written.frames == 0 {
-            return Err(incomplete_message(language(), written.end, dropped, None));
+            return Ok((written.end, None));
         }
         if let Err(e) = self.stage.as_file().sync_all() {
             return Err(keep_part(self.stage, trf!("Can't finish saving recording: {e}", "Não foi possível concluir a gravação: {e}")));
         }
-        let incomplete = written.end != End::Stopped || dropped != 0;
-        let path = publish_take(self.stage, &self.path, incomplete)?;
-        if incomplete {
-            Err(incomplete_message(language(), written.end, dropped, Some(&path)))
-        } else {
-            Ok(path)
-        }
+        let path = publish_take(self.stage, &self.path, force_partial || written.end != End::Stopped)?;
+        Ok((written.end, Some(path)))
     }
 }
 
@@ -385,6 +402,15 @@ impl Recorder {
 
     /// Stops the current recording. Only a complete, published take is `Ok`.
     pub fn stop(&mut self) -> Option<Result<PathBuf, String>> {
+        self.stop_with_reason(End::Stopped)
+    }
+
+    /// Ends this take after the UI receives a terminal device failure, even if callbacks still send silence.
+    pub(crate) fn interrupt_device(&mut self) -> Option<Result<PathBuf, String>> {
+        self.stop_with_reason(End::DeviceFailed)
+    }
+
+    fn stop_with_reason(&mut self, reason: End) -> Option<Result<PathBuf, String>> {
         let active = self.active.take()?;
         self.controls.set_record_source(None);
         // Only the stopping thread waits. The worker keeps draining and no
@@ -393,7 +419,7 @@ impl Recorder {
             std::thread::sleep(Duration::from_millis(1));
         }
         let dropped = self.controls.record_dropped.swap(0, Ordering::Relaxed);
-        Some(active.finish(dropped))
+        Some(active.finish(reason, dropped))
     }
 }
 
@@ -547,6 +573,65 @@ mod tests {
     }
 
     #[test]
+    fn device_interrupt_finalizes_pcm_while_the_output_keeps_sending_silence() {
+        let dir = tempfile::tempdir().unwrap();
+        let controls = Arc::new(AudioControls::default());
+        let (tx, rx) = record_channel();
+        let mut recorder = Recorder::new(rx, controls.clone());
+        let path = recorder.start(dir.path(), RecordSource::Guitar, 8000).unwrap();
+        RecordTap::begin(&controls, &tx).unwrap().send(1.0);
+
+        // The input failed, but the live output callback still supplies zero-filled blocks.
+        let (silent, ready) = bounded(1);
+        let (error, zeros) = std::thread::scope(|scope| {
+            let output = scope.spawn(|| {
+                let mut zeros = 0;
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while let Some(mut tap) = RecordTap::begin(&controls, &tx) {
+                    tap.send(0.0);
+                    drop(tap);
+                    zeros += 1;
+                    if zeros == 1 { silent.send(()).unwrap(); }
+                    assert!(Instant::now() < deadline, "device interrupt never closed the tap");
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                zeros
+            });
+            ready.recv_timeout(Duration::from_secs(5)).unwrap();
+            let error = recorder.interrupt_device().unwrap().unwrap_err();
+            (error, output.join().unwrap())
+        });
+        let partial = path.with_extension("wav.partial");
+        assert!(error.contains("audio device failure") || error.contains("falha no dispositivo de áudio"), "{error}");
+        assert!(error.contains(partial.to_str().unwrap()), "{error}");
+        let mut expected = vec![0; 1 + zeros];
+        expected[0] = i16::MAX;
+        assert_eq!(pcm(&partial), expected);
+        assert!(!path.exists() && list_recordings(dir.path()).is_empty());
+        assert!(recorder.stop().is_none());
+
+        recorder.start(dir.path(), RecordSource::Mix, 8000).unwrap();
+        RecordTap::begin(&controls, &tx).unwrap().send(-1.0);
+        assert_eq!(pcm(&recorder.stop().unwrap().unwrap()), [-i16::MAX]);
+    }
+
+    #[test]
+    fn interrupting_an_empty_take_leaves_no_file_or_armed_tap() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_tx, rx) = record_channel();
+        let mut recorder = Recorder::new(rx, Arc::default());
+        assert!(recorder.interrupt_device().is_none());
+        recorder.start(dir.path(), RecordSource::Guitar, 8000).unwrap();
+        let error = recorder.interrupt_device().unwrap().unwrap_err();
+        assert!([Language::English, Language::Portuguese].into_iter().any(|lang| {
+            error == incomplete_message(lang, End::DeviceFailed, 0, None)
+        }), "{error}");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+        assert_eq!(recorder.controls.record_source(), None);
+        assert!(recorder.interrupt_device().is_none());
+    }
+
+    #[test]
     fn stop_includes_the_tail_of_an_admitted_callback() {
         let dir = tempfile::tempdir().unwrap();
         let controls = Arc::new(AudioControls::default());
@@ -630,6 +715,42 @@ mod tests {
     }
 
     #[test]
+    fn device_interrupt_keeps_an_existing_writer_error_and_drop_count() {
+        let dir = tempfile::tempdir().unwrap();
+        let controls = Arc::new(AudioControls::default());
+        let (tx, rx) = bounded(1);
+        let mut recorder = Recorder::new(rx, controls.clone());
+        let (arm, armed) = bounded(1);
+        let path = recorder.start_with_sink(dir.path(), RecordSource::Guitar, 8000, |file| {
+            TestSink(file, Box::new(move |op| {
+                if op == Op::Write && armed.try_recv().is_ok() { Err(io::Error::other("injected write failure")) } else { Ok(()) }
+            }))
+        }).unwrap();
+        arm.send(()).unwrap();
+        tx.send(0.25).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !recorder.worker_finished() {
+            assert!(Instant::now() < deadline, "writer did not report the injected failure");
+            std::thread::yield_now();
+        }
+        let mut tap = RecordTap::begin(&controls, &tx).unwrap();
+        tap.send(0.5); // Left in the one-slot queue after the writer failed.
+        tap.send(0.75); // Dropped.
+        drop(tap);
+        let error = recorder.interrupt_device().unwrap().unwrap_err();
+        let part = path.with_extension("part");
+        assert!(error.contains("injected write failure") && error.contains(part.to_str().unwrap()), "{error}");
+        assert!([Language::English, Language::Portuguese].into_iter().any(|lang| {
+            error.starts_with(incomplete_reason(lang, End::DeviceFailed, 1).as_str())
+        }), "{error}");
+        assert!(part.is_file() && !path.exists() && !path.with_extension("wav.partial").exists());
+
+        recorder.start(dir.path(), RecordSource::Guitar, 8000).unwrap();
+        RecordTap::begin(&controls, &tx).unwrap().send(-1.0);
+        assert_eq!(pcm(&recorder.stop().unwrap().unwrap()), [-i16::MAX]);
+    }
+
+    #[test]
     fn sample_write_and_header_finalize_failures_never_publish_a_wav() {
         for fault in [Op::Write, Op::Seek] {
             let dir = tempfile::tempdir().unwrap();
@@ -690,17 +811,20 @@ mod tests {
     #[test]
     fn incomplete_notifications_explain_loss_and_recovery_in_both_languages() {
         let path = Path::new("take.wav.partial");
-        for (lang, expected, empty) in [
+        for (lang, expected, device, empty) in [
             (
                 Language::English, "Recording input disconnected. Dropped samples: 3. Available audio: take.wav.partial",
+                "Recording interrupted by an audio device failure. Dropped samples: 3. Available audio: take.wav.partial",
                 "Incomplete take. No audio was saved.",
             ),
             (
                 Language::Portuguese, "A entrada da gravação foi desconectada. Amostras perdidas: 3. Áudio disponível: take.wav.partial",
+                "Gravação interrompida por falha no dispositivo de áudio. Amostras perdidas: 3. Áudio disponível: take.wav.partial",
                 "Gravação incompleta. Nenhum áudio foi salvo.",
             ),
         ] {
             assert_eq!(incomplete_message(lang, End::Disconnected, 3, Some(path)), expected);
+            assert_eq!(incomplete_message(lang, End::DeviceFailed, 3, Some(path)), device);
             assert_eq!(incomplete_message(lang, End::Stopped, 0, None), empty);
         }
     }
