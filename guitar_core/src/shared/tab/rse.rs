@@ -281,11 +281,22 @@ fn map_gear(id: &str, k: &Knobs) -> Option<PedalDescription> {
         }),
         "studioreverbhallconcerthall"
         | "studioreverbroomstudioa"
+        | "studioreverbroomambience"
         | "studioreverbplatepercussive" => P::Reverb(ReverbParams {
             // These studio slots include a level ahead of the mix/decay knobs.
             room_size: 0.25 + 0.69 * k.at(2, 0.5),
             mix: k.at(1, 0.22),
             damping: k.at(3, 0.4).min(0.95),
+        }),
+        // Classic Dynamics has three normalized controls rather than the
+        // Analog model's eight. Approximate amount/threshold and ratio;
+        // the third is a bounded output trim (unity at noon). Keep envelope
+        // times at our compressor's defaults, not imaginary fourth knobs.
+        "dynamicclassicdynamic" => P::Compressor(CompressorParams {
+            threshold: 0.05 + 0.65 * k.at(0, 0.35),
+            ratio: 1.0 + 9.0 * k.at(1, 0.33),
+            makeup_gain: 10.0_f32.powf((k.at(2, 0.5) - 0.5) * 0.6), // -6 .. +6 dB
+            ..Default::default()
         }),
         "dynamicanalogdynamic" | "compressor" => P::Compressor(CompressorParams {
             threshold: 0.05 + 0.65 * k.at(0, 0.35),

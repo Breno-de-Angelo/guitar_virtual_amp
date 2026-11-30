@@ -205,6 +205,56 @@ fn rse_maps_common_models_and_clamps_knobs_without_shifting_them() {
 }
 
 #[test]
+fn rse_studio_processors_compress_peaks_and_leave_a_room_tail() {
+    use crate::backend::pedals::pedal::PedalChain;
+    let rig = |slots: &str| {
+        let xml = format!(
+            "<GPIF><Tracks><Track><Sounds><Sound><RSE><EffectChain>{slots}</EffectChain></RSE></Sound></Sounds></Track></Tracks></GPIF>"
+        );
+        track_sounds(&xml, 1)
+            .pop()
+            .unwrap()
+            .tone
+            .unwrap()
+            .chain()
+            .unwrap()
+    };
+    let dynamics =
+        "<Effect id='M07_DynamicClassicDynamic'><Parameters>0.25 0.5 0.5</Parameters></Effect>";
+    let room = "<Effect id='M04_StudioReverbRoomAmbience'><Parameters>1 0.25 0.4 0.3 0</Parameters></Effect>";
+    let both = rig(&format!("{dynamics}{room}"));
+    assert_eq!(
+        both.iter()
+            .map(|p| p.description.name())
+            .collect::<Vec<_>>(),
+        ["Compressor", "Reverb"]
+    );
+    // Same inputs as the missing-slot (pass-through) baseline. Measure the
+    // settled loud/quiet levels separately so makeup isn't mistaken for compression.
+    let steady = |level: i16| {
+        let mut block = vec![level; 12_000];
+        PedalChain::from_description(rig(dynamics)).process_block(&mut block);
+        *block.last().unwrap()
+    };
+    let quiet = steady(2_000);
+    let loud = steady(24_000);
+    let mut impulse = vec![0; 24_000];
+    impulse[0] = 16_000;
+    PedalChain::from_description(rig(room)).process_block(&mut impulse);
+    let peak = impulse[1..].iter().map(|s| s.unsigned_abs()).max().unwrap();
+    eprintln!(
+        "RSE studio: settled quiet 2000 -> {quiet}, loud 24000 -> {loud}; impulse tail peak 0 -> {peak} i16"
+    );
+    assert_eq!(quiet, 2_000);
+    assert!(loud > quiet && loud < 16_000);
+    assert!(peak > 100);
+    let bypass = room.replace("<Parameters>", "<Bypass/><Parameters>");
+    let board = rig(&format!("{dynamics}{bypass}"));
+    assert!(board[0].enabled && !board[1].enabled);
+    assert!(map_gear("M99_StudioReverbUnknown", &Knobs::parse("")).is_none());
+}
+
+#[test]
 fn rse_graphic_eq_groups_bands_not_switches_or_master_level() {
     let knobs = Knobs::parse("1 0 0   0 0.5 1   1 1 1 1   0 0 0");
     let PedalDescription::Eq(eq) = map_gear("M08_GraphicEQ10Band", &knobs).unwrap() else {
