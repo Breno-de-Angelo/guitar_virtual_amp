@@ -1,6 +1,21 @@
 # Voice agent — vocal isolation and lead/backing benchmark
 
-Branch `agent/voice`, 2026-11-30. All recordings, outputs, checkpoints and per-song results stay outside git. No app change unless the prespecified held-out comparison supports one. Times below are BRT.
+Branch `agent/voice`, 2026-11-30. All recordings, outputs, checkpoints and per-song results stay outside git. Times below are BRT.
+
+## Decision and use
+
+On the full, frozen **62-song holdout**, use the equal SW + Leap Xe waveform average for all-vocals when installed. For lead/backing, use **Becruily directly on the mix**, with backing = the available all-vocal estimate minus that lead. The held-out all-vocal SDR gain is **+0.50 dB [0.45, 0.55]**. Compared with aufr33 on the *same* enhanced vocal estimate, direct Becruily gains **+1.25 dB [0.27, 2.22]** on the paired positive-role objective and corrects six waveform backing decisions without breaking any. This is a choice among tested downloadable weights, not a claim to beat proprietary hosted systems or human transcription.
+
+Install locally after `scripts/install_bs_roformer.sh`:
+
+```sh
+sh scripts/install_vocal_isolation.sh      # optional: SW + Leap Xe; one extra mix pass
+sh scripts/install_becruily_karaoke.sh     # optional: replaces the aufr33 pass; also works with SW alone
+```
+
+Both verify pinned checksums, use the installed `msst-venv` and download only assets for **local personal use; license unknown, never redistribute**. No global installation was changed during this run. `GVA_VOCAL_ISOLATION=sw+xe` requests the blend; `0` or `sw` keeps SW. `GVA_BACKING_VOCALS=becruily` requests the tested direct model, `aufr33` forces the legacy cascade, `0` disables the split. Without overrides, installed models are discovered automatically on SW; no new model is required. Demucs, separation-off, and `--no-others` do not gain an extra pass. Missing/broken Xe falls back to SW. Missing/failed Becruily falls back to installed aufr33, otherwise one vocal stem. A valid below-threshold decision does not rerun karaoke. CUDA OOM can retry the failed pass on CPU; cancellation does not trigger a fallback. Guitar/bass/piano and the 0.06 and note gates are unchanged. Sidecars record the applied recipe, old tabs do not silently upgrade, and track-audio reconstruction refuses an unavailable recorded vocal recipe instead of replacing the saved audio with a different split.
+
+Only targeted edits to the vocal call sites in the shared `transcribe/mod.rs` were necessary, for initial transcription, replay and sidecar provenance. No shared roadmap, paper, UI or other worktree changed. See the final held-out tables and verification below; earlier checkpoints are development-only.
 
 ## Protocol frozen before inference (17:37)
 
@@ -128,3 +143,43 @@ n=16 all-vocal and all-lead, 5 positive backing windows, 8 strictly absent backi
 | aufr_mix | 11.81 (11.94) | 5.30 (7.29) | 7.91 (10.47); −0.39 [−0.81, 0.03] | 1.000; 5/1/10/0 | 7.73 / 1609 |
 
 With just five positives, even five concordant differences have two-sided signed-rank p=0.0625. Strictly absent-backing mean leakage (estimated backing energy / true lead energy) was 0.0129 for aufr_sw, 0.0992 for bec_sw. The downstream isolated-stem Basic Pitch note proxy on dev was 0.768 F50 for SW, 0.779 for SW+Xe, 0.785 Xe, 0.794 FT1; this secondary proxy was not used to select the separator.
+
+## Held-out results — all 62 frozen windows
+
+**All vocals**, mean (median) per song. Higher is better. Report `reports/test-vocals.json`, `SET=test TARGET=vocals BASE=sw ROSTER=sw,xe,sw_xe` in the reproduction command above. No missing estimates. CI is over paired songs, 10,000 draws, two-sided Wilcoxon p.
+
+| Row | SDR | SDRi | SI-SDR | Bleedless | Fullness | Paired SDR Δ [95% CI]; p | GB10 s/window; peak MiB |
+|---|---:|---:|---:|---:|---:|---|---|
+| SW | 13.07 (12.59) | 17.70 (17.42) | 12.79 (12.34) | 39.89 (37.93) | 15.22 (14.01) | — | 11.95; 1759 |
+| Xe alone (control) | 13.53 (12.83) | 18.16 (17.98) | 13.28 (12.60) | 41.86 (42.50) | 16.98 (15.61) | +0.46 [0.39, 0.53]; 6.24e−11 | 25.00; 3956 |
+| SW+Xe (selected) | **13.57 (12.92)** | 18.20 (17.97) | 13.32 (12.69) | 42.69 (40.63) | 16.21 (14.90) | **+0.50 [0.45, 0.55]; 7.58e−12** | SW already paid; +25.00 |
+
+SW+Xe also improves SI-SDR by +0.54 [0.49, 0.59], bleedless +2.80 [0.33, 5.17], fullness +0.99 [0.18, 1.88]. Cost on the actual laptop: **one extra 66.1 s runner invocation per 4-minute song** (60.7 s demix, 3307 MiB peak allocated), plus a streaming float32 mean; no second SW run. The karaoke model *replaces* the old pass, not another all-vocal pass. See the measured 240 s timings above for standalone models.
+
+**Karaoke**, same 62 windows, one excluded from role scoring for an unassigned vocal; n=61 lead/detection, n=24 backing/positive objective, n=30 strictly absent backing. `SET=test TARGET=lead`; `reports/test-karaoke.json` has `BASE=aufr_sw ROSTER=aufr_sw,aufr_blend,bec_sw,bec_blend,bec_mix_blend`; `test-karaoke-conditional.json` has `BASE=aufr_blend ROSTER=aufr_blend,bec_blend,bec_mix_blend`; `test-direct-on-sw.json` has `BASE=aufr_sw ROSTER=aufr_sw,bec_direct_sw`. Full metric summaries, paired contrasts and settings receipts are reproducible using the commands above.
+
+| Karaoke architecture | All-lead SDR | Positive backing SDR | Positive objective | Δ objective vs old app [95% CI]; p | Waveform AUC; TP/FP/TN/FN |
+|---|---:|---:|---:|---|---|
+| SW → aufr (old app) | 9.80 (10.71) | 2.32 (2.49) | 4.20 (4.58) | — | 0.825; 21/10/27/3 |
+| SW+Xe → aufr (input-only control) | 10.29 (11.04) | 2.74 (2.85) | 4.63 (5.14) | +0.42 [0.28, 0.60]; 1.19e−6 | 0.830; 21/10/27/3 |
+| SW → bec (cascade control) | 10.74 (10.85) | 4.06 (4.64) | 5.80 (6.72) | +1.60 [0.63, 2.58]; 0.00178 | 0.846; 21/8/29/3 |
+| SW+Xe → bec (cascade control) | 11.10 (11.13) | 4.37 (4.77) | 6.18 (6.88) | +1.98 [1.02, 2.93]; 0.000239 | 0.841; 21/9/28/3 |
+| mix → bec, SW residual | 10.91 (10.59) | 3.63 (3.09) | 5.75 (5.82) | +1.55 [0.54, 2.55]; 0.00958 | 0.909; 23/7/30/1 |
+| **mix → bec, SW+Xe residual** | **10.91 (10.59)** | **3.87 (3.31)** | **5.87 (5.91)** | **+1.67 [0.66, 2.68]; 0.00390** | **0.909; 23/6/31/1** |
+
+Primary conditional contrast (direct Becruily vs aufr **on the same SW+Xe total**): objective +1.246 [0.273, 2.219] dB, p=0.03665; backing +1.133 [0.218, 2.046], p=0.04249; all-lead +0.621 [−0.165, 1.468], p=0.963 (not a significant all-lead improvement). Accuracy 48/61 → 54/61, +0.098 [0.033, 0.180], 6 corrected / 0 regressed, exact McNemar p=0.03125. Direct also passed the independent SW-only compatibility comparison. Cascading Becruily has better held-out role SDR but gets fewer backing decisions right. We did **not** switch the frozen order after seeing that control.
+
+| Role / row | SDRi | SI-SDR | Bleedless | Fullness |
+|---|---:|---:|---:|---:|
+| Lead / old app | 15.40 (16.20) | 7.25 (10.33) | 34.94 (30.35) | 12.52 (11.95) |
+| Lead / input only | 15.89 (16.57) | 8.05 (10.69) | 34.84 (31.80) | 13.96 (13.13) |
+| Lead / selected | 16.51 (16.51) | 10.45 (10.21) | 31.60 (30.17) | 14.71 (12.83) |
+| Backing / old app | 14.26 (14.91) | −0.26 (−0.58) | 18.74 (17.15) | 9.72 (8.06) |
+| Backing / input only | 14.68 (15.51) | 0.25 (−0.11) | 21.74 (19.24) | 9.56 (7.90) |
+| Backing / selected | 15.81 (15.59) | 1.55 (1.09) | **9.96 (8.80)** | 13.01 (12.68) |
+
+Do not infer uniformly cleaner karaoke audio: direct residual **loses backing bleedless**, even though it retains more backing (fullness), improves SDR and counts voices better. Mean strictly-absent backing leakage improves 0.1164 → 0.0366, but its median worsens 0.00037 → 0.01168. These are not competing listening-test results. MoisesDB and the community training sets may overlap; no listening panel or human vocal-note labels were available.
+
+**Native downstream check:** SW vs SW+Xe all-vocal Basic Pitch F50 0.7421 (median 0.7529) → 0.7634 (0.7711), Δ +0.0213 [0.0156, 0.0273]. Old app → input-only control: lead proxy 0.6881 → 0.7123; positive backing 0.3578 → 0.3847. After actual note/count/agreement gates the old app has 21/6/31/3 (TP/FP/TN/FN); input only 21/5/32/3. Exact commands: run the ignored `eval_voice_tracks::eval_voice_tracks` as above with `GVA_VOICE_SONGS=$O/data/test.txt` for `sw,aufr_sw`, `sw_xe`, `aufr_blend`, `bec_sw`, `bec_blend` and `bec_mix_blend`, reusing the release test binary and note cache. `voice-out/native-test-*.json` contains every score. This compares to Basic Pitch on isolated stems, not human transcription or a subjective singing-quality score. On the selected direct row the post-note confusion is **23/6/31/1** (54/61), versus **21/6/31/3** (52/61) with the old app: two corrected, no regressions, exact p=0.50. The waveform gain is significant; the smaller final track-count gain is not. Direct lead note proxy 0.7454 (median 0.7541), +0.0573 [0.0239, 0.0972] vs old app; positive backing proxy 0.3957 (0.3792), +0.0379 [−0.0057, 0.0823].
+
+**Verification:** 26 research Python tests pass. The isolation integration passed `cargo build --release --locked --workspace --exclude guitar_android` and the corresponding full `cargo test` (431 passed, 0 failed, 16 ignored). Pinned installers were exercised only against the isolated `voice-out/smoke/xdg-data` installation with the real verified weights, never the global install. `target/release/transcribe --repo "$O/smoke/tabs" --no-guitar --no-bass --fingering viterbi --artist 'Vocal benchmark' --title 'Development smoke' "$O/data/audio/$(sed -n '2p' "$O/data/dev.txt")__mix.flac"` with `XDG_DATA_HOME=$O/smoke/xdg-data`, `GVA_SEPARATOR=bs-roformer`, `GVA_VOCAL_ISOLATION=sw+xe` produced a recorded SW+Xe + legacy split with 157/51 lead/backing notes and both saved track-audio files. The release build/tests are run again with direct karaoke installed in the code; see final status below.
