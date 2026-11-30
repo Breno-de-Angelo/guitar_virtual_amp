@@ -184,7 +184,17 @@ pub(super) fn shots(dir: &Path, scratch: &Path) {
                             / (RATE as i32 / 4)) as usize;
                         let delta = [12, -15, 20, -6][nearest % 4] * 48;
                         let t = i as i32 - nearest as i32 * (RATE as i32 / 4) - latency - delta;
-                        if nearest % 8 != 6 && !matches!(nearest, 4 | 5) && (0..80).contains(&t) {
+                        // Two off-grid strokes halfway between eighth notes,
+                        // outside both ±120 ms scoring windows (125 ms away).
+                        let off_grid = i as i32 - latency;
+                        let extra = [RATE / 8, 9 * RATE / 8]
+                            .into_iter()
+                            .any(|at| (0..80).contains(&(off_grid - at as i32)));
+                        if extra
+                            || (nearest % 8 != 6
+                                && !matches!(nearest, 4 | 5)
+                                && (0..80).contains(&t))
+                        {
                             0.55
                         } else {
                             0.0
@@ -276,6 +286,11 @@ pub(super) fn shots(dir: &Path, scratch: &Path) {
                 }
             }
             let evidence = if drums {
+                assert!(
+                    h.query_by_label(tr("Extra strokes: 2", "Batidas extras: 2"))
+                        .is_some(),
+                    "the two off-grid strokes must be visible"
+                );
                 tr("hits 7/8", "batidas 7/8")
             } else {
                 tr("Speaker path learned", "Som das caixas identificado")

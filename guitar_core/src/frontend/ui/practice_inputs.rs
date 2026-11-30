@@ -245,6 +245,12 @@ pub(super) fn drum_feedback(ui: &mut Ui, session: &mut PracticeSession, player: 
                 .join(" + ");
             ui.label(trf!("Next: {next}", "A seguir: {next}"));
         }
+        let extras = session.extra_drum_strokes();
+        if extras > 0 {
+            ui.label(RichText::new(trf!("Extra strokes: {extras}", "Batidas extras: {extras}")).strong())
+                .on_hover_text(tr("Detected strokes that didn't match a written hit, including double hits and strokes in rests. The hit percentage only counts written targets. Reset clears both.",
+                    "Batidas detectadas que não correspondem a um ataque escrito, incluindo duplicatas e batidas nas pausas. A porcentagem de acertos conta apenas os ataques escritos. Zerar limpa ambos."));
+        }
     });
     if session.drum_lanes().is_empty() {
         return;

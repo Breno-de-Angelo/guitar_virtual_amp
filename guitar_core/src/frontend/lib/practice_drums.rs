@@ -141,6 +141,12 @@ impl PracticeSession {
         self.drums.is_some()
     }
 
+    /// Detected strokes that can no longer match any chart group. A miss
+    /// is an unplayed *target*, an extra is an unmatched *input attack*.
+    pub fn extra_drum_strokes(&self) -> u32 {
+        self.drums.as_ref().map_or(0, |d| d.extras)
+    }
+
     /// Score seconds per real second (default 1). Set before `feed`, using
     /// the same speed factor the UI used for the latency/tolerance settings.
     pub fn set_drum_speed(&mut self, speed: f64) {
@@ -271,6 +277,8 @@ pub(super) struct DrumState {
     wall_per_score: f64,
     targets: VecDeque<Target>,
     attacks: VecDeque<f64>,
+    /// Settled extras since Reset; pause/seek discard only undecided input.
+    extras: u32,
     previous_target: Option<f64>,
     /// Pending targets belonging to the old pass, for the loop trainer.
     tail: usize,
@@ -291,6 +299,7 @@ impl DrumState {
             wall_per_score: 1.0,
             targets: VecDeque::new(),
             attacks: VecDeque::new(),
+            extras: 0,
             previous_target: None,
             tail: 0,
             results: VecDeque::new(),
@@ -320,6 +329,7 @@ impl DrumState {
     pub(super) fn reset(&mut self) {
         self.clear_transport();
         self.results.clear();
+        self.extras = 0;
     }
 
     fn attack(&mut self, when: f64) {
@@ -407,7 +417,12 @@ impl DrumState {
             .front()
             .map_or(self.now - tolerance, |t| t.when - t.tolerance);
         while self.attacks.front().is_some_and(|a| *a < keep - EPS) {
+            // Matches were removed by `judge`. The recognition horizon is
+            // now past this remaining stroke (including during a rest).
             self.attacks.pop_front();
+            if !s.beats.is_empty() {
+                self.extras = self.extras.saturating_add(1);
+            }
         }
     }
 
@@ -661,6 +676,37 @@ mod tests {
         assert_eq!((deltas[0], deltas[2]), (None, None));
         assert!((deltas[1].unwrap() - 1.0).abs() < 1e-8);
         assert_eq!((s.stats().beats_hit, s.stats().beats_judged), (1, 3));
+        assert_eq!(s.extra_drum_strokes(), 1, "only the duplicate is extra");
+    }
+
+    #[test]
+    fn practice_extra_strokes_distinguish_perfect_coverage_from_overplaying() {
+        let targets = [0.25, 0.50, 0.75, 1.0];
+        for double in [false, true] {
+            let mut s = simple(&targets, settings(1.0, 0.030, 0.0));
+            let mut strokes = vec![0.0; SR * 13 / 10];
+            for &target in &targets {
+                let start = (target * SR as f64) as usize;
+                strokes[start] = 0.9;
+                if double {
+                    strokes[start + SR / 10] = 0.7;
+                }
+            }
+            let mut seen = 0;
+            for chunk in strokes.chunks(613) {
+                seen += chunk.len();
+                s.feed(chunk, seen as f64 / SR as f64, true);
+            }
+            assert_eq!((s.stats().beats_hit, s.stats().beats_judged), (4, 4));
+            let measured = s.extra_drum_strokes();
+            assert_eq!(measured, if double { 4 } else { 0 });
+            eprintln!("four chart targets, doubled={double}: hits 4/4, extra strokes {measured}");
+            s.feed(&[], 1.30, false);
+            s.tap_drum(1.30); // ignored during pause
+            assert_eq!(s.extra_drum_strokes(), if double { 4 } else { 0 });
+            s.reset();
+            assert_eq!(s.extra_drum_strokes(), 0);
+        }
     }
 
     #[test]
@@ -1002,6 +1048,18 @@ mod tests {
         let tp = mic.stats().beats_hit as usize;
         let chart_f1 = f1(tp, detected.len(), TARGETS);
         assert_eq!((tp, detected.len() - tp, TARGETS - tp), (42, 4, 6));
+        assert_eq!(
+            mic.extra_drum_strokes(),
+            4,
+            "the player sees all four unmatched attacks"
+        );
+        assert_eq!(keys.extra_drum_strokes(), mic.extra_drum_strokes());
+        eprintln!(
+            "drum feedback: {} hits, {} misses, {} extra strokes (mic and key)",
+            tp,
+            TARGETS - tp,
+            mic.extra_drum_strokes()
+        );
         assert!((chart_f1 - 84.0 / 94.0).abs() < 1e-12);
         assert_eq!(mic.stats().beats_judged as usize, TARGETS);
         assert_eq!(mic.stats(), keys.stats());
