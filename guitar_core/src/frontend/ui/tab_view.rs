@@ -64,6 +64,8 @@ pub struct BarLayout {
     /// `(tick, x relative to bar start)` for each main-voice beat.
     pub beats: Vec<(i64, f32)>,
     pub length_ticks: i64,
+    /// Right padding scales with the notes when a dense bar is squeezed to fit.
+    right_pad: f32,
     /// Room at the start for the clef, key and time signature (notation).
     pub lead: f32,
 }
@@ -72,7 +74,7 @@ impl BarLayout {
     /// Horizontal position of `tick` inside the bar, interpolating between
     /// main-voice beats (relative to the bar start).
     pub fn tick_x(&self, tick: f64) -> f32 {
-        let end_x = self.width - BAR_PAD_RIGHT;
+        let end_x = self.width - self.right_pad;
         if self.beats.is_empty() {
             let t = (tick / self.length_ticks.max(1) as f64).clamp(0.0, 1.0) as f32;
             let start = self.lead + BAR_PAD_LEFT;
@@ -171,8 +173,10 @@ impl TabLayout {
                     bar: i,
                     row: 0,
                     x: 0.0,
-                    width: width.min(usable),
+                    // Keep the natural width until beat positions and bar edges are scaled together.
+                    width,
                     beats,
+                    right_pad: BAR_PAD_RIGHT,
                     length_ticks: master.length_ticks(),
                     lead: 0.0,
                 }
@@ -207,7 +211,7 @@ impl TabLayout {
             let stretch = if is_last && natural + lead_total < usable * 0.75 {
                 1.0
             } else {
-                ((usable - lead_total) / natural).max(0.1)
+                ((usable - lead_total) / natural).max(0.0)
             };
             let mut x = 0.0;
             for (bar, lead) in bars[range.clone()].iter_mut().zip(leads) {
@@ -215,6 +219,7 @@ impl TabLayout {
                 bar.x = x;
                 bar.lead = lead;
                 bar.width = bar.width * stretch + lead;
+                bar.right_pad = BAR_PAD_RIGHT * stretch;
                 for beat in &mut bar.beats {
                     beat.1 = beat.1 * stretch + lead;
                 }
@@ -1129,6 +1134,28 @@ mod tests {
             last = x;
         }
         assert!(last < bar.width);
+    }
+
+    #[test]
+    fn dense_bars_fit_a_phone_and_the_cursor_never_runs_backwards() {
+        for count in [16, 64, 128] {
+            let ticks = 3840 / count;
+            let beats = (0..count).map(|i| TabBeat {
+                start: i * ticks, duration: ticks, value: 16, ..Default::default()
+            }).collect();
+            let (score, track) = score_with(vec![beats]);
+            for view in [StaffView::Tab, StaffView::Notation, StaffView::Both] {
+                let layout = TabLayout::build(&score, &track, 320.0, view);
+                let bar = &layout.bars[0];
+                assert!((bar.width - (320.0 - 2.0 * MARGIN_X)).abs() < 0.001);
+                let mut last = bar.lead;
+                for tick in 0..=3840 {
+                    let x = bar.tick_x(tick as f64);
+                    assert!(x >= last && x <= bar.width, "tick {tick} in {view:?}: {last} -> {x}");
+                    last = x;
+                }
+            }
+        }
     }
 
     #[test]
