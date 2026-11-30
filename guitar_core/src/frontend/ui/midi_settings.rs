@@ -435,7 +435,12 @@ fn port_ui(ui: &mut Ui, prefs: &mut MidiPrefs, midi: &mut MidiInputManager) -> b
         prefs.input_port = next;
         changed = true;
     }
-    let (color, status) = if midi.port().is_some() {
+    let (color, status) = if midi.active_sense_lost() {
+        (palette.warn, tr(
+            "MIDI heartbeat lost. Check the controller cable.",
+            "Sinal MIDI interrompido. Verifique o cabo do controlador.",
+        ))
+    } else if midi.port().is_some() {
         (palette.ok, tr("Connected", "Conectado"))
     } else if prefs.input_port.is_some() {
         (palette.warn, tr("Waiting for the selected port", "Aguardando a porta selecionada"))

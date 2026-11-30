@@ -12,6 +12,8 @@ use crossbeam::queue::ArrayQueue;
 use crate::shared::midi::{MidiTrigger, wire::MidiEvent};
 
 const QUEUE_CAPACITY: usize = 1024;
+const SENSE_TIMEOUT_US: u64 = 300_000; // MIDI Active Sensing, armed only by a received 0xFE.
+const SENSE_SILENT: u64 = u64::MAX;
 
 /// A separate, fixed-size inbox per connection. An old callback can never write to a new
 /// connection's inbox. Within an inbox each lost event ends an epoch: we cannot know whether
@@ -19,6 +21,10 @@ const QUEUE_CAPACITY: usize = 1024;
 struct Inbox {
     events: ArrayQueue<(u64, u64, MidiEvent)>, // loss epoch, capture microseconds, event
     loss: AtomicU64,
+    origin: Instant,
+    // 0 = no heartbeat contract; otherwise the local deadline or SENSE_SILENT. Never
+    // compare midir timestamps with the UI clock: their epochs are unrelated.
+    sense_until: AtomicU64,
     #[cfg(not(target_os = "android"))]
     retired: AtomicBool,
 }
@@ -28,6 +34,8 @@ impl Default for Inbox {
         Self {
             events: ArrayQueue::new(QUEUE_CAPACITY),
             loss: AtomicU64::new(0),
+            origin: Instant::now(),
+            sense_until: AtomicU64::new(0),
             #[cfg(not(target_os = "android"))]
             retired: AtomicBool::new(false),
         }
@@ -35,6 +43,50 @@ impl Default for Inbox {
 }
 
 impl Inbox {
+    fn elapsed_us(&self) -> u64 { self.origin.elapsed().as_micros() as u64 }
+
+    /// Called once per nonempty packet. Returns whether the decoder must forget running
+    /// status. After timeout any control works immediately; only another FE re-arms sensing.
+    fn activity(&self, now: u64, heartbeat: bool) -> bool {
+        let mut old = self.sense_until.load(Ordering::Acquire);
+        loop {
+            if old == 0 && !heartbeat { return false; }
+            let expired = old != 0 && old != SENSE_SILENT && now >= old;
+            let next = if (old == SENSE_SILENT || expired) && !heartbeat {
+                0
+            } else {
+                now.saturating_add(SENSE_TIMEOUT_US).min(SENSE_SILENT - 1)
+            };
+            match self.sense_until.compare_exchange_weak(old, next, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => {
+                    // If the UI slept through the silence, retire the old stream before
+                    // enqueuing the first new control. Never replay a pre-gap held press.
+                    if expired { self.loss.fetch_add(1, Ordering::AcqRel); }
+                    return expired || old == SENSE_SILENT;
+                }
+                Err(current) => old = current,
+            }
+        }
+    }
+
+    /// Observe liveness before decoding the packet. Heartbeats do not consume queue slots,
+    /// overwrite the played-control monitor or accidentally satisfy Learn.
+    fn packet(&self, decoder: &mut crate::shared::midi::wire::MidiDecoder, stamp: u64, now: u64, bytes: &[u8]) {
+        if bytes.is_empty() { return; }
+        if self.activity(now, bytes.contains(&0xFE)) { *decoder = Default::default(); }
+        for &byte in bytes {
+            if let Some(event) = decoder.push(byte) { self.push(stamp, event); }
+        }
+    }
+
+    fn expire_sense(&self, now: u64) {
+        let until = self.sense_until.load(Ordering::Acquire);
+        if until != 0 && until != SENSE_SILENT && now >= until
+            && self.sense_until.compare_exchange(until, SENSE_SILENT, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+            self.loss.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
     fn push(&self, micros: u64, event: MidiEvent) {
         let epoch = self.loss.load(Ordering::Acquire);
         if self.events.push((epoch, micros, event)).is_err() {
@@ -100,6 +152,11 @@ impl MidiInputManager {
 
     pub fn error(&self) -> Option<&str> {
         self.error.as_deref()
+    }
+
+    /// The USB port may still exist when the DIN cable between interface and board is lost.
+    pub fn active_sense_lost(&self) -> bool {
+        self.inbox.sense_until.load(Ordering::Acquire) == SENSE_SILENT
     }
 
     pub fn ports(&self) -> &[String] {
@@ -211,6 +268,7 @@ impl MidiInputManager {
         #[cfg(not(target_os = "android"))]
         self.receive_report();
 
+        self.inbox.expire_sense(self.inbox.elapsed_us());
         let epoch = self.inbox.loss.load(Ordering::Acquire);
         let mut batch = Vec::new();
         for _ in 0..QUEUE_CAPACITY {
@@ -235,7 +293,14 @@ impl MidiInputManager {
         self.inject_event(self.injection_origin.elapsed().as_micros() as u64, MidiEvent::Input(trigger, value));
     }
 
+    /// Feed an offline packet into the same decoder and link supervision as a midir callback.
+    /// Keep one decoder per simulated device so partial messages and running status survive.
+    pub fn inject_packet(&self, decoder: &mut crate::shared::midi::wire::MidiDecoder, micros: u64, bytes: &[u8]) {
+        self.inbox.packet(decoder, micros, self.inbox.elapsed_us(), bytes);
+    }
+
     pub fn inject_event(&self, micros: u64, event: MidiEvent) {
+        self.inbox.activity(self.inbox.elapsed_us(), false);
         self.inbox.push(micros, event);
     }
 }
@@ -467,20 +532,14 @@ mod desktop {
                 return Report::failed(e.to_string());
             }
         };
-        input.ignore(midir::Ignore::ActiveSense); // Receive clock, transport and SysEx boundaries.
+        input.ignore(midir::Ignore::None); // FE arms link supervision; it is never dispatched as a control.
         let ports = input.ports().into_iter().filter_map(|p| input.port_name(&p).ok().map(|name| (name, p))).collect();
         reconcile(live, wanted, ports, |port, inbox| {
             input
                 .connect(
                     port,
                     "gva-in",
-                    move |micros, bytes, decoder| {
-                        for &byte in bytes {
-                            if let Some(event) = decoder.push(byte) {
-                                inbox.push(micros, event);
-                            }
-                        }
-                    },
+                    move |micros, bytes, decoder| inbox.packet(decoder, micros, inbox.elapsed_us(), bytes),
                     MidiDecoder::default(),
                 )
                 .map_err(|e| e.to_string())
@@ -638,6 +697,53 @@ mod desktop {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn midi_active_sensing_times_out_once_and_regular_traffic_keeps_it_alive() {
+        use crate::shared::midi::wire::MidiDecoder;
+        let mut midi = MidiInputManager::new();
+        let mut d = MidiDecoder::default();
+        let g = midi.generation();
+        let start = 90_000_000; // synthetic connection age, independent of the device clock
+        midi.inbox.packet(&mut d, 0, start, &[0xfe]);
+        midi.inbox.packet(&mut d, 1, start + 290_000, &[0xd2, 11]); // ignored pressure is still activity
+        midi.inbox.packet(&mut d, 2, start + 530_000, &[0xf0, 1, 2, 0xf7]); // so is SysEx
+        midi.inbox.packet(&mut d, 3, start + 810_000, &[0xb2, 7, 0xfe, 127]);
+        assert_eq!(midi.poll(), [(3, MidiEvent::Input(MidiTrigger::ControlChange { channel: 2, controller: 7 }, 127))]);
+        assert_eq!(midi.generation(), g);
+        midi.inbox.packet(&mut d, 4, start + 1_000_000, &[]); // an empty callback isn't a heartbeat
+        midi.inbox.expire_sense(start + 1_109_999);
+        assert!(!midi.active_sense_lost());
+        midi.inbox.expire_sense(start + 1_110_000);
+        assert!(midi.poll().is_empty() && midi.active_sense_lost());
+        let lost = midi.generation();
+        assert_ne!(lost, g);
+        midi.inbox.expire_sense(start + 5_000_000);
+        assert!(midi.poll().is_empty());
+        assert_eq!(midi.generation(), lost, "one release, not one per frame");
+        midi.inbox.packet(&mut d, 5, start + 6_000_000, &[7, 127]); // stale running status must not survive
+        assert!(midi.poll().is_empty() && !midi.active_sense_lost());
+        midi.inbox.packet(&mut d, 6, start + 6_500_000, &[0xc2, 3]);
+        assert_eq!(midi.poll(), [(6, MidiEvent::Input(MidiTrigger::ProgramChange { channel: 2 }, 3))]);
+        midi.inbox.expire_sense(start + 20_000_000);
+        assert!(!midi.active_sense_lost(), "first ordinary packet after timeout disarms sensing until the next FE");
+    }
+
+    #[test]
+    fn midi_active_sensing_gap_while_ui_sleeps_discards_stale_press_before_new_performance() {
+        use crate::shared::midi::wire::MidiDecoder;
+        let mut midi = MidiInputManager::new();
+        let g = midi.generation();
+        let mut d = MidiDecoder::default();
+        midi.inbox.packet(&mut d, 0, 1_000_000, &[0xfe, 0x90, 60, 127]);
+        // No UI polls in between. The callback recognizes the gap before enqueuing the new PC.
+        midi.inbox.packet(&mut d, 999, 1_400_000, &[0xfe, 0xc1, 7]);
+        assert_eq!(midi.poll(), [(999, MidiEvent::Input(MidiTrigger::ProgramChange { channel: 1 }, 7))]);
+        assert_ne!(g, midi.generation());
+        assert!(!midi.active_sense_lost());
+        midi.inbox.expire_sense(1_700_000);
+        assert!(midi.active_sense_lost(), "new FE arms a new supervision window");
+    }
 
     #[test]
     fn injected_messages_keep_capture_time_and_poll_once() {

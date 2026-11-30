@@ -139,7 +139,8 @@ mod midi_fixture {
             for (theme, shade) in [(ThemePref::Dark, "dark"), (ThemePref::Light, "light")] {
                 for (size, layout) in [(WIDE, "wide"), (PHONE, "narrow")] {
                     let name = format!("midi_{language}_{shade}_{layout}");
-                    if !name.contains(filter) { continue; }
+                    let lost = format!("midi_cable_{language}_{shade}_{layout}");
+                    if !name.contains(filter) && !lost.contains(filter) { continue; }
                     let (mut h, _tx) = harness(settings(lang, theme), size, Some(Page::Settings));
                     h.run_steps(3);
                     h.get_by_role_and_label(Role::Button, tr("🎹 MIDI controller", "🎹 Controlador MIDI")).click();
@@ -147,6 +148,19 @@ mod midi_fixture {
                     let input = h.get_by_role_and_label(Role::ComboBox, tr("MIDI input", "Entrada MIDI")).rect();
                     assert!((0.0..size.y).contains(&input.center().y), "section index did not scroll to MIDI");
 
+                    if lost.contains(filter) {
+                        let mut decoder = guitar_core::shared::midi::wire::MidiDecoder::default();
+                        h.state().inject_midi_packet(&mut decoder, 0, &[0xfa, 0xfe]);
+                        h.run_steps(1);
+                        std::thread::sleep(std::time::Duration::from_millis(330));
+                        h.run_steps(2);
+                        let warning = tr("MIDI heartbeat lost. Check the controller cable.", "Sinal MIDI interrompido. Verifique o cabo do controlador.");
+                        assert!(h.query_all_by_label(warning).count() >= 1);
+                        save(&mut h, dir, &lost);
+                        if !name.contains(filter) { continue; }
+                        h.state().inject_midi_packet(&mut decoder, 1, &[0xb1, 1, 0]);
+                        h.run_steps(1);
+                    }
                     let learn = tr("Learn control", "Aprender controle");
                     click(&mut h, learn);
                     click(&mut h, tr("Cancel learn", "Cancelar aprendizado"));

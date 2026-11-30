@@ -37,6 +37,11 @@ impl AudioApp {
         self.midi.inject_event(micros, event);
     }
 
+    /// Feed raw cable traffic for offline performance (including Active Sensing).
+    pub fn inject_midi_packet(&self, decoder: &mut crate::shared::midi::wire::MidiDecoder, micros: u64, bytes: &[u8]) {
+        self.midi.inject_packet(decoder, micros, bytes);
+    }
+
     pub(super) fn poll_midi(&mut self) -> bool {
         self.poll_midi_at(Instant::now())
     }
@@ -54,6 +59,7 @@ impl AudioApp {
         let generation = self.midi.generation(); // poll may invalidate an overflowed or retired inbox
         let edited = std::mem::take(&mut editor.invalidate);
         let mut changed = false;
+        let lost_link = generation != self.midi_rig.generation && self.midi.active_sense_lost();
         if generation != self.midi_rig.generation || edited {
             self.midi_rig.ramps.clear();
             let cleanup = if generation != self.midi_rig.generation {
@@ -66,6 +72,15 @@ impl AudioApp {
             for command in cleanup {
                 changed |= self.apply_midi(command, now);
             }
+        }
+        if lost_link {
+            self.toast(
+                crate::shared::i18n::tr(
+                    "MIDI heartbeat lost. Check the controller cable.",
+                    "Sinal MIDI interrompido. Verifique o cabo do controlador.",
+                ),
+                true,
+            );
         }
         if edited {
             self.save_midi_profile();
@@ -565,6 +580,56 @@ mod tests {
         app.pedal_chain[0].enabled = false; // Bypassed in the incoming patch.
         assert!(!app.apply_midi(cmds[1], now));
         assert!(!app.pedal_chain[0].enabled);
+    }
+
+    #[test]
+    fn midi_active_sensing_cable_loss_releases_rig_without_stopping_an_ordinary_held_control() {
+        use crate::backend::capture::OfflineOutput;
+        let (tx, rx) = crossbeam::channel::bounded(32);
+        let setup = AudioSetup::without_audio(tx);
+        let mut sensed_click = OfflineOutput::new(&setup, vec![]);
+        let mut sensed = AudioApp::new(rx, setup, AppSettings::default());
+        let (tx, rx) = crossbeam::channel::bounded(32);
+        let setup = AudioSetup::without_audio(tx);
+        let mut ordinary_click = OfflineOutput::new(&setup, vec![]);
+        let mut ordinary = AudioApp::new(rx, setup, AppSettings::default());
+        for app in [&mut sensed, &mut ordinary] {
+            let profile = app.settings.ui.midi.profile_mut();
+            profile.follow_clock = true;
+            profile.bind(cc(51), MidiAction::TogglePedal(0));
+            profile.bindings[0].mode = SwitchMode::Momentary;
+            let mut pedal = PedalInstance::new(PedalDescription::Amp(Default::default()));
+            pedal.enabled = false;
+            app.pedal_chain = vec![pedal];
+        }
+        let mut d = MidiDecoder::default();
+        // Both rigs see the exact same Start, held CC and 330 ms of silence. Only the first
+        // sees the FE the former midir Ignore::ActiveSense path discarded.
+        sensed.inject_midi_packet(&mut d, 0, &[0xfe, 0xfa, 0xb0, 51, 127]);
+        ordinary.inject_midi_packet(&mut MidiDecoder::default(), 0, &[0xfa, 0xb0, 51, 127]);
+        sensed.poll_midi();
+        ordinary.poll_midi();
+        assert!(sensed.pedal_chain[0].enabled && ordinary.pedal_chain[0].enabled);
+        std::thread::sleep(Duration::from_millis(330));
+        sensed.poll_midi();
+        ordinary.poll_midi();
+        assert!(sensed.midi.active_sense_lost());
+        assert!(sensed.toast.as_ref().unwrap().error);
+        assert!(!sensed.pedal_chain[0].enabled && ordinary.pedal_chain[0].enabled);
+        assert!(!sensed.metronome_panel.running() && ordinary.metronome_panel.running());
+        let heard = |o: &mut OfflineOutput| o.render(48_000).iter().filter(|s| s.abs() > 0.001).count();
+        let (before, after) = (heard(&mut ordinary_click), heard(&mut sensed_click));
+        assert!(before > 0 && after == 0);
+        eprintln!(
+            "after 330 ms without bytes, 1 s render: held pedals 1 vs 0, click samples above 0.001: {before} vs {after} (ordinary vs Active Sensing)"
+        );
+        sensed.inject_midi_packet(&mut d, 340_000, &[0xb0, 51, 127]);
+        sensed.poll_midi();
+        assert!(sensed.pedal_chain[0].enabled && !sensed.midi.active_sense_lost());
+        assert!(
+            !sensed.metronome_panel.running(),
+            "reconnection must not restart transport"
+        );
     }
 
     #[test]

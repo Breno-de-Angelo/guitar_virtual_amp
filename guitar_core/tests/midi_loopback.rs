@@ -155,4 +155,47 @@ fn midi_alsa_virtual_footboard_survives_unplug_and_reconnect() {
         "ALSA virtual board: {} scripted messages received in order, four latching presses, unplug release, reconnect PC with bank zero",
         messages.len()
     );
+
+    // Leave the ALSA endpoint open: this models a powered USB interface whose DIN cable
+    // (not the USB connection) is removed. No disconnect scan or hardware is required.
+    let g = midi.generation();
+    board.send(&[0xfe]).unwrap();
+    board.send(&[0xfa]).unwrap();
+    board.send(&[0x91, 60, 1]).unwrap();
+    let mut started = Vec::new();
+    wait_until(|| {
+        for (us, e) in midi.poll() {
+            started.extend(router.route(&profile, us, e, None));
+        }
+        started.len() >= 2
+    });
+    assert_eq!(
+        started,
+        [Command::Transport(true), Command::Gate(MidiAction::ToggleMute, true)]
+    );
+    let silent = Instant::now();
+    wait_until(|| {
+        midi.poll();
+        midi.active_sense_lost()
+    });
+    assert_ne!(midi.generation(), g);
+    assert_eq!(midi.port(), Some(wanted.as_str()), "USB endpoint is still connected");
+    assert_eq!(
+        router.reset(),
+        [Command::Gate(MidiAction::ToggleMute, false), Command::Transport(false)]
+    );
+    eprintln!(
+        "ALSA: heartbeat loss detected {:.1} ms after consuming the last control; port stayed open",
+        silent.elapsed().as_secs_f64() * 1000.0
+    );
+    board.send(&[0xc1, 3]).unwrap();
+    let mut resumed = Vec::new();
+    wait_until(|| {
+        for (us, e) in midi.poll() {
+            resumed.extend(router.route(&profile, us, e, None));
+        }
+        !resumed.is_empty()
+    });
+    assert_eq!(resumed, [Command::LoadSlot(3)]);
+    assert!(!midi.active_sense_lost());
 }
