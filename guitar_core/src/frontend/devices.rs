@@ -290,7 +290,7 @@ impl DeviceManager {
 
     /// Reject a competing request before it changes selections, settings or streams.
     fn begin_switch(&mut self) -> bool {
-        if self.busy() {
+        if self.busy() || self.shared.controls.record_source().is_some() {
             return false;
         }
         // The previous attempt's error banner includes a Retry button.
@@ -493,11 +493,18 @@ impl DeviceManager {
                 });
             ui.add_space(style::space::XS);
         }
+        let recording = self.shared.controls.record_source().is_some();
+        if recording {
+            ui.colored_label(palette.warn, tr(
+                "Stop recording before changing devices or the buffer size.",
+                "Pare a gravação antes de trocar o dispositivo ou o tamanho do buffer.",
+            ));
+        }
         // Room for the label column, the refresh button and the spacing,
         // so the row fits on a phone.
         let combo_width = (ui.available_width() - 140.0).clamp(120.0, 280.0);
         egui::Grid::new("device_grid").num_columns(3).spacing([12.0, 8.0]).show(ui, |ui| {
-            if self.busy() {
+            if self.busy() || recording {
                 ui.disable();
             }
             ui.label(tr("Input", "Entrada"));
@@ -598,7 +605,7 @@ impl DeviceManager {
             ui.horizontal_wrapped(|ui| {
                 let (buffer_ms, queue_ms, cpu) = self.load();
                 ui.colored_label(LoadLevel::of(cpu).color(&palette), load_text(buffer_ms, queue_ms, cpu));
-                if ui.button(tr("Restart audio", "Reiniciar áudio")).on_hover_text(tr("Reopen both devices", "Reabrir os dois dispositivos")).clicked() {
+                if ui.add_enabled(!recording, egui::Button::new(tr("Restart audio", "Reiniciar áudio"))).on_hover_text(tr("Reopen both devices", "Reabrir os dois dispositivos")).clicked() {
                     self.retry(chain);
                 }
             });
@@ -669,6 +676,24 @@ mod tests {
             (Err("input failed".into()), Err("output failed".into())),
             &["input failed", "output failed"],
         );
+    }
+
+    #[test]
+    fn recording_cannot_be_interrupted_by_a_device_or_buffer_change() {
+        let mut devices = offline_manager();
+        let mut settings = AppSettings::default();
+        devices.shared.controls.set_record_source(Some(crate::backend::controls::RecordSource::Mix));
+        let frames = devices.buffer_frames;
+        devices.switch_input("other input".into(), &mut settings);
+        devices.switch_output("other output".into(), &[], &mut settings);
+        devices.set_buffer_frames(frames / 2, &[], &mut settings);
+        devices.retry(&[]);
+        assert_eq!(settings, AppSettings::default());
+        assert_eq!((devices.selected_input.as_str(), devices.selected_output.as_str()), ("input", "output"));
+        assert_eq!(devices.buffer_frames, frames);
+        assert!(!devices.busy());
+        devices.shared.controls.set_record_source(None);
+        assert!(devices.begin_switch());
     }
 
     #[test]
