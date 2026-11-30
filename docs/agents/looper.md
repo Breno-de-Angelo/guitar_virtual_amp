@@ -1,23 +1,97 @@
-# Looper / DI recording handoff
+# Looper / DI recording handoff — 2026-11-30
 
-Branch: `agent/looper`; base: `319ac4c74f`. Work is local; no external data or models are needed.
+Branch `agent/looper`, base `319ac4c74f`. No new dependencies, downloads, model files or audio assets. Measurements are on the Linux laptop; raw logs and screenshots are in `../looper-out/`, not in git.
 
-## Baseline
+## What a player can do
 
-At 18:07 BRT I ran five consecutive executions of the seeded release `bench_pedal_chain` (`for i in 1 2 3 4 5; do target/release/build/guitar_desktop/f26c6a7c4e0617ed/out/bench_pedal_chain; done`). Medians: empty chain 0.0, single Amp 23.1, full 17-pedal chain with idle Looper 206.3 ns/frame, against a 20,833.3 ns/frame budget at 48 kHz. This measures the DSP, not a device callback. Raw runs: `../looper-out/baseline-bench.txt`.
+- Add **Looper** on the pedalboard. Record a free phrase or choose 1, 2 or 4 metronome bars. The punch starts when pressed; fixed length uses the actual output rate, BPM and beats/bar at that instant and automatically enters Play. Free takes end on Finish or at the selected time limit. Stop cancels an unfinished fixed take. The base never exceeds 60 seconds.
+- Play along to the base and punch up to three overdubs. Each punch is a layer, including multiple laps within a punch. Undo/Redo traverse the layers without subtracting clipped audio. Check/uncheck any layer to remove/restore it independently; its 0–200% level survives. Half-speed and reverse work together. Overdubbing requires forward, normal-speed playback. New loop and Clear ask before discarding layers. The `L`/MIDI cycle follows the audio engine's actual state, including automatic punch-out, and resumes a stopped loop rather than erasing it.
+- Export WAV saves one pass in Settings > Recordings, excluding live input. The exported duration doubles at half-speed. Select mono PCM16 or PCM24; PCM24 preserves fractional mix/fade/interpolation values rather than padding a 16-bit render. The source guitar is still PCM16. Export depth is an app preference; meter length, maximum free time, layer levels/mutes and direction/speed are preset parameters. Audio, transport edges and undo history are session-only: **export before quitting to keep the loop**.
+- The existing recorder button / Ctrl+R in **Guitar** mode captures `<name>.gvatake/di.wav` (after input trim, before pedals) and `processed.wav` (after pedals). Each frame contains both samples; neither stem includes metronome, song, speaker gain or mute. **Mix** remains a single pre-master WAV with guitar, click and song. Right-click the recorder or use the phone menu for the source and the take library.
+- In **Settings > Recordings**, audition either stem or an existing standalone WAV, re-amp a DI through a snapshot of the *current board*, rename, delete with named confirmation, or open the folder on desktop. Re-amping runs on a worker with progress/cancel and makes a new, numbered WAV. The originals remain untouched. Playback is revoked on leaving; a stale decoder cannot autoplay the wrong take. Re-amping and organizing still work without an audio device.
 
-The original looper writes one saturating mix into a growing Vec, has no layer history, seam envelope, or export. Settings lists WAVs but cannot play/re-amp them.
+## How it works and limits
 
-## Implementation checkpoint (19:17 BRT)
+- Live loop banks are per pedal, not a global audio device. Record prepares and touches sufficient memory off the audio thread. Four separate signed accumulators per frame allow independent layer levels and undo after clipping. At 48 kHz: **3.07 MB** for one 4/4 bar at 120 BPM, **46.08 MB** for a 30 s free take, **92.16 MB** at 60 s (decimal; sample cells only). Browsing presets or adding an unarmed pedal allocates no sample bank. Punch spans avoid whole-loop clearing. Playback sums before clipping; 4 ms edge ramps preserve the exact period. Sub-eight-frame diagnostic loops retain their literal sample order. Export reads a sealed generation on a worker; a concurrent edit during snapshotting is rejected rather than publishing mixed generations.
+- The live mono chain preserves loop identity across chain edits and reorders; a duplicated pedal gets its own bank. Unchanged neighboring effects are not rebuilt just because of a transport edit. The GUI reclaims old control-message vectors through a bounded return queue, rather than freeing them on the callback. The optional, separate multichannel helper retains isolated per-channel DSP and prepares replacement chains off-callback; the interactive layer controls/export target the app's mono board.
+- Paired capture pushes one **four-byte** frame into a preallocated bounded `ArrayQueue`. A generation and in-flight producer count separate consecutive takes. The writer drains accepted callbacks before publishing. On queue overflow no later frames are spliced across the gap: the app stops, reports it, and saves the contiguous prefix when one exists. Disk/worker errors are reported; partial output is not listed. Devices cannot be manually switched while recording.
+- Re-amp streams 256-frame blocks through the same PCM DSP used by `offline::render_at(..., RenderLevel::Recorded)` at the original DI drive, native rate and frame count. No second input-gain application, RMS normalization, live looper audio or effect tails from a previous run. Traditional RMS-target `render_at` callers keep their behavior. The file-backed pedals use the selected model/IR; missing selected resources report a render error. A re-amp is not expected to reproduce edits made mid-take or a delay already ringing at Record.
+- Disk outputs use exclusive staging/names. Old root WAVs remain standalone takes (no invented DI). Pair mutations validate both native stems and refuse unrelated contents, symlinks, unsafe names and collisions; delete doesn't recurse. Standalone publication and library link-based mutations require a local filesystem with hard-link support; unsupported operations return an error. Desktop open-folder uses the host file manager; Android has no desktop folder launcher. Preview decodes the selected clip to memory; re-amping streams it.
 
-- Four-layer engine with independent fades/mix, undo and redo, normal/half/reverse playback, free or 1/2/4-bar first take, and worker-side PCM16/24 export. Each live session retains its playhead through chain reorders. The offline chain has no access to that session.
-- Guitar takes now consist of `di.wav` and `processed.wav` inside `<name>.gvatake`; old standalone recordings and Mix WAVs still work. Settings > Recordings supports auditioning either stem, rendering a new WAV through the current board, progress/cancel, rename, confirmed delete and opening the folder. Both recording taps use a single four-byte queue entry per frame.
-- Integrated release workspace check passed (`cargo check --release --locked --offline --workspace --exclude guitar_android`). Cargo environment: `CARGO_BUILD_JOBS=6`, `PKG_CONFIG_PATH=$HOME/.local/alsa-dev/usr/lib/x86_64-linux-gnu/pkgconfig`.
+## Evidence and reproduction
 
-## Live controls and verification checkpoint (19:40 BRT)
+Use the supplied `cargo` wrapper, six jobs, and the local ALSA development pkg-config path. No live GUI, guitar interface, audio server, external model or copyrighted recording is needed.
 
-Add Looper on Pedals. Record starts a free take, or a fixed 1/2/4 bars at the current metronome tempo and meter. Recording begins when pressed, not at a future downbeat. Finish or `L` closes a free take; a fixed take punches out by itself. Overdub and Finish add one independently mixed layer per punch. Undo/Redo walk the layer stack; each layer also has a non-destructive on/off checkbox and volume. New loop and Clear require confirmation on a populated pedal. Export WAV writes one pass to Settings > Recordings, excluding the live guitar. Half-speed doubles the exported duration. PCM24 keeps fractional gain/interpolation/fade values; the source guitar is still PCM16. Export depth is an app preference, while layer gains/mutes, directions and first-take length are preset parameters. Unsaved loop audio is session-only: export to keep it.
+```bash
+cd ~/gva_agents/looper
+export CARGO_BUILD_JOBS=6
+export PKG_CONFIG_PATH="$HOME/.local/alsa-dev/usr/lib/x86_64-linux-gnu/pkgconfig"
+export CARGO_TARGET_DIR="$PWD/target"
+OUT="$(realpath ../looper-out)"
+mkdir -p "$OUT/verify"/{config,data,tmp}
+export TMPDIR="$OUT/verify/tmp" XDG_CONFIG_HOME="$OUT/verify/config" XDG_DATA_HOME="$OUT/verify/data"
+cargo check --release --locked --offline --workspace --exclude guitar_android
+cargo build --release --locked --offline --workspace --exclude guitar_android
+cargo test --release --locked --offline --workspace --exclude guitar_android
+```
 
-The callback checks out a preallocated session on demand. Pressing Record prepares only the needed capacity on the UI thread (48 kHz: 3.07 MB for one 4/4 bar at 120 BPM; 46.08 MB for the default 30 s; 92.16 MB at the absolute 60 s limit). No bank is allocated for browsing presets or an unarmed live pedal. Layer slots are reused by changing the recorded span, not by clearing all their samples. Worker-side WAV export checks a generation counter before publishing. Unchanged neighboring effects no longer restart on transport edits.
+Final Linux release `check` and `build` passed. The full workspace test run passed **464 tests, 0 failures, 15 ignored** (the existing optional benchmarks); see `shipped-{check,build,tests}.log`. The Android check was attempted with `cargo check --release --locked --offline -p guitar_android --target aarch64-linux-android`; `cc-rs` could not find `aarch64-linux-android-clang` (no Android NDK available). No APK or handset run is claimed. `rustc --print cfg --target` confirms native 8/16/32/64-bit and pointer atomics on all three configured Android targets; desktop-only folder opening stays `cfg`-gated.
 
-Current release verification: `cargo test --release --locked --offline --workspace --exclude guitar_android looper` (20 passed), same command with `recorder` (16 passed), and `cargo build --release --locked --offline --workspace --exclude guitar_android` passed. The bipolar fixture (1,000 frames at 10 kHz) measured a 60,000-count raw wrap, 0 after the 4 ms edge ramps, at most 750 counts per adjacent edge sample, and unchanged period. The re-amp equality fixture compared all 789 PCM samples across block boundaries at 44.1 kHz; max error 0. More final measurements below.
+Synthetic assertions (filter with `looper`, `recorder` or `recording_library` in the workspace test command):
+
+| Check | Result |
+|---|---|
+| 1,000-frame ±30,000 fixture at 10 kHz; wrap between two complete passes | Original boundary jump **60,000**, new **0** PCM16 counts; adjacent step in the 4 ms seam ramps ≤750; period still 1,000 |
+| Two bars, 7 beats/bar, 137 BPM, native 44.1 kHz | **270,394 frames**, ending on the audible downbeat; fractional beat clocks do not accumulate integer truncation |
+| Keyboard/renderer, two 3/4 bars at 150 BPM, 48 kHz | **115,200 frames**; next L enters layer 2 rather than re-recording |
+| Overdub through saturation, punch across wrap, undo/redo, per-layer level/mute, branch after undo | Exact PCM fixtures restored, including after opposite-polarity layers exceed the output rails |
+| 16/24-bit WAV, reversed half-speed four-sample loop | Eight output frames; both signed rails correct; a half-PCM16-unit interpolated value retains `0x80` in PCM24's low byte |
+| Paired DI/processed, 2× input gain, muted speakers, active song/click and **wet** analyzer | Both stems byte-exact, frame aligned, `-32768` preserved; analysis still wet |
+| 789-frame 44.1 kHz DI, two PCM rails across block boundary, two-tap delay | Re-amp vs direct `render_at` **max error 0**; bypass WAV byte-identical to DI. Cancel at start, midway or before publication leaves no output |
+
+### DSP budget and callback audit
+
+For a like-for-like baseline, extract the base revision into an **empty scratch directory**, build its original benchmark with the same compiler/profile/dependencies, copy the executable aside, then build this branch. On the laptop the unpinned, pre-seeded executable first measured **206.3 ns/frame** for the full chain at 18:07 BRT (five-run median). That is not the comparator below: CPU load varies substantially on this shared host.
+
+```bash
+mkdir "$OUT/base-319ac4c"
+git archive 319ac4c | tar -x -C "$OUT/base-319ac4c"
+cargo build --release --locked --offline --manifest-path "$OUT/base-319ac4c/Cargo.toml" -p guitar_desktop --bin bench_pedal_chain
+cp target/release/bench_pedal_chain "$OUT/bench-base"
+cargo build --release --locked --offline --workspace --exclude guitar_android
+for i in {1..9}; do
+  if (( i % 2 )); then bins=("$OUT/bench-base" target/release/bench_pedal_chain); else bins=(target/release/bench_pedal_chain "$OUT/bench-base"); fi
+  for bin in "${bins[@]}"; do taskset -c 2 "$bin"; done
+done
+for i in {1..5}; do GVA_BENCH_TAKES=1 taskset -c 2 target/release/bench_pedal_chain; done
+```
+
+Same 128-frame blocks, 48 kHz, one audio-second warmup and five audio-seconds timed. Nine alternating AB/BA pairs pinned to CPU 2; medians in ns/mono frame (`shipped-bench.csv`):
+
+| Chain | Base `319ac4c` | This branch |
+|---|---:|---:|
+| Empty | 0.0 | 0.0 |
+| Single Amp | 23.0 | 22.7 |
+| All 17, idle Looper | 253.5 | 240.5 |
+| Delay + four audible layers, reverse + interpolated half speed | Not available | 30.3 |
+
+The full-chain ranges overlap (174.6–295.3 vs 207.9–282.1). This is budget evidence, **not a speedup claim**: the new full-chain median used about 1.15% of 20,833 ns/frame. The counted allocator observed **zero allocations and zero frees** in 12 live looper edits, during record/overdub/playback, and during 48,000 paired capture frames after warmup. `OfflineOutput` and CPAL share the same mix/record routine. The guitar-only path uses fixed scratch and does not take the song-player lock. Structural changes (including adding/removing a pedal) and rebuilding a changed non-looper DSP can still allocate, and an *active* tab/preview uses the player's nonblocking `try_lock`; this is not a hard-real-time certification of the entire app or driver.
+
+Disk-inclusive re-amp benchmark: 30 s, 1,440,000 frames of generated 110 Hz PCM16 through factory **Blues Crunch**, including opening, reading and publishing the WAV. Median **105.9 ms / 283.3× realtime**, five runs; `shipped-reamp-five.txt`. Each run verifies frame count and WAV format and removes its fixture. Development-window measurements are retained separately: `baseline-bench.txt` (five unpinned seeded runs), `bench-interleaved-first.txt` (five unpinned seeded/development pairs), `bench-paired.csv` / `bench-final-paired.csv` (earlier iterations of the nine-pair protocol), and `reamp-five.txt` (earlier five re-amps). Use the `shipped-*` measurements above for the final revision.
+
+### UI evidence
+
+```bash
+cargo build --release --locked --offline --manifest-path tools/ui_snapshots/Cargo.toml
+for lang in en pt; do GVA_SNAPSHOT_LANG="$lang" target/release/ui_snapshots "$OUT/shots-$lang" looper; done
+```
+
+`shots-{en,pt}/looper_{layers,takes}_{dark,light}_{wide,phone}.png`: **16 images** at 1280×820 and 390×844, rendered and visually inspected. The harness records a 2.00 s base from the card, punches a 65% overdub via L, checks the live layer count, clicks export and checks the actual library WAV. It checks that Export/Re-amp are inside the viewport in both layouts. It also exercises the library's real re-amp/rename/keep/confirmed-delete buttons and checks the new PCM against the DI. On Linux a process-local `xdg-open` stand-in checks that Open folder passes the correct scratch directory as one argument without opening a graphical window (`opener-{en,pt}.log`). Playback buttons in these no-device screenshots are intentionally disabled; worker/playback tests verify the stems using the shared song renderer instead of claiming a speaker test.
+
+## Integration notes
+
+- Shared-file hooks: `shared/pedals.rs` (compatible Looper prefs + skipped runtime handles), `shared/settings.rs` (`UiPrefs::loop_pcm24`, default false), `frontend/gui.rs`, `frontend/devices.rs`, `frontend/ui/{mod,pedals,pedalboard,settings_page}.rs`. The MIDI action remains `LooperCycle`; no binding schema change. Merge the `Page::Pedalboard`, recorder and `DeviceManager` hooks alongside neighboring UI/MIDI work. New modules keep the feature-specific controls, file handling and DSP separate. No changes to the shared roadmaps, papers or changelog.
+- Suggested CHANGELOG: “Build four-layer guitar loops with per-layer mix and undo/redo, metronome-length takes, reverse/half-speed playback and 16/24-bit WAV export.” “Record paired DI and processed takes, audition them and render a new tone through the current pedalboard without replacing the original.”
+- ROADMAP status: live layered mono looper and local DI re-amping implemented. Not included: saving/restoring a multitrack loop project, quantizing the **start** to a future downbeat, multichannel take files or DAW-style tail extension.
+- Promo scene to add: at 120 BPM start a one-bar phrase, punch a higher part with L, pull down Dub 1, flip Half-speed + Reverse, export; cut to Recordings, re-amp a DI with a changed amp and audition the two tones.
+- Resume: run the commands above, then smoke-test Ctrl+R, latency and file-manager opening with actual audio hardware on a target OS. No physical audio device or graphical file manager was opened in this session.
