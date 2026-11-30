@@ -137,18 +137,24 @@ fn posteriors(path: &Path, samples: usize) -> Result<guitar_crnn::Posteriors> {
         )
         .into());
     }
+    Ok(decode_posteriors(&bytes, t))
+}
+
+/// Decode a shape-checked buffer: four contiguous planes of little-endian f32.
+pub(super) fn decode_posteriors(bytes: &[u8], t: usize) -> guitar_crnn::Posteriors {
+    const ROW: usize = 88 * 4;
     let plane = |i: usize| {
         bytes[i * t * ROW..(i + 1) * t * ROW]
             .chunks_exact(ROW)
             .map(row)
             .collect()
     };
-    Ok(guitar_crnn::Posteriors {
+    guitar_crnn::Posteriors {
         onset: plane(0),
         offset: plane(1),
         frame: plane(2),
         velocity: plane(3),
-    })
+    }
 }
 
 fn contours(cache: &Path, audio: &Mono) -> Result<basic_pitch::Posteriors> {

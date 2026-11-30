@@ -197,7 +197,6 @@ pub fn posteriors(
     progress: &mut dyn FnMut(f32),
     cancel: &AtomicBool,
 ) -> Result<Posteriors, String> {
-    let model = model(model_path)?;
     let margin = MARGIN_FRAMES;
     let keep = SEGMENT_FRAMES - 1; // the extra `center` frame is dropped
     let hop = (keep - 2 * margin) * (SAMPLE_RATE as usize / FRAME_RATE as usize);
@@ -206,6 +205,16 @@ pub fn posteriors(
     } else {
         (audio.len() - SEGMENT).div_ceil(hop) + 1
     };
+    let total_frames = (audio.len() as f64 / SAMPLE_RATE as f64 * FRAME_RATE).ceil() as usize + 1;
+    #[cfg(test)]
+    if let Some(root) = std::env::var_os("GVA_EVAL_CRNN_POSTS") {
+        super::check(cancel)?;
+        let frames = total_frames.min(keep + (segments - 1) * (keep - 2 * margin));
+        let post = super::eval_cached_exports::load(Path::new(&root), model_path, audio, frames)?;
+        progress(1.0);
+        return Ok(post);
+    }
+    let model = model(model_path)?;
     let results = super::parallel_map(
         segments,
         MAX_THREADS,
@@ -213,7 +222,6 @@ pub fn posteriors(
         progress,
         cancel,
     )?;
-    let total_frames = (audio.len() as f64 / SAMPLE_RATE as f64 * FRAME_RATE).ceil() as usize + 1;
     let mut post = Posteriors::default();
     for (i, segment) in results.into_iter().enumerate() {
         let [onset, offset, frame, velocity] = segment;

@@ -33,6 +33,8 @@ pub mod beats;
 #[cfg(test)]
 mod eval;
 #[cfg(test)]
+mod eval_cached_exports;
+#[cfg(test)]
 mod eval_saved_tabs;
 pub mod fingering_net;
 pub mod guitar_crnn;
