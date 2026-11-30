@@ -42,25 +42,26 @@ enum Policy {
 /// The archived baseline keeps its separate, plain extract_notes call.
 fn production_notes(
     post: &guitar_crnn::Posteriors,
-    params: &guitar_crnn::CrnnParams,
-    _samples_16k: &[f32],
-    _part: &TrackInfo,
+    decoder: &guitar_crnn::Decoder,
 ) -> Vec<NoteEstimate> {
-    guitar_crnn::extract_notes(post, params)
+    decoder.extract(post)
 }
 
-fn params(s: &Setting) -> Result<guitar_crnn::CrnnParams> {
-    let mut p = guitar_crnn::CrnnParams::guitar();
+fn decoder(s: &Setting) -> Result<guitar_crnn::Decoder> {
+    // This is the identity of the saved posterior file, not the installed model.
+    let engine = match s.model.as_str() {
+        "gaps" => guitar_crnn::ENGINE_NAME,
+        "electric" => guitar_crnn::ELECTRIC_ENGINE_NAME,
+        _ => return Err("expected gaps/electric".into()),
+    };
+    let mut decoder = guitar_crnn::Decoder::for_guitar(engine, matches!(s.policy, Policy::Production));
+    let p = &mut decoder.params;
     p.onset_threshold = s.onset.unwrap_or(p.onset_threshold);
     p.frame_threshold = s.frame.unwrap_or(p.frame_threshold);
-    if !matches!(s.model.as_str(), "gaps" | "electric")
-        || [p.onset_threshold, p.frame_threshold]
-            .iter()
-            .any(|x| !(0.0..=1.0).contains(x))
-    {
-        return Err("expected gaps/electric and thresholds in [0,1]".into());
+    if [p.onset_threshold, p.frame_threshold].iter().any(|x| !(0.0..=1.0).contains(x)) {
+        return Err("expected thresholds in [0,1]".into());
     }
-    Ok(p)
+    Ok(decoder)
 }
 
 fn spec(notes: &[NoteEstimate], legacy: bool) -> arrange::InstrumentSpec {
@@ -361,16 +362,16 @@ fn song(run: &Run, s: &Setting, id: &str, name: &str) -> Result<()> {
         let diag = notes_dir.join(&key);
         let pruned = {
             let samples = audio.at(guitar_crnn::SAMPLE_RATE);
-            let p = params(s)?;
+            let decoder = decoder(s)?;
             let post = posteriors(&post_path, samples.len())?;
             let raw = match s.policy {
-                Policy::Baseline => guitar_crnn::extract_notes(&post, &p),
-                Policy::Production => production_notes(&post, &p, &samples, info),
+                Policy::Baseline => guitar_crnn::extract_notes(&post, &decoder.params),
+                Policy::Production => production_notes(&post, &decoder),
             };
             dump(&diag, "raw", &raw)?;
             let merged = guitar_crnn::merge_unstruck_repeats(raw, &post, &samples);
             dump(&diag, "merged", &merged)?;
-            let (ratio, overtone) = Engine::GuitarCrnn(post_path, p, "cached CRNN").pruning();
+            let (ratio, overtone) = Engine::GuitarCrnn(post_path, decoder, "cached CRNN").pruning();
             prune_weak(merged, ratio, overtone)
         };
         dump(&diag, "pruned", &pruned)?;
@@ -478,7 +479,7 @@ fn replay_saved_tabs() -> Result<()> {
     }
     let s: Setting =
         serde_json::from_slice(&fs::read(file(&root.join(format!("{setting}.json")))?)?)?;
-    params(&s)?;
+    decoder(&s)?;
     let dev = fs::read_to_string(file(&out.join("dev.tsv"))?)?;
     let allowed: Vec<_> = dev
         .lines()
@@ -523,6 +524,19 @@ fn replay_saved_tabs() -> Result<()> {
         return Err("incomplete replay (see SKIP lines)".into());
     }
     Ok(())
+}
+
+#[test]
+fn saved_production_uses_the_decoder_for_the_archived_model() {
+    for (model, engine) in [
+        ("gaps", guitar_crnn::ENGINE_NAME),
+        ("electric", guitar_crnn::ELECTRIC_ENGINE_NAME),
+    ] {
+        let mut s: Setting = serde_json::from_value(serde_json::json!({"model": model})).unwrap();
+        assert_eq!(decoder(&s).unwrap(), guitar_crnn::Decoder::for_guitar(engine, true));
+        s.policy = Policy::Baseline;
+        assert_eq!(decoder(&s).unwrap(), guitar_crnn::Decoder::for_guitar(engine, false));
+    }
 }
 
 #[test]

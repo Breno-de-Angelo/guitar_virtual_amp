@@ -264,6 +264,67 @@ impl CrnnParams {
     }
 }
 
+/// Raw-note decoder for one guitar part. Its settings are part of the eval cache key.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Decoder {
+    pub(super) params: CrnnParams,
+    power08: bool,
+}
+
+impl Decoder {
+    pub(super) fn for_guitar(resolved_engine: &str, separated: bool) -> Self {
+        let mut params = CrnnParams::guitar();
+        if separated && resolved_engine == ELECTRIC_ENGINE_NAME {
+            params.onset_threshold = 0.15;
+            params.frame_threshold = 0.075;
+        }
+        Self {
+            params,
+            power08: separated && resolved_engine == ENGINE_NAME,
+        }
+    }
+
+    pub(super) fn extract(&self, post: &Posteriors) -> Vec<NoteEstimate> {
+        let mut stock = extract_notes(post, &self.params);
+        if !self.power08 || stock.is_empty() {
+            return stock;
+        }
+        // Decode every low onset (even a sub-.08 peak can end a preceding note),
+        // but admit only peaks supported by the stock notes of this part.
+        let low = CrnnParams {
+            onset_threshold: 0.05,
+            frame_threshold: 0.03,
+            ..self.params
+        };
+        let weak = extract_matching(post, &low, |start, pitch, peak| {
+            if peak <= 0.08 {
+                return false;
+            }
+            // Include exactly 50 ms in either direction even when the two
+            // sub-frame times round to opposite sides of the boundary.
+            let latest = |t: f64| (t + 0.05).next_up();
+            let from = stock.partition_point(|n| latest(n.start) < start);
+            let until = latest(start);
+            let mut near = stock[from..].iter().take_while(|n| n.start <= until);
+            !near.clone().any(|n| n.start == start && n.pitch == pitch)
+                && near.any(|n| matches!(pitch.abs_diff(n.pitch), 5 | 7 | 12 | 19))
+        });
+        if !weak.is_empty() {
+            stock.extend(weak);
+            stock.sort_by(|a, b| a.start.total_cmp(&b.start).then(a.pitch.cmp(&b.pitch)));
+            // A distinct supported re-strike may lie inside a stock sustain.
+            // Keep both attacks; shorten only the tail that crosses the next one.
+            let mut next = [f64::INFINITY; 128];
+            for note in stock.iter_mut().rev() {
+                let next = &mut next[note.pitch as usize];
+                note.end = note.end.min(*next);
+                *next = note.start;
+            }
+        }
+        stock
+    }
+}
+
 /// Peaks of a regression curve above `threshold` that rise and fall
 /// monotonically over `neighbour` frames on each side, with their sub-frame
 /// shift (Kong et al., Section III-D).
@@ -298,6 +359,14 @@ fn regression_peaks(x: &[f32], threshold: f32, neighbour: usize) -> Vec<(usize, 
 /// the offset peak or where the frame activity drops (whichever the
 /// reference rule picks), or at the next onset of the same pitch.
 pub fn extract_notes(post: &Posteriors, params: &CrnnParams) -> Vec<NoteEstimate> {
+    extract_matching(post, params, |_, _, _| true)
+}
+
+fn extract_matching(
+    post: &Posteriors,
+    params: &CrnnParams,
+    keep: impl Fn(f64, u8, f32) -> bool,
+) -> Vec<NoteEstimate> {
     let n = post.len();
     let lo = params.min_pitch.saturating_sub(LOWEST_MIDI) as usize;
     let hi = (params.max_pitch.saturating_sub(LOWEST_MIDI) as usize).min(PITCHES - 1);
@@ -323,14 +392,15 @@ pub fn extract_notes(post: &Posteriors, params: &CrnnParams) -> Vec<NoteEstimate
         let mut push = |bgn: usize, onset_shift: f64, fin: usize, offset_shift: f64| {
             let start = (bgn as f64 + onset_shift) / FRAME_RATE;
             let end = (fin as f64 + offset_shift) / FRAME_RATE;
-            if end - start >= params.min_duration {
+            let pitch = p as u8 + LOWEST_MIDI;
+            if end - start >= params.min_duration && keep(start, pitch, onset_curve[bgn]) {
                 let frames = &post.frame[bgn..=fin.min(n - 1)];
                 let activity =
                     frames.iter().map(|f| f[p]).sum::<f32>() / frames.len().max(1) as f32;
                 notes.push(NoteEstimate {
                     start,
                     end,
-                    pitch: p as u8 + LOWEST_MIDI,
+                    pitch,
                     // Loudness for the arrangement: the model's velocity,
                     // tempered by how clearly the note sounds.
                     amplitude: (post.velocity[bgn][p] * 0.5 + activity * 0.5).clamp(0.0, 1.0),
@@ -578,6 +648,68 @@ mod tests {
         for (k, v) in [(0, 1.0), (1, 0.6), (2, 0.3)] {
             curve[at + k][p] = curve[at + k][p].max(v);
             curve[at - k][p] = curve[at - k][p].max(v);
+        }
+    }
+
+    fn hit(post: &mut Posteriors, at: usize, end: usize, pitch: u8, peak: f32, frame: f32) {
+        let p = (pitch - LOWEST_MIDI) as usize;
+        post.onset[at][p] = peak;
+        for f in &mut post.frame[at..end] {
+            f[p] = f[p].max(frame);
+        }
+    }
+
+    #[test]
+    fn power08_adds_only_stock_supported_peaks_in_time_pitch_order() {
+        let mut post = empty(120);
+        hit(&mut post, 23, 80, 52, 0.9, 0.7);
+        hit(&mut post, 23, 80, 59, 0.7, 0.6);
+        // The weak decode of the stock 52 lasts longer: the stock copy must win.
+        for f in &mut post.frame[80..90] {
+            f[(52 - LOWEST_MIDI) as usize] = 0.06;
+        }
+        for (at, pitch) in [(18, 33), (22, 45), (23, 64), (28, 57)] {
+            hit(&mut post, at, at + 10, pitch, 0.081, 0.04);
+        }
+        hit(&mut post, 28, 70, 62, 0.25, 0.06); // only a weak 57 could support it
+        hit(&mut post, 29, 70, 71, 0.25, 0.06); // stock still sounds, but starts too early
+        hit(&mut post, 23, 70, 47, 0.08, 0.06); // strict peak cutoff
+        let stock = extract_notes(&post, &CrnnParams::guitar());
+        let notes = Decoder::for_guitar(ENGINE_NAME, true).extract(&post);
+        assert_eq!(notes.iter().map(|n| n.pitch).collect::<Vec<_>>(), [33, 45, 52, 59, 64, 57]);
+        assert_eq!(&notes[2..4], &stock); // exact peaks, amplitudes and ends
+
+        // Neither an isolated/DI input nor a custom checkpoint uses chord support.
+        for (engine, separated) in [(ENGINE_NAME, false), (CUSTOM_ENGINE_NAME, true)] {
+            assert_eq!(Decoder::for_guitar(engine, separated).extract(&post), stock);
+        }
+    }
+
+    #[test]
+    fn power08_keeps_stock_attack_and_distinct_supported_restrike() {
+        let mut post = empty(100);
+        hit(&mut post, 40, 90, 52, 0.9, 0.7);
+        hit(&mut post, 43, 90, 52, 0.12, 0.7);
+        hit(&mut post, 65, 90, 52, 0.06, 0.7);
+        hit(&mut post, 46, 80, 59, 0.9, 0.7);
+        // In the low decode the first attack is too short and disappears. In
+        // stock it sustains across the second attack: keep both, without overlap.
+        let notes = Decoder::for_guitar(ENGINE_NAME, true).extract(&post);
+        let times: Vec<_> = notes.iter().map(|n| (n.pitch, n.start, n.end)).collect();
+        assert_eq!(times, [(52, 0.40, 0.43), (52, 0.43, 0.64), (59, 0.46, 0.80)]);
+    }
+
+    #[test]
+    fn only_separated_builtin_electric_lowers_the_plain_thresholds() {
+        let mut post = empty(100);
+        hit(&mut post, 20, 40, 52, 0.16, 0.08);
+        hit(&mut post, 20, 40, 59, 0.15, 0.08); // threshold is strict
+        hit(&mut post, 60, 80, 57, 0.25, 0.07); // insufficient frame activity
+        let electric = Decoder::for_guitar(ELECTRIC_ENGINE_NAME, true).extract(&post);
+        assert_eq!(electric.iter().map(|n| n.pitch).collect::<Vec<_>>(), [52]);
+        // Two weak notes do not bootstrap each other in GAPS; no strong notes here.
+        for (engine, separated) in [(ENGINE_NAME, true), (ELECTRIC_ENGINE_NAME, false)] {
+            assert!(Decoder::for_guitar(engine, separated).extract(&post).is_empty());
         }
     }
 

@@ -306,7 +306,7 @@ pub fn installed_models() -> InstalledModels {
 /// Engine name of the guitar notes model for `choice`, as recorded in
 /// the tab's metadata.
 pub fn guitar_engine_name(choice: guitar_crnn::GuitarModel) -> &'static str {
-    guitar_engine(choice).name()
+    guitar_engine(choice, false).name()
 }
 
 /// Note transcription model for a stem.
@@ -314,7 +314,7 @@ pub fn guitar_engine_name(choice: guitar_crnn::GuitarModel) -> &'static str {
 enum Engine {
     BasicPitch(NoteParams),
     /// Guitar CRNN at this ONNX path, with its engine name.
-    GuitarCrnn(PathBuf, guitar_crnn::CrnnParams, &'static str),
+    GuitarCrnn(PathBuf, guitar_crnn::Decoder, &'static str),
 }
 
 impl Engine {
@@ -338,11 +338,11 @@ impl Engine {
 
 /// The guitar CRNN `choice` when installed (GAPS when the electric one
 /// isn't; unless `GVA_GUITAR_ENGINE=basic-pitch`), else Basic Pitch.
-fn guitar_engine(choice: guitar_crnn::GuitarModel) -> Engine {
+fn guitar_engine(choice: guitar_crnn::GuitarModel, separated_guitar: bool) -> Engine {
     let forced_basic = std::env::var("GVA_GUITAR_ENGINE").is_ok_and(|v| v == "basic-pitch");
     match guitar_crnn::find_model_for(choice) {
         Some((path, name)) if !forced_basic => {
-            Engine::GuitarCrnn(path, guitar_crnn::CrnnParams::guitar(), name)
+            Engine::GuitarCrnn(path, guitar_crnn::Decoder::for_guitar(name, separated_guitar), name)
         }
         _ => Engine::BasicPitch(NoteParams::guitar()),
     }
@@ -417,10 +417,10 @@ fn transcribe_stem_uncached(
             let notes = basic_pitch::extract_notes(&post, params);
             Ok((notes, Some(post)))
         }
-        Engine::GuitarCrnn(path, params, _) => {
+        Engine::GuitarCrnn(path, decoder, _) => {
             let samples = audio.at(guitar_crnn::SAMPLE_RATE);
             let post = guitar_crnn::posteriors(path, &samples, &mut report, cancel)?;
-            let notes = guitar_crnn::extract_notes(&post, params);
+            let notes = decoder.extract(&post);
             Ok((guitar_crnn::merge_unstruck_repeats(notes, &post, &samples), None))
         }
     }
@@ -442,7 +442,7 @@ pub fn guitar_notes(
     };
     let (base, share) = Stage::Guitar.span(false);
     let mut report = |p: Progress| progress(((p.overall - base) / share).clamp(0.0, 1.0));
-    let (notes, _) = transcribe_stem(&audio, &guitar_engine(choice), Stage::Guitar, false, &mut report, cancel)?;
+    let (notes, _) = transcribe_stem(&audio, &guitar_engine(choice, false), Stage::Guitar, false, &mut report, cancel)?;
     Ok(notes)
 }
 
@@ -1246,7 +1246,7 @@ pub fn run(
     let rhythm = track_rhythm(&mix, drums_audio.as_ref(), cancel)?;
     check(cancel)?;
 
-    let guitar_engine = guitar_engine(request.guitar_model);
+    let guitar_engine = guitar_engine(request.guitar_model, guitar_stem.is_some());
     let bass_engine = Engine::BasicPitch(NoteParams::bass());
     let guitar_parts = match guitar_audio {
         Some(audio) => transcribe_guitars(
