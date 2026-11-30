@@ -231,7 +231,7 @@ impl DeviceManager {
             output_stream: setup.output_stream.take(),
             input_tx: setup.input_tx.clone(),
             shared: setup.output_shared(),
-            buffer_frames: settings.buffer_frames.unwrap_or(GLOBAL_CONFIG.buffer_size as u32),
+            buffer_frames: settings.audio_buffer_frames(),
             configured_latency_secs: setup.configured_latency_secs,
             switching: None,
             refreshing_inputs: None,

@@ -302,7 +302,7 @@ impl AudioApp {
     ) -> Self {
         i18n::set_language(settings.ui.language.resolve());
         let (tx, rx) = crossbeam::channel::bounded(VISUALIZER_CHANNEL_SAMPLES);
-        let frames = settings.buffer_frames.unwrap_or(crate::shared::config::GLOBAL_CONFIG.buffer_size as u32);
+        let frames = settings.audio_buffer_frames();
         match open(tx.clone(), settings.input_device.as_deref(), settings.output_device.as_deref(), frames) {
             Ok(setup) => Self::new(rx, setup, settings),
             Err(reason) => {

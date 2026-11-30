@@ -215,6 +215,15 @@ pub struct AppSettings {
     pub tone_guitar: Option<crate::tone::GuitarCalibration>,
 }
 
+impl AppSettings {
+    /// The host may report a much larger maximum than a useful real-time buffer.
+    /// A hand-edited setting must not request a multi-gigabyte audio callback.
+    pub fn audio_buffer_frames(&self) -> u32 {
+        use super::config::{BUFFER_SIZE_OPTIONS_FRAMES as FRAMES, GLOBAL_CONFIG};
+        self.buffer_frames.unwrap_or(GLOBAL_CONFIG.buffer_size as u32).clamp(FRAMES[0], FRAMES[FRAMES.len() - 1])
+    }
+}
+
 const SETTINGS_SUBPATH: &str = "guitar_virtual_amp/settings.json";
 
 /// Resolves the per-platform settings file path via `dirs::config_dir()`.
@@ -357,6 +366,13 @@ pub(crate) fn settings_warning() -> Option<SettingsWarning> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn audio_buffer_requests_stay_in_the_app_range() {
+        for (stored, frames) in [(None, 1024), (Some(0), 32), (Some(256), 256), (Some(u32::MAX), 4096)] {
+            assert_eq!(AppSettings { buffer_frames: stored, ..Default::default() }.audio_buffer_frames(), frames);
+        }
+    }
 
     #[test]
     fn round_trips_through_json() {
