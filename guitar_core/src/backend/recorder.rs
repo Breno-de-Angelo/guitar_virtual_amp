@@ -193,7 +193,7 @@ fn keep_part(stage: NamedTempFile, reason: String) -> String {
 const WAV_FRAME_LIMIT: u64 = (u32::MAX as u64 - 36) / 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum End { Stopped, Disconnected, SizeLimit }
+enum End { Stopped, Disconnected, Stalled, SizeLimit }
 
 struct Written {
     frames: u64,
@@ -204,6 +204,7 @@ fn write_take<W: Write + Seek>(
     mut writer: hound::WavWriter<W>, rx: Receiver<f32>, stop: &AtomicBool, frame_limit: u64,
 ) -> Result<Written, String> {
     let mut frames = 0;
+    let mut idle_since = None;
     let end = loop {
         // Once stop closes the tap, drain *all* admitted frames. Unlike
         // try_iter(), try_recv() distinguishes a clean drain from a lost input.
@@ -215,8 +216,21 @@ fn write_take<W: Write + Seek>(
             }
         } else {
             match rx.recv_timeout(Duration::from_millis(50)) {
-                Ok(sample) => sample,
-                Err(RecvTimeoutError::Timeout) => continue,
+                Ok(sample) => {
+                    idle_since = None;
+                    sample
+                }
+                Err(RecvTimeoutError::Timeout) => {
+                    // DeviceManager keeps the sender for retries. If callbacks stop
+                    // after a disconnect, the channel stays connected but no frames
+                    // arrive (even a silent functioning device sends zero samples).
+                    if idle_since.get_or_insert_with(Instant::now).elapsed() >= Duration::from_secs(2)
+                        && !stop.load(Ordering::Acquire)
+                    {
+                        break End::Stalled;
+                    }
+                    continue;
+                }
                 Err(RecvTimeoutError::Disconnected) => break End::Disconnected,
             }
         };
@@ -236,6 +250,7 @@ fn incomplete_message(lang: Language, end: End, dropped: u64, recovered: Option<
         Language::English => (
             match end {
                 End::Disconnected => "Recording input disconnected.",
+                End::Stalled => "Audio stopped reaching the recorder. Check the output device.",
                 End::SizeLimit => "WAV size limit reached.",
                 End::Stopped => "Incomplete take.",
             },
@@ -244,6 +259,7 @@ fn incomplete_message(lang: Language, end: End, dropped: u64, recovered: Option<
         Language::Portuguese => (
             match end {
                 End::Disconnected => "A entrada da gravação foi desconectada.",
+                End::Stalled => "O áudio parou de chegar ao gravador. Confira o dispositivo de saída.",
                 End::SizeLimit => "A gravação atingiu o limite de tamanho do WAV.",
                 End::Stopped => "Gravação incompleta.",
             },
@@ -506,6 +522,28 @@ mod tests {
         assert_eq!(pcm(&partial), [i16::MAX]);
         assert!(!path.exists());
         assert!(list_recordings(dir.path()).is_empty());
+    }
+
+    #[test]
+    fn stopped_callbacks_preserve_partial_audio_even_with_a_connected_sender() {
+        let dir = tempfile::tempdir().unwrap();
+        let (tx, rx) = record_channel();
+        let mut recorder = Recorder::new(rx, Arc::default());
+        let path = recorder.start(dir.path(), RecordSource::Mix, 48_000).unwrap();
+        tx.send(0.0).unwrap();
+        tx.send(1.0).unwrap();
+        // No more callbacks, but the app still owns the sender for the next device.
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while !recorder.worker_finished() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(recorder.worker_finished(), "the UI must be able to report a stalled stream");
+        let error = recorder.stop().unwrap().unwrap_err();
+        let partial = path.with_extension("wav.partial");
+        assert!(error.contains(partial.to_str().unwrap()));
+        assert_eq!(pcm(&partial), [0, i16::MAX]);
+        assert!(list_recordings(dir.path()).is_empty());
+        drop(tx);
     }
 
     #[test]
