@@ -129,7 +129,7 @@ fn write_soundfont(scratch: &Path) -> PathBuf {
 
 /// Deterministic dry guitar: a picked fundamental and two partials, with a
 /// continuous oscillator phase through the glide. Both notes start in tune.
-fn guitar_di(rate: f64, vibrato: bool) -> Vec<i16> {
+fn guitar_di(rate: f64, vibrato: bool, corrected: bool) -> Vec<i16> {
     let beat = (60.0 / BPM * rate).round() as usize;
     let mut di = vec![0; FRETS.len() * beat];
     for (i, fret) in FRETS.into_iter().enumerate() {
@@ -140,8 +140,8 @@ fn guitar_di(rate: f64, vibrato: bool) -> Vec<i16> {
             let position = 12.0 * j as f64 / beat as f64;
             let t = j as f64 / rate;
             let modulation = if vibrato {
-                0.32 * (TAU * (if i == 1 { 5.5 } else { 9.5 }) * t).sin()
-            } else if i == 1 { 2.0 * ((position - 2.0) / 3.0).clamp(0.0, 1.0) } else { 0.0 };
+                0.32 * (TAU * (if i == 1 || corrected { 5.5 } else { 9.5 }) * t).sin()
+            } else if i == 1 || corrected { 2.0 * ((position - 2.0) / 3.0).clamp(0.0, 1.0) } else { 0.0 };
             let hz = 440.0 * 2.0f64.powf((root + modulation - 69.0) / 12.0);
             let release = ((beat - j) as f64 / (0.015 * rate)).min(1.0);
             let envelope = (t / 0.005).min(1.0) * (-1.5 * t).exp() * release;
@@ -249,7 +249,36 @@ fn shot(dir: &Path, name: &str, size: egui::Vec2, settings: AppSettings, di: &[i
         let bends: Vec<_> = visible_text(&app).filter_map(|(s, color)| (s == "full").then_some(color)).collect();
         assert!(matches!(bends.as_slice(), [hit, miss] if hit.g() > hit.r() && miss.r() > miss.g()), "{name}: wrong bend marks: {bends:?}");
     }
+    let retry = match vibrato {
+        true => tr("Retry Vibrato · bar 1", "Repetir Vibrato · compasso 1"),
+        false => tr("Retry Bend · bar 1", "Repetir Bend · compasso 1"),
+    };
+    assert!(labels.contains(&retry), "{name}: retry button not visible: {labels:?}");
     save(&mut app, dir, name);
+
+    // One click from pause (dark theme) or during playback (light theme).
+    // The missed gesture is at 1.5 s: retry just the second note from 1.0 s.
+    let paused = name.contains("_dark_");
+    if paused { player.pause(); app.step(); }
+    click(&mut app, retry);
+    let landed = player.status().score_secs();
+    let error = (landed - 1.0).abs() * f64::from(rate);
+    assert!(player.status().playing() && error <= 1.0, "{name}: retry landed at {landed}, error {error} frames");
+    let corrected = guitar_di(f64::from(rate), vibrato, true);
+    for block in corrected[(landed * f64::from(rate)).round() as usize..].chunks(BLOCK) {
+        for &sample in block { input.try_send(sample).expect("unbroken retry DI"); }
+        output.render(block.len());
+        app.step();
+    }
+    app.get_by_label(check).scroll_to_me();
+    app.run_steps(3);
+    let summary: Vec<_> = visible_text(&app).map(|(s, _)| s).collect();
+    assert!(summary.iter().any(|s| s.starts_with(prefix) && s.contains("2/3")), "{name}: replay score not preserved: {summary:?}");
+    assert!(app.query_by_label(retry).is_none(), "{name}: resolved miss is still offered");
+    let marks: Vec<_> = visible_text(&app).filter(|(s, _)| if vibrato { *s == "8" || *s == "10" } else { *s == "full" }).collect();
+    assert!(marks.len() == 2 && marks.iter().all(|(_, c)| c.g() > c.r()), "{name}: expected both frets visible and green: {marks:?}");
+    println!("{name}: from_paused={paused}, retry actions=1, start={landed:.9} s, seek error={error:.3} samples, score 1/2 -> 2/3; resolved button gone");
+    save(&mut app, dir, &format!("{name}_retried"));
 }
 
 pub(super) fn shots(dir: &Path, scratch: &Path, wet_monitor: bool, vibrato: bool) {
@@ -258,7 +287,7 @@ pub(super) fn shots(dir: &Path, scratch: &Path, wet_monitor: bool, vibrato: bool
     let bank = write_soundfont(scratch);
     let lang = language();
     let suffix = if lang == LanguagePref::Portuguese { "pt" } else { "en" };
-    let di = guitar_di(f64::from(GLOBAL_CONFIG.sample_rate), vibrato);
+    let di = guitar_di(f64::from(GLOBAL_CONFIG.sample_rate), vibrato, false);
     for (layout, size) in [("wide", WIDE), ("phone", PHONE)] {
         for (mode, theme) in [("dark", ThemePref::Dark), ("light", ThemePref::Light)] {
             let mut settings = AppSettings::default();

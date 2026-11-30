@@ -1,3 +1,4 @@
+mod retry;
 mod vibrato_readout;
 
 use super::*;

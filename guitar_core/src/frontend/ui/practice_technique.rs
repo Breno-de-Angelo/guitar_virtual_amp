@@ -1,12 +1,29 @@
 //! Articulation results in the practice card and on the fret. The written
 //! technique and the ordinary bar heat map remain legible underneath.
 
-use crate::frontend::lib::practice_technique::{LastTechnique, TechniquePractice, VibratoCue};
+use crate::frontend::lib::practice_technique::{
+    LastTechnique, RetryTarget, TechniquePractice, VibratoCue,
+};
 use crate::shared::i18n::tr;
 use crate::trf;
 use eframe::egui::{Color32, Painter, Pos2, Stroke, Ui, vec2};
 
-pub(super) fn controls(ui: &mut Ui, enabled: &mut bool, session: &TechniquePractice) -> bool {
+fn retry(ui: &mut Ui, target: RetryTarget, active_loop: Option<(f64, f64)>) -> Option<f64> {
+    let start = target.start(active_loop);
+    let bar = target.bar + 1;
+    let name = target.name;
+    let button = ui.add_enabled(start.is_some(), eframe::egui::Button::new(trf!("Retry {name} · bar {bar}", "Repetir {name} · compasso {bar}")))
+        .on_hover_text(tr("Replay the latest missed technique with a short lead-in. Speed, count-in, loop and score are kept.", "Repita a última técnica pendente com uma breve preparação. Velocidade, contagem, loop e pontuação são mantidos."))
+        .on_disabled_hover_text(tr("This gesture is outside the current loop. Turn the loop off or extend it to retry.", "Essa técnica está fora do loop atual. Desligue ou amplie o loop para repetir."));
+    button.clicked().then_some(start).flatten()
+}
+
+pub(super) fn controls(
+    ui: &mut Ui,
+    enabled: &mut bool,
+    session: &TechniquePractice,
+    active_loop: Option<(f64, f64)>,
+) -> (bool, Option<f64>) {
     // Keep this available on tracks made entirely of dead notes/harmonics,
     // for which the pitch-only session may have no beats at all.
     ui.horizontal_wrapped(|ui| {
@@ -15,6 +32,7 @@ pub(super) fn controls(ui: &mut Ui, enabled: &mut bool, session: &TechniquePract
                 "Check how isolated notes are played before the pedals, without changing what you hear. A check mark means hit; a cross means miss. Changing this starts a fresh score.",
                 "Avalia as notas isoladas antes dos pedais, sem mudar o que você ouve. O visto indica acerto; a cruz, erro. Mudar esta opção zera a pontuação.",
             )).changed();
+        let mut replay = None;
         if session.enabled() {
             let (right, judged) = session.counts();
             ui.strong(trf!("Techniques: {right}/{judged}", "Técnicas: {right}/{judged}")).on_hover_text(tr(
@@ -28,8 +46,11 @@ pub(super) fn controls(ui: &mut Ui, enabled: &mut bool, session: &TechniquePract
             if let Some(last) = session.last() {
                 ui.label(feedback(&last)).on_hover_text(last.hint);
             }
+            if *enabled && let Some(target) = session.retry_target() {
+                replay = retry(ui, target, active_loop);
+            }
         }
-        changed
+        (changed, replay)
     }).inner
 }
 

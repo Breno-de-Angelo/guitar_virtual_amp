@@ -256,6 +256,8 @@ pub struct TabPlayerPanel {
 #[derive(Clone, Debug, PartialEq)]
 struct PracticeLoop {
     on: bool,
+    /// The actual loop occurrence installed in the player, including repeats.
+    range: Option<(f64, f64)>,
     /// First and last bar, 0-based, inclusive.
     bars: (usize, usize),
     /// `bars` was set for this tab (kept when the loop is turned off and on).
@@ -279,6 +281,7 @@ impl Default for PracticeLoop {
     fn default() -> Self {
         Self {
             on: false,
+            range: None,
             bars: (0, 0),
             chosen: false,
             trainer: false,
@@ -436,6 +439,7 @@ impl TabPlayerPanel {
         } else {
             None
         };
+        self.practice_loop.range = range;
         self.player.set_loop(range);
     }
 
@@ -1631,7 +1635,7 @@ impl TabPlayerPanel {
         self.ensure_practice();
         let palette = Palette::of(ui.ctx());
         let Some((_, _, session)) = &mut self.practice else { return };
-        let mut prefs_changed = super::practice_technique::controls(ui, &mut self.practice_prefs.check_techniques, &session.techniques);
+        let (mut prefs_changed, retry) = super::practice_technique::controls(ui, &mut self.practice_prefs.check_techniques, &session.techniques, self.practice_loop.range);
         ui.horizontal_wrapped(|ui| {
             if session.beat_count() == 0 {
                 ui.colored_label(
@@ -1694,6 +1698,15 @@ impl TabPlayerPanel {
         if prefs_changed {
             settings.practice = self.practice_prefs.clone();
             save_settings(settings);
+        }
+        if let Some(start) = retry {
+            // This is an intentional seek, not a wrap: don't judge the old
+            // audio as a loop tail, and don't erase the session totals.
+            session.feed(&[], start, false);
+            self.practice_loop.settle_since = None;
+            self.player.pause();
+            self.player.seek(start);
+            self.toggle_play();
         }
         self.practice_history_row(ui, settings);
     }

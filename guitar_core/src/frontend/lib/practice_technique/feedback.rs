@@ -1,7 +1,7 @@
 //! Retain the evidence for the last result, not the player's audio. Compute
 //! translated text at display time (switching languages also updates it).
 
-use super::{BEND_CENTS, Check, Link, Point, quantile};
+use super::{BEND_CENTS, Check, Link, Point, TechniquePractice, quantile};
 use crate::shared::i18n::tr;
 use crate::shared::tab::model::{Bend, SlideIn};
 
@@ -33,6 +33,36 @@ impl Default for Observation {
             bend: None,
             vibrato: None,
         }
+    }
+}
+
+/// Retry uses the absolute occurrence, not the nearest copy of a repeated bar.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct RetryTarget {
+    pub name: &'static str,
+    pub bar: usize,
+    first: f64, // reference attack for a ghost, source for a link
+    until: f64, // includes the arrival on the next fret
+}
+impl RetryTarget {
+    /// Never move outside or change a manually selected loop. Allow a half
+    /// second to get ready unless the recording or loop starts closer.
+    pub(crate) fn start(&self, active_loop: Option<(f64, f64)>) -> Option<f64> {
+        let (first, last) = active_loop.unwrap_or((0.0, f64::INFINITY));
+        (self.first + 1e-6 >= first && self.until <= last + 1e-6)
+            .then(|| (self.first - 0.5).max(first))
+    }
+}
+impl TechniquePractice {
+    pub(crate) fn retry_target(&self) -> Option<RetryTarget> {
+        let (_, &(on, key, focus)) = self.misses.last_key_value()?;
+        let goal = self.goals.get(&on)?;
+        Some(RetryTarget {
+            name: goal.checks.get(focus)?.label(),
+            bar: key.bar,
+            first: goal.reference.map_or(goal.on, |(start, _)| start),
+            until: goal.until,
+        })
     }
 }
 

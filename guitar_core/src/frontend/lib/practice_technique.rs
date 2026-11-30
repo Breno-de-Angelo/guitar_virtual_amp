@@ -10,9 +10,10 @@ mod score;
 mod tests;
 pub(super) use feedback::Grade;
 use feedback::Observation;
+pub(crate) use feedback::RetryTarget;
 pub(crate) use feedback::{LastTechnique, VibratoCue, VibratoReading};
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::f64::consts::TAU;
 
 use super::pitch::{freq_to_midi, midi_to_freq, voiced_pitch};
@@ -94,6 +95,10 @@ pub(crate) struct TechniquePractice {
     right: u32,
     judged: u32,
     last: Option<(u64, Observation)>,
+    /// Unresolved misses, ordered by when they were judged (not song time).
+    /// Separate occurrences of the same written note can have different links.
+    misses: BTreeMap<u32, (u64, NoteKey, usize)>,
+    missed_at: HashMap<u64, u32>,
     /// Only the latest checked occurrence of a written fret gets a badge.
     pub(crate) marked: HashSet<NoteKey>,
 }
@@ -153,7 +158,16 @@ impl TechniquePractice {
         if let Some(observation) = grade.technique {
             self.judged += 1;
             self.right += u32::from(observation.hit);
-            self.last = Some((beat.secs.to_bits(), observation));
+            let on = beat.secs.to_bits();
+            self.last = Some((on, observation));
+            if let Some(old) = self.missed_at.remove(&on) {
+                self.misses.remove(&old);
+            }
+            if !observation.hit {
+                self.misses
+                    .insert(self.judged, (on, beat.notes[0].0, observation.focus));
+                self.missed_at.insert(on, self.judged);
+            }
             self.marked.insert(beat.notes[0].0);
         } else if !self.marked.is_empty() {
             for (key, _) in &beat.notes {
@@ -163,6 +177,8 @@ impl TechniquePractice {
     }
     pub(super) fn reset(&mut self) {
         self.marked.clear();
+        self.misses.clear();
+        self.missed_at.clear();
         self.last = None;
         self.right = 0;
         self.judged = 0;
