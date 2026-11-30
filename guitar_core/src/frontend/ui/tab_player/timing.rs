@@ -6,7 +6,7 @@ use eframe::egui::{self, RichText, Ui};
 
 use crate::shared::i18n::{language, tr, Language};
 use crate::shared::practice_timing::{NoteAttempt, TimingHistory, TimingRun, TimingSummary, TimingTake};
-use crate::shared::settings::{save_settings, AppSettings};
+use crate::shared::settings::{save_settings_checked, AppSettings};
 use crate::trf;
 
 const MAX_TIMED_TABS: usize = 12;
@@ -36,11 +36,9 @@ pub(super) fn trim_history(settings: &mut AppSettings, just_saved: Option<&str>)
     trimmed
 }
 
-pub(super) fn store_run(settings: &mut AppSettings, path: &Path, track: usize, name: &str, take: TimingTake) {
+pub(super) fn store_run(settings: &mut AppSettings, path: &Path, track: usize, name: &str, take: TimingTake) -> std::io::Result<()> {
     let s = &take.summary;
-    if s.judged == 0 {
-        return;
-    }
+    if s.judged == 0 { return Ok(()); }
     let key = super::tab_key(path);
     let record = settings.practice_log.entry(key.clone()).or_default();
     record.runs = record.runs.saturating_add(1);
@@ -52,7 +50,7 @@ pub(super) fn store_run(settings: &mut AppSettings, path: &Path, track: usize, n
     }
     record.timing.push(TimingRun { number: record.runs, track, track_name: name.to_owned(), take });
     trim_history(settings, Some(&key));
-    save_settings(settings);
+    save_settings_checked(settings)
 }
 
 fn offset_text(ms: f64, lang: Language) -> String {
@@ -91,14 +89,16 @@ fn summary_row(ui: &mut Ui, title: &str, s: &TimingSummary) {
     });
 }
 
-pub(super) fn live(ui: &mut Ui, current: &TimingSummary, last_pass: Option<&TimingSummary>) {
-    summary_row(ui, tr("Live timing", "Tempo dos ataques"), current);
+pub(super) fn live(ui: &mut Ui, current: &TimingSummary, last_pass: Option<&TimingSummary>, settling: bool) {
+    let title = if settling { tr("Finishing pass…", "Concluindo a passada…") } else { tr("Live timing", "Tempo dos ataques") };
+    summary_row(ui, title, current);
     if let Some(pass) = last_pass {
         summary_row(ui, tr("Last loop pass", "Última passada do loop"), pass);
     }
-    ui.label(tr(
-        "Beside a fret: < early, > late, | on time. Green still counts as a hit.",
-        "Ao lado da casa: < adiantado, > atrasado, | no tempo. Verde continua sendo acerto.",
+    let center = crate::frontend::ui::tab_view::CENTERED_MS;
+    ui.label(trf!(
+        "Fret marks: < early · | within {center} ms · > late. Hover for the exact time.",
+        "Nas casas: < adiantado · | até {center} ms · > atrasado. Passe o cursor para ver o desvio."
     ));
 }
 
@@ -178,12 +178,12 @@ mod tests {
         for _ in 0..8 {
             full.record(NoteAttempt { offset_ms: Some(-10), ..Default::default() });
         }
-        store_run(&mut settings, Path::new("first"), 0, "Lead", full);
+        store_run(&mut settings, Path::new("first"), 0, "Lead", full).unwrap();
         settings.practice_log.get_mut("first").unwrap().last_run_unix = 1;
         let mut short = TimingTake::default();
         short.record(NoteAttempt { rhythm_only: true, ..Default::default() });
         for n in 0..MAX_TIMED_TABS {
-            store_run(&mut settings, Path::new(&n.to_string()), 0, "Lead", short.clone());
+            store_run(&mut settings, Path::new(&n.to_string()), 0, "Lead", short.clone()).unwrap();
         }
         let old = &settings.practice_log["first"];
         assert_eq!((old.runs, old.best_accuracy["Lead"], old.timing.is_empty()), (1, 1.0, true));

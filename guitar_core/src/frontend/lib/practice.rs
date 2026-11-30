@@ -305,6 +305,9 @@ pub struct PracticeSession {
     hann: Vec<f64>,
     beats: Vec<ExpectedBeat>,
     clock: Clock,
+    /// Set by the tab player, which knows the real wrap range and counter.
+    /// Other callers can still feed just a score clock via the original API.
+    transport: Option<(f64, Option<LoopClock>)>,
     /// Mono analysis samples on a continuous wall-time clock, even in a loop.
     samples: VecDeque<f32>,
     first_index: u64,
@@ -330,6 +333,7 @@ impl PracticeSession {
             hann,
             beats,
             clock: Clock::default(),
+            transport: None,
             samples: VecDeque::new(),
             first_index: 0,
             onsets: Onsets::new(sample_rate.max(1.0)),

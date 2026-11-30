@@ -50,19 +50,19 @@ impl Clock {
         start: (f64, f64),
         until: f64,
         samples_per_score_sec: f64,
-        latency: f64,
         tolerance: f64,
         exclusive: bool,
     ) {
         while let Some(b) = beats.get(self.next) {
-            if if exclusive {
+            let past_end = if exclusive {
                 b.secs >= until - 1e-8
             } else {
                 b.secs > until + 1e-8
-            } {
+            };
+            if past_end {
                 break;
             }
-            let center = start.1 + (b.secs - start.0) * samples_per_score_sec + latency;
+            let center = start.1 + (b.secs - start.0) * samples_per_score_sec;
             self.pending.push_back(Event::Beat(DueBeat {
                 index: self.next,
                 center,
@@ -105,33 +105,21 @@ impl PracticeSession {
         self.clock.pending.iter().any(|e| matches!(e, Event::EndPass(_)))
     }
 
-    /// Basic score-clock feed. Without a player's range/counter a backwards
-    /// jump is treated as one wrap, as in the original API. The tab player
-    /// uses `feed_transport` so it can distinguish a real wrap from a seek.
-    pub fn feed(&mut self, samples: &[f32], score_secs: f64, playing: bool) {
-        self.feed_batch(samples, score_secs, playing, 1.0, None, true);
+    /// Supply the transport's actual range/counter, so `feed` can tell a
+    /// real wrap from a backward seek. Speed is a hint for the first batch;
+    /// later batches use the actual score and sample positions.
+    pub(crate) fn set_transport(&mut self, speed: f64, looping: Option<LoopClock>) {
+        if self.transport.and_then(|(_, l)| l).map(|l| (l.start, l.end)) != looping.map(|l| (l.start, l.end)) {
+            self.last_pass = None;
+        }
+        self.transport = Some((speed, looping));
     }
 
-    pub(crate) fn feed_transport(
-        &mut self,
-        samples: &[f32],
-        score_secs: f64,
-        playing: bool,
-        speed: f64,
-        looping: Option<LoopClock>,
-    ) {
-        self.feed_batch(samples, score_secs, playing, speed, looping, false);
-    }
-
-    fn feed_batch(
-        &mut self,
-        samples: &[f32],
-        score: f64,
-        playing: bool,
-        speed: f64,
-        looping: Option<LoopClock>,
-        infer_wrap: bool,
-    ) {
+    /// Feeds the analysis samples ending at `score`. With just a score
+    /// clock, backwards jumps are treated as wraps, as in the original API.
+    pub fn feed(&mut self, samples: &[f32], score: f64, playing: bool) {
+        let infer_wrap = self.transport.is_none();
+        let (speed, looping) = self.transport.unwrap_or((1.0, None));
         if !playing || !score.is_finite() {
             if self.clock.last_score.is_some() {
                 self.clear_history();
@@ -188,11 +176,11 @@ impl PracticeSession {
             tolerance_secs,
             ..
         } = self.settings;
-        let (latency, tolerance) = (latency_secs * rate, tolerance_secs.max(0.0) * rate);
+        at += latency_secs * rate;
+        let tolerance = tolerance_secs.max(0.0) * rate;
         if let Some((l, n)) = wrap {
             for pass in l.passes - (n - 1)..=l.passes {
-                self.clock
-                    .span(&self.beats, (start, at), l.end, slope, latency, tolerance, true);
+                self.clock.span(&self.beats, (start, at), l.end, slope, tolerance, true);
                 self.clock.pending.push_back(Event::EndPass(pass));
                 at += (l.end - start) * slope;
                 start = l.start;
@@ -200,7 +188,7 @@ impl PracticeSession {
             }
         }
         self.clock
-            .span(&self.beats, (start, at), score, slope, latency, tolerance, false);
+            .span(&self.beats, (start, at), score, slope, tolerance, false);
         self.clock.last_score = Some(score);
         self.clock.last_loop = looping;
 

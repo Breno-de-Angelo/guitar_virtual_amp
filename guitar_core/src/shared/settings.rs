@@ -248,20 +248,24 @@ pub fn load_settings() -> AppSettings {
 /// silently ignored since losing "remember last device" state isn't worth
 /// surfacing an error to the user over.
 pub fn save_settings(settings: &AppSettings) {
-    let Some(path) = settings_path() else {
-        return;
-    };
-    if let Some(parent) = path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    if let Ok(json) = serde_json::to_string_pretty(settings) {
-        // Write then rename, so a crash mid-write can't leave a truncated
-        // file (which would reset every setting on the next launch).
-        let tmp = path.with_extension("json.tmp");
-        if fs::write(&tmp, json).is_ok() {
-            let _ = fs::rename(&tmp, &path);
-        }
-    }
+    let _ = save_settings_checked(settings);
+}
+
+/// For an explicit result the user expects to keep (e.g. a practice take),
+/// the caller can report a failed save without losing the in-memory result.
+pub(crate) fn save_settings_checked(settings: &AppSettings) -> std::io::Result<()> {
+    if cfg!(test) { return Ok(()); } // Never write the user's real settings during tests.
+    let path = settings_path().ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "settings directory unavailable"))?;
+    write_settings_to(settings, &path)
+}
+
+fn write_settings_to(settings: &AppSettings, path: &std::path::Path) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() { fs::create_dir_all(parent)?; }
+    let json = serde_json::to_string_pretty(settings)?;
+    // Write then rename, so a crash can't leave a truncated settings file.
+    let tmp = path.with_extension("json.tmp");
+    fs::write(&tmp, json)?;
+    fs::rename(tmp, path)
 }
 
 #[cfg(test)]
@@ -306,6 +310,22 @@ mod tests {
         let json = serde_json::to_string(&settings).expect("serialize");
         let restored: AppSettings = serde_json::from_str(&json).expect("deserialize");
         assert_eq!(settings, restored);
+    }
+
+    #[test]
+    fn practice_timing_checked_save_writes_results_or_returns_an_error() {
+        let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("gva_timing_settings_{}_{unique}", std::process::id()));
+        let path = dir.join("settings.json");
+        let mut s = AppSettings::default();
+        s.practice_log.insert("tab".into(), PracticeRecord { runs: 3, ..Default::default() });
+        write_settings_to(&s, &path).unwrap();
+        // A regular file cannot be a parent directory. The previous save
+        // remains readable and the user can be told the new one failed.
+        assert!(write_settings_to(&s, &path.join("another.json")).is_err());
+        assert_eq!(serde_json::from_slice::<AppSettings>(&fs::read(&path).unwrap()).unwrap(), s);
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(dir).unwrap();
     }
 
     #[test]

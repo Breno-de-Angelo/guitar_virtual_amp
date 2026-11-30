@@ -96,11 +96,13 @@ fn shot(dir: &Path, tab: &Path, name: &str, size: Vec2, theme: ThemePref) {
     let mut settings = AppSettings { last_tab: Some(tab.to_owned()), ..Default::default() };
     settings.ui.theme = theme;
     settings.ui.language = super::language();
+    settings.ui.analysis_dry = false; // Exercise the one-click dry input correction below.
     settings.practice.extra_latency_ms = 32.0;
     let (tx, rx) = crossbeam::channel::bounded(VISUALIZER_CHANNEL_SAMPLES);
     let setup = AudioSetup::without_audio(tx);
     let mut output = OfflineOutput::new(&setup, vec![]);
     let input = setup.input_tx.clone();
+    let controls = setup.controls.clone();
     let player = setup.song_player.clone();
     let rate = player.status().output_rate();
     let di = performance(
@@ -122,11 +124,12 @@ fn shot(dir: &Path, tab: &Path, name: &str, size: Vec2, theme: ThemePref) {
         std::thread::sleep(Duration::from_millis(20));
         h.step();
     }
-    for label in [tr("🔉 Tracks", "🔉 Faixas"), "🔁 Loop", tr("🎯 Practice", "🎯 Prática"), play] {
+    for label in [tr("🔉 Tracks", "🔉 Faixas"), "🔁 Loop", tr("🎯 Practice", "🎯 Prática"), tr("Use dry input", "Usar entrada sem efeitos"), play] {
         h.get_by_label(label).click_accesskit(); // Also works if a control is clipped on the phone.
         h.run_steps(2);
     }
     assert!(player.status().playing(), "tab transport did not start");
+    assert!(controls.analysis_dry(), "practice should be hearing the actual dry tap");
     for block in di.chunks(BLOCK) {
         for &sample in block {
             input.try_send((sample.clamp(-1.0, 1.0) * i16::MAX as f32) as i16).expect("offline input dropped a sample");

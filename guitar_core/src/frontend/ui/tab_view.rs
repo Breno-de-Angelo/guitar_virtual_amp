@@ -469,12 +469,16 @@ fn paint_slides(painter: &egui::Painter, note: &TabNote, rect: Rect, next: Optio
     }
 }
 
-/// A small chevron beside the fret (a tick at zero). The fret and its
-/// outline still show the earned hit; timing doesn't change pitch credit.
+/// A pick within two flux hops (at 48 kHz) is visually centered: don't
+/// ask players to correct a couple of milliseconds of measurement jitter.
+pub(super) const CENTERED_MS: u16 = 10;
+
+/// A small chevron beside the fret, or a tick near the beat. The fret and
+/// its outline still show the earned hit; timing doesn't change pitch credit.
 fn timing_marker(painter: &egui::Painter, rect: Rect, ms: i16, color: Color32) {
     let center = pos2(rect.left() - 5.5, rect.center().y - 2.0);
     let stroke = Stroke::new(1.5_f32, color);
-    if ms == 0 {
+    if ms.unsigned_abs() <= CENTERED_MS {
         painter.line_segment([center - vec2(0.0, 3.0), center + vec2(0.0, 3.0)], stroke);
     } else {
         let dx = 2.3 * f32::from(ms.signum());
@@ -535,6 +539,8 @@ pub fn tab_view(
             );
             let origin = rect.min + vec2(MARGIN_X, ROW_GAP);
             let painter = ui.painter_at(rect);
+            let mut hovered_mark = None;
+            let hover = response.hover_pos();
             let strings = track.string_count();
             let staff_height = (strings.saturating_sub(1)) as f32 * LINE_SPACING;
             let (span_top, span_bottom) = layout.staves_span(staff_height);
@@ -648,7 +654,7 @@ pub fn tab_view(
                             rhythm: layout.notation.is_none(),
                             tab_clef: layout.notation.is_some() && bar_layout.bar == range.start,
                         };
-                        paint_tab_bar(&staff);
+                        hovered_mark = paint_tab_bar(&staff, hover).or(hovered_mark);
                     }
                     // Closing line of the row.
                     painter.line_segment(
@@ -722,6 +728,16 @@ pub fn tab_view(
             if response.hovered() {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
             }
+            if let Some(key) = hovered_mark {
+                use crate::shared::i18n::tr;
+                let hint = match overlay.timing_marks.and_then(|m| m.get(&key)).copied() {
+                    Some(ms) if ms < 0 => crate::trf!("Picked {} ms early", "Ataque {} ms adiantado", ms.unsigned_abs()),
+                    Some(0) => tr("Picked on the beat", "Ataque no tempo").to_owned(),
+                    Some(ms) => crate::trf!("Picked {ms} ms late", "Ataque {ms} ms atrasado"),
+                    None => tr("No matching attack", "Nenhum ataque correspondente").to_owned(),
+                };
+                response.on_hover_text_at_pointer(hint);
+            }
         });
     TabViewResponse { clicked_bar }
 }
@@ -788,7 +804,7 @@ struct TabStaff<'a> {
     tab_clef: bool,
 }
 
-fn paint_tab_bar(staff: &TabStaff) {
+fn paint_tab_bar(staff: &TabStaff, hover: Option<Pos2>) -> Option<NoteKey> {
     let TabStaff { painter, palette, master, track, layout, .. } = *staff;
     let x = staff.origin.x;
     let top = staff.origin.y;
@@ -822,7 +838,8 @@ fn paint_tab_bar(staff: &TabStaff) {
         painter.circle_filled(pos2(rx - 5.0, mid + 6.0), 1.8, palette.text);
     }
 
-    let Some(track_bar): Option<&TrackBar> = track.bars.get(layout.bar) else { return };
+    let track_bar: &TrackBar = track.bars.get(layout.bar)?;
+    let mut hovered_mark = None;
     let bar_end = x + layout.width - BAR_PAD_RIGHT;
     for (voice_index, voice) in track_bar.voices.iter().enumerate() {
         let voice_color = if voice_index == 0 { palette.text } else { palette.dim };
@@ -856,6 +873,7 @@ fn paint_tab_bar(staff: &TabStaff) {
                 let rect = Rect::from_center_size(pos2(bx, y), galley.size() + vec2(2.0, -2.0));
                 painter.rect_filled(rect, 1.0, palette.note_bg);
                 if mark.is_some() {
+                    if hover.is_some_and(|pos| rect.expand2(vec2(5.0, 1.0)).contains(pos)) { hovered_mark = Some(key); }
                     painter.rect_stroke(rect.expand(1.0), 2.0, Stroke::new(1.0_f32, color), egui::StrokeKind::Outside);
                 }
                 if mark == Some(true) && let Some(ms) = staff.timing_marks.and_then(|m| m.get(&key)) {
@@ -888,6 +906,7 @@ fn paint_tab_bar(staff: &TabStaff) {
         let xs: Vec<f32> = main.iter().map(|b| x + layout.tick_x(b.start as f64)).collect();
         paint_tab_rhythm(painter, palette, master, main, &xs, bottom);
     }
+    hovered_mark
 }
 
 /// Height of one line of the labels stacked over a beat.

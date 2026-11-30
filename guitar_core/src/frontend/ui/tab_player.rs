@@ -438,6 +438,10 @@ impl TabPlayerPanel {
         } else {
             None
         };
+        if range != self.practice_loop.range && let (Some(_), Some((_, _, session))) = (range, &mut self.practice) {
+            let (first, last) = self.practice_loop.bars;
+            session.clear_marks_in(first..=last);
+        }
         self.practice_loop.range = range;
         self.player.set_loop(range);
     }
@@ -516,7 +520,12 @@ impl TabPlayerPanel {
     fn record_run(&mut self, settings: &mut AppSettings) {
         let Some((path, index, session)) = &mut self.practice else { return };
         let Some(track) = self.tab.as_ref().filter(|tab| tab.path == *path).and_then(|tab| tab.score.tracks.get(*index)) else { return };
-        timing::store_run(settings, path, *index, &track.name, session.take_run_timing());
+        if let Err(e) = timing::store_run(settings, path, *index, &track.name, session.take_run_timing()) {
+            let message = trf!("Practice history is in memory only: couldn't save settings ({e}).",
+                               "O histórico da prática está só na memória: não foi possível salvar as configurações ({e}).");
+            self.notice = Some(message.clone()); // Also survives closing/replacing the tab.
+            self.set_message(message, true);
+        }
     }
 
     fn select_track(&mut self, index: usize, settings: &mut AppSettings) {
@@ -1036,7 +1045,8 @@ impl TabPlayerPanel {
         let looping = self.practice_loop.range.map(|(start, end)| LoopClock { start, end, passes: status.loop_passes() });
         if let Some((_, _, session)) = &mut self.practice {
             session.settings = settings;
-            session.feed_transport(samples, score_secs, playing, speed, looping);
+            session.set_transport(speed, looping);
+            session.feed(samples, score_secs, playing);
         }
         // After feeding, so a pass is scored once its last notes are judged.
         self.on_loop_passes();
@@ -1678,7 +1688,17 @@ impl TabPlayerPanel {
                 .changed();
         });
         if session.beat_count() > 0 {
-            timing::live(ui, session.current_timing(), session.last_pass_timing());
+            if !settings.ui.analysis_dry {
+                ui.horizontal_wrapped(|ui| {
+                    ui.colored_label(palette.warn, tr("Listening after the pedals: echoes can count as picks.",
+                        "Ouvindo depois dos pedais: ecos podem contar como palhetadas."));
+                    if ui.button(tr("Use dry input", "Usar entrada sem efeitos")).clicked() {
+                        settings.ui.analysis_dry = true;
+                        save_settings(settings);
+                    }
+                });
+            }
+            timing::live(ui, session.current_timing(), session.last_pass_timing(), session.settling());
         }
         if reset {
             self.record_run(settings);

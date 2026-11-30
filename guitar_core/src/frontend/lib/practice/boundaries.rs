@@ -76,6 +76,37 @@ fn practice_timing_one_pick_does_not_fill_overlapping_repeats() {
 }
 
 #[test]
+fn practice_timing_chugs_require_a_transient_above_stationary_input() {
+    // An interface can carry a little noise and mains hum even without
+    // a pick. This isn't a pitch test: one quiet broadband strike midway
+    // should count, but the unchanged background before/after may not.
+    let beat_secs = [0.25, 0.55, 0.85, 1.15, 1.45];
+    let beats = beat_secs
+        .iter()
+        .enumerate()
+        .map(|(i, &t)| expected(i as u16, t, &[RHYTHM_ONLY]))
+        .collect();
+    let mut s = PracticeSession::new(beats, SR, Default::default());
+    let mut seed = 935_731_u32;
+    let audio: Vec<_> = (0..(SR * 1.8) as usize)
+        .map(|i| {
+            let t = i as f64 / SR;
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let noise = f64::from(seed >> 8) / 8_388_608.0 - 1.0;
+            let hit = if t >= 0.87 {
+                0.18 * (-105.0 * (t - 0.87)).exp()
+            } else {
+                0.0
+            };
+            (0.025 * (std::f64::consts::TAU * 60.0 * t).sin() + (0.006 + hit) * noise) as f32
+        })
+        .collect();
+    super::tests::play(&mut s, &audio, 0.0);
+    assert_eq!((s.stats().notes_hit, s.stats().notes_judged), (1, 5));
+    check_time(&s, key(2, 0), 20);
+}
+
+#[test]
 fn practice_timing_last_attack_between_ui_frames_belongs_to_the_ended_pass() {
     // A 1.0..1.4 score-second loop at half speed. The final attack is
     // written just 2 ms (wall) before the wrap, after the last UI anchor.
@@ -106,7 +137,8 @@ fn practice_timing_last_attack_between_ui_frames_belongs_to_the_ended_pass() {
             end: 1.4,
             passes: (wall / 0.8) as u32,
         };
-        s.feed_transport(chunk, 1.0 + (wall % 0.8) * 0.5, true, 0.5, Some(clock));
+        s.set_transport(0.5, Some(clock));
+        s.feed(chunk, 1.0 + (wall % 0.8) * 0.5, true);
         if let Some(pass) = s.take_finished_pass() {
             assert!(first_finish.is_none());
             check_time(&s, key(0, 0), -20);
@@ -146,10 +178,7 @@ fn practice_timing_short_loops_queue_every_pass_even_with_more_latency_than_a_lo
     for chunk in audio.chunks(800) {
         fed += chunk.len();
         let wall = fed as f64 / SR;
-        s.feed_transport(
-            chunk,
-            wall % 0.17,
-            true,
+        s.set_transport(
             1.0,
             Some(LoopClock {
                 start: 0.0,
@@ -157,6 +186,7 @@ fn practice_timing_short_loops_queue_every_pass_even_with_more_latency_than_a_lo
                 passes: (wall / 0.17) as u32,
             }),
         );
+        s.feed(chunk, wall % 0.17, true);
         while let Some(score) = s.take_finished_pass() {
             passes.push(score);
         }
