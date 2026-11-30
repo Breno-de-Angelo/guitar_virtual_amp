@@ -64,3 +64,67 @@ Karaoke finalist: **BS becruily**. On SW, it has the best single positive-role o
 The original `row.sh` GPU queue on the Spark is serial: `dev-queue.sh`, `phase2.sh`, `phase3.sh`. Phase 2 infers the two fixed test baselines but does not score them. Full CPU scores use `bash full_score.sh SET TARGET BASELINE TAG COMMA_ROWS` and tables use `python repo/scripts/train/report_voice.py reports/TAG.json --rows COMMA_ROWS --runs runs`. Raw results remain on the private machine.
 
 **Input order lock, 19:04 (dev only):** same `sw_xe` total, becruily on the vocal estimate (`bec_blend`) 9.961 positive-role dB, but 5 false backing detections, 10.972 dB all-lead; directly on the mix with `sw_xe - direct_lead` (`bec_mix_blend`) 9.148, **1 FP**, 11.584 all-lead. Current aufr33 on that same improved total (`aufr_blend`): 8.995, 2 FP, 12.165 all-lead. All found the five positives. Direct is the becruily promotion candidate, because the extra cascaded backing quality comes at the expense of both all-lead and detection. Test both orders as specified, but do not shop between them on test. Require a genuine benefit over `aufr_blend` (not just over the old input) to change karaoke. Compare the same direct lead with the SW-only estimated total as a compatibility control. The 0.06 threshold is unchanged.
+
+### Re-run the grid on a fresh checkout
+
+`DATA`, `RUNS`, `CK`, `MSST` are the prepared data, prediction root, checkpoint directory and pinned MSST checkout. `SW_CONFIG`/`SW_CKPT` are the two `BS-Rofo-SW-Fixed` files from `install_bs_roformer.sh`; `P` is the MSST venv Python. For each single-model row below fetch its model with `"$P" scripts/train/fetch_voice_models.py --out "$CK" MODEL`; choose the family `bs_roformer` for `bs_*` and SW, `mel_band_roformer` for `mbr_*`. All settings are the YAML defaults except GiantAI's `--batch-size 1`; no rescaling or TTA. Run in dependency order, with `SET=dev` or `test` as appropriate:
+
+```sh
+# ROW, MODEL, TARGET, INPUT and STEM are columns below. EXTRA is an optional bash array.
+CFG="$CK/${MODEL}_config.yaml"; WEIGHT="$CK/$MODEL.ckpt"
+if [ "$MODEL" = sw ]; then CFG="$SW_CONFIG"; WEIGHT="$SW_CKPT"; fi
+"$P" scripts/train/bench_voice.py --data "$DATA" --runs "$RUNS" --songs "$DATA/$SET.txt" \
+  --name "$ROW" --target "$TARGET" --input "$INPUT" --model-type "$FAMILY" --msst "$MSST" \
+  --config "$CFG" --ckpt "$WEIGHT" --stem "$STEM" "${EXTRA[@]}"
+# Equal sample-by-sample average (repeat for the ensemble members listed in the tables):
+"$P" scripts/train/bench_voice.py --data "$DATA" --runs "$RUNS" --songs "$DATA/$SET.txt" \
+  --name sw_xe --target vocals --ensemble sw xe
+# Same direct lead with a different available all-vocal stem; no second model run:
+"$P" scripts/train/bench_voice.py --data "$DATA" --runs "$RUNS" --songs "$DATA/$SET.txt" \
+  --name bec_direct_sw --target lead --reuse-direct-lead bec_mix_blend --total sw
+# Full paired scores + formatted tables (ROSTER is a comma-separated list including BASE):
+"$P" scripts/train/score_voice.py --data "$DATA" --runs "$RUNS" --songs "$DATA/$SET.txt" \
+  --target "$TARGET" --baseline "$BASE" --rows "$ROSTER" --msst "$MSST" --out "$REPORT"
+"$P" scripts/train/report_voice.py "$REPORT" --rows "$ROSTER" --runs "$RUNS"
+```
+
+| Row(s) | MODEL | TARGET; INPUT → STEM | Extra |
+|---|---|---|---|
+| sw | sw | vocals; mix → vocals | — |
+| xe / ft / viper | bs_leap_xe_voc_unwa / bs_vocalsft1_anvuew / bs_vocals_1297_viperx | vocals; mix → vocals / vocals / Vocals | — |
+| deux | mbr_deux_becruily | vocals; mix → Vocals | — |
+| aufr_sw / aufr_blend / aufr_mix | mbr_karaoke_aufr33_viperx | lead; sw / sw_xe / mix → karaoke | mix only: `--total sw` |
+| bec_sw / bec_blend / bec_mix_blend | bs_karaoke_becruily | lead; sw / sw_xe / mix → Vocals | mix only: `--total sw_xe` |
+| anv_sw / gab_sw | bs_karaoke_anvuew / bs_karaoke_gabox | lead; sw → Vocals / vocals | — |
+| fusion_sw | mbr_karaoke_fusion_gonzaluigi | lead; sw → Vocals | — |
+| giant_mix | bs_karaoke_3stem_giantailab | lead; mix → vocals | `--backing-stem backing_vocal --batch-size 1` |
+| pope_sw (unavailable) | bs_pope_karaoke2_lambda | lead; sw → lead | missing optional PoPE |
+
+`sw_ft`, `sw_deux`, `xe_ft`, `xe_deux` and `xe_ft_sw` are the named all-vocal averages. Karaoke averages are over *both* predicted roles: `bec_anv_sw`, `bec_aufr_sw`, `gab_bec_sw`, `gab_bec_anv_sw` use the corresponding two/three `*_sw` rows. A reused direct lead is bit-identical to the original; the runner checks the original mix fingerprint and stores both upstream settings digests.
+
+### Development screen (selection set, not evidence of generalization)
+
+n=16 all-vocal and all-lead, 5 positive backing windows, 8 strictly absent backing. SDR and objective in dB; `mean (median)`. `s/MiB` is mean synchronized GB10 demix time per window / maximum allocated memory for that particular pass. Ensembles reuse existing waveforms; their pass costs still apply. Medians, per-metric paired contrasts, full precision, leakage and all ensemble rows are in `reports/dev-{vocals,karaoke}-full.json`, `dev-orders-full.json`.
+
+| Vocals row | SDR | Δ vs SW [95% CI] | GB10 s / MiB |
+|---|---:|---:|---:|
+| SW | 13.25 (13.37) | — | 11.55 / 1759 |
+| Leap Xe | 13.73 (13.72) | +0.49 [0.38, 0.60] | 24.56 / 3956 |
+| anvuew FT1 | 13.63 (13.60) | +0.38 [0.27, 0.49] | 12.67 / 1679 |
+| Becruily Deux | 13.08 (13.12) | −0.17 [−0.25, −0.09] | 13.99 / 1919 |
+| Viperx 1297 | 13.24 (13.29) | −0.01 [−0.19, 0.16] | 30.67 / 1375 |
+| SW+Xe | 13.76 (13.82) | +0.52 [0.44, 0.59] | one new Xe pass |
+| Xe+FT1 / Xe+FT1+SW | 13.85 (13.85) / 13.84 (13.87) | +0.61 [0.49, 0.73] / +0.59 [0.49, 0.69] | two new passes |
+
+| Karaoke row | Lead SDR | Backing SDR | Positive objective; Δ vs current [95% CI] | AUC; TP/FP/TN/FN | GB10 s / MiB |
+|---|---:|---:|---|---|---:|
+| aufr_sw | 11.75 (12.80) | 6.15 (7.87) | 8.30 (11.09); — | 1.000; 5/1/10/0 | 7.09 / 1609 |
+| bec_sw | 11.14 (11.54) | 7.66 (9.47) | 9.63 (12.44); +1.33 [0.77, 1.82] | 0.836; 5/3/8/0 | 11.27 / 1560 |
+| gab_sw | 10.58 (11.47) | 7.60 (9.45) | 9.61 (12.46); +1.31 [0.81, 1.81] | 0.764; 5/5/6/0 | 9.75 / 798 |
+| anv_sw | 10.36 (10.78) | 6.93 (8.92) | 8.98 (12.21); +0.69 [0.18, 1.12] | 0.709; 5/5/6/0 | 11.09 / 1216 |
+| fusion_sw | 10.83 (11.54) | 6.14 (7.75) | 8.27 (9.89); −0.02 [−0.76, 0.58] | 0.818; 5/5/6/0 | 7.61 / 1853 |
+| giant_mix | 11.42 (10.71) | 4.85 (4.88) | 7.35 (7.82); −0.95 [−3.30, 0.60] | 1.000; 5/1/10/0 | 15.34 / 2054 |
+| gab_bec_sw | 10.99 (11.64) | 7.73 (9.48) | 9.71 (12.47); +1.41 [0.91, 1.93] | 0.836; 5/5/6/0 | two passes |
+| aufr_mix | 11.81 (11.94) | 5.30 (7.29) | 7.91 (10.47); −0.39 [−0.81, 0.03] | 1.000; 5/1/10/0 | 7.73 / 1609 |
+
+With just five positives, even five concordant differences have two-sided signed-rank p=0.0625. Strictly absent-backing mean leakage (estimated backing energy / true lead energy) was 0.0129 for aufr_sw, 0.0992 for bec_sw. The downstream isolated-stem Basic Pitch note proxy on dev was 0.768 F50 for SW, 0.779 for SW+Xe, 0.785 Xe, 0.794 FT1; this secondary proxy was not used to select the separator.
