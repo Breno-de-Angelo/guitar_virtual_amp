@@ -1249,7 +1249,10 @@ pub fn run(
     check(cancel)?;
 
     report(progress, Stage::Beats, 0.0);
-    let rhythm = track_rhythm(&mix, drums_audio.as_ref(), cancel)?;
+    let get_rhythm = || track_rhythm(&mix, drums_audio.as_ref(), cancel);
+    #[cfg(test)]
+    let get_rhythm = || eval_cached_exports::rhythm(&sha256, &mix, &request.audio_path, get_rhythm);
+    let rhythm = get_rhythm()?;
     check(cancel)?;
 
     let guitar_engine = guitar_engine(request.guitar_model, guitar_stem.is_some());

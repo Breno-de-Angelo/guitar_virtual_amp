@@ -1,9 +1,24 @@
-//! Replay only CRNN inference. Separation, decoding, arrangement and export all run in `super::run`.
+//! Replay verified inference only. Decoding, arrangement and export still run in `super::run`.
+//!
+//! `GVA_EVAL_EXPORT_LIST` is one absolute `app_in/Artist - Title.wav` path per line,
+//! with no labels. `GVA_EVAL_EXPORT_REPO` must be a scratch directory. Set
+//! `GVA_EVAL_GUITAR_MODEL=gaps|electric|both` (`both` publishes one repo per model),
+//! unset `GVA_EVAL_CACHE`, and run `eval_cached_real_exports -- --ignored --nocapture`.
+//! Under `GVA_EVAL_CRNN_POSTS`, `<model-sha256>/<mono-16k-f32le-sha256>.crnn` has
+//! four contiguous f32le planes (onset, offset, frame, velocity; time × 88). The
+//! sibling `.json` binds the dimensions and hashes (see `Manifest`).
+//! Optionally supply `GVA_EVAL_BEAT_POSTS`, `GVA_EVAL_BEAT_ARCHIVE` to replay
+//! independently verified beat logits; no human reference drives inference. See
+//! `docs/agents/tab.md` for the paired protocol, cache production and limitations.
 
-use super::{Request, eval_saved_tabs, fingering_net, guitar_crnn, repository, separation};
+use super::{
+    Mono, Request, Rhythm, arrange, basic_pitch, beat_net, beats, eval_saved_tabs, fingering_net,
+    guitar_crnn, repository, separation,
+};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::env;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read};
@@ -102,8 +117,253 @@ fn verified(
     Ok((post, model_sha))
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BeatPosts {
+    source_sha256: String,
+    audio_sha256: String,
+    front_sha256: String,
+    net_sha256: String,
+    beat: Vec<f32>,
+    downbeat: Vec<f32>,
+}
+
+// Only absence is a miss. A symlink (even dangling), malformed file or read error is not.
+fn optional_bytes(path: &Path, limit: u64) -> Result<Option<Vec<u8>>> {
+    match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+        Ok(m) if !m.is_file() || m.len() > limit => {
+            return Err(format!("non-regular or oversized file: {}", path.display()).into());
+        }
+        Ok(_) => (),
+    }
+    let mut bytes = Vec::new();
+    File::open(path)?.take(limit + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
+        return Err(format!("oversized file: {}", path.display()).into());
+    }
+    Ok(Some(bytes))
+}
+
+// Select the same whole bars as the app, not bars derived from either guitar decoder's notes.
+fn anchor_check(r: &Rhythm, bars: &[f64]) -> (bool, String) {
+    let (times, bar_beats) = beats::bar_grid(
+        &r.beats,
+        &r.downbeats,
+        bars[0] + 0.001,
+        bars[bars.len() - 1] - 0.001,
+        r.bpm,
+    );
+    let actual = arrange::BeatGrid { times, bar_beats }.bar_starts();
+    let error = actual
+        .iter()
+        .zip(bars)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0., f64::max);
+    (
+        actual.len() == bars.len() && error <= 0.001,
+        format!(
+            "anchors={}/{}; anchor_max_error_ms={:.6}",
+            actual.len(),
+            bars.len(),
+            error * 1000.
+        ),
+    )
+}
+
+fn cached_beat(
+    posts: &Path,
+    sha: &str,
+    mix: &Mono,
+    alias: &Path,
+) -> Result<(Option<Rhythm>, String)> {
+    let archive = env_path("GVA_EVAL_BEAT_ARCHIVE")?;
+    if archive.file_name() != Some("app_head".as_ref()) {
+        return Err("GVA_EVAL_BEAT_ARCHIVE must name the app_head directory".into());
+    }
+    let entry = posts.join(format!("{sha}.json"));
+    let Some(bytes) = optional_bytes(&entry, 16 << 20)? else {
+        return Ok((None, format!("missing {}", entry.display())));
+    };
+    let p: BeatPosts = serde_json::from_slice(&bytes)?;
+    let audio = mix.at(beat_net::SAMPLE_RATE);
+    let models = beat_net::find_models().ok_or("missing installed Beat This! models")?;
+    if p.source_sha256 != sha
+        || p.audio_sha256 != audio_sha256(&audio)
+        || p.front_sha256 != repository::file_sha256(&models.front)?
+        || p.net_sha256 != repository::file_sha256(&models.net)?
+    {
+        return Err(format!(
+            "{}: beat source/audio/front/net SHA-256 mismatch",
+            entry.display()
+        )
+        .into());
+    }
+    // Centered STFT, hop 441 at 22,050 Hz; beat_net::logmel pads short clips to 2048 samples.
+    let frames = audio.len().max(2048) / 441 + 1;
+    if audio.is_empty()
+        || !audio.iter().all(|v| v.is_finite())
+        || p.beat.len() != frames
+        || p.downbeat.len() != frames
+        || !p.beat.iter().chain(&p.downbeat).all(|v| v.is_finite())
+    {
+        return Err(format!(
+            "{}: invalid beat values or shape (expected {frames} per head)",
+            entry.display()
+        )
+        .into());
+    }
+    let sidecar =
+        repository::sidecar_path(&archive.join(alias.file_name().ok_or("missing WAV alias")?));
+    let Some(meta) = optional_bytes(&sidecar, 1 << 20)? else {
+        return Ok((None, format!("missing {}", sidecar.display())));
+    };
+    let meta: repository::TabMetadata = serde_json::from_slice(&meta)?;
+    if meta.origin != "transcription"
+        || meta.source.sha256 != sha
+        || !meta
+            .transcription
+            .split("; ")
+            .any(|s| s.strip_prefix("beats: ") == Some(models.name))
+    {
+        return Err(format!(
+            "{}: archive origin/source/beat engine mismatch",
+            sidecar.display()
+        )
+        .into());
+    }
+    let bars = &meta.bar_audio_secs;
+    // The edge bars may extend outside the WAV; don't feed unbounded times to bar_grid.
+    if bars.len() < 2
+        || !bars.windows(2).all(|w| w[0] < w[1])
+        || !bars
+            .iter()
+            .all(|b| (-60.0..=mix.duration() + 60.0).contains(b))
+    {
+        return Err(format!("{}: invalid archive anchors", sidecar.display()).into());
+    }
+    let track = beat_net::track_from_activations(&beat_net::Activations {
+        beat: p.beat,
+        downbeat: p.downbeat,
+    });
+    if track.beats.len() < 8 {
+        // Same neural-track acceptance gate as native track_rhythm.
+        return Ok((None, format!("only {} decoded beats", track.beats.len())));
+    }
+    let rhythm = Rhythm {
+        bpm: track.bpm().unwrap_or(120.0),
+        beats: track.beats,
+        downbeats: track.downbeats,
+        engine: models
+            .name
+            .strip_suffix(" (tract)")
+            .ok_or("unexpected beat model name")?,
+    };
+    let (matches, anchors) = anchor_check(&rhythm, bars);
+    let evidence = format!(
+        "archive={}; {anchors}; audio_sha256={}; front_sha256={}; net_sha256={}; posts_sha256={}",
+        sidecar.display(),
+        p.audio_sha256,
+        p.front_sha256,
+        p.net_sha256,
+        hex(&Sha256::digest(&bytes))
+    );
+    if matches {
+        Ok((Some(rhythm), evidence))
+    } else {
+        Ok((None, format!("archived anchor mismatch: {evidence}")))
+    }
+}
+
+// A paired run gets the same WAV and separator on both requests. Cache only
+// model-independent data from the first, consume it on the second, then drop it.
+// This avoids a second Beat This! and Basic Pitch run without caching a guitar
+// note, lead decision, tuning, quantization or fret across different decoders.
+#[derive(Default)]
+struct Pair {
+    beat: Option<(String, Rhythm, Option<String>)>,
+    bp: HashMap<String, basic_pitch::Posteriors>,
+    second: bool,
+}
+thread_local! { static PAIR: RefCell<Option<Pair>> = const { RefCell::new(None) }; }
+
+pub(super) fn rhythm(
+    source_sha: &str,
+    mix: &Mono,
+    alias: &Path,
+    run: impl FnOnce() -> std::result::Result<Rhythm, String>,
+) -> std::result::Result<Rhythm, String> {
+    let hit = PAIR.with_borrow_mut(|p| p.as_mut().and_then(|p| p.beat.take()));
+    let (result, note) = if let Some((sha, r, note)) = hit {
+        if sha != source_sha {
+            return Err("paired rhythm requested for a different recording".into());
+        }
+        (r, note)
+    } else {
+        // READS is set only around this evaluator's request; no other benchmark sees the switch.
+        let (r, note) = if READS.with_borrow(|r| r.is_some())
+            && env::var_os("GVA_EVAL_BEAT_POSTS").is_some()
+        {
+            let posts = env_path("GVA_EVAL_BEAT_POSTS").map_err(|e| e.to_string())?;
+            match cached_beat(&posts, source_sha, mix, alias)
+                .map_err(|e| format!("GVA_EVAL_BEAT_POSTS: {e}"))?
+            {
+                (Some(r), proof) => (
+                    r,
+                    Some(format!("beat logits: verified ONNX CPU cache; {proof}")),
+                ),
+                (None, why) => {
+                    eprintln!("  {}: using NATIVE track_rhythm: {why}", alias.display());
+                    let r = run()?;
+                    let note = format!("beat source: native {}; cache skipped: {why}", r.engine);
+                    (r, Some(note))
+                }
+            }
+        } else {
+            (run()?, None)
+        };
+        PAIR.with_borrow_mut(|p| {
+            if let Some(p) = p.as_mut().filter(|p| !p.second) {
+                p.beat = Some((source_sha.to_string(), r.clone(), note.clone()));
+            }
+        });
+        (r, note)
+    };
+    if let Some(note) = note {
+        eprintln!("  {}: {note}", alias.display());
+        READS.with_borrow_mut(|reads| reads.as_mut().unwrap().beat = Some(note));
+    }
+    Ok(result)
+}
+
+pub(super) fn basic_pitch(
+    audio: &[f32],
+    run: impl FnOnce() -> std::result::Result<basic_pitch::Posteriors, String>,
+) -> std::result::Result<basic_pitch::Posteriors, String> {
+    if !PAIR.with_borrow(|p| p.is_some()) {
+        return run();
+    }
+    let key = audio_sha256(audio);
+    if let Some(hit) = PAIR.with_borrow_mut(|p| p.as_mut()?.bp.remove(&key)) {
+        return Ok(hit);
+    }
+    let result = run()?;
+    PAIR.with_borrow_mut(|p| {
+        if let Some(p) = p.as_mut().filter(|p| !p.second) {
+            p.bp.insert(key, result.clone());
+        }
+    });
+    Ok(result)
+}
+
 // `run` requests posteriors on its calling thread. Keep evidence only for an active export.
-thread_local! { static READS: RefCell<Option<Vec<String>>> = const { RefCell::new(None) }; }
+#[derive(Default)]
+struct Reads {
+    crnn: Vec<String>,
+    beat: Option<String>,
+}
+thread_local! { static READS: RefCell<Option<Reads>> = const { RefCell::new(None) }; }
 
 pub(super) fn load(
     root: &Path,
@@ -115,7 +375,7 @@ pub(super) fn load(
         .map_err(|e| format!("GVA_EVAL_CRNN_POSTS ({}): {e}", model.display()))?;
     READS.with_borrow_mut(|reads| {
         if let Some(reads) = reads {
-            reads.push(model_sha);
+            reads.crnn.push(model_sha);
         }
     });
     Ok(post)
@@ -137,10 +397,9 @@ struct Engines {
 }
 
 impl Engines {
-    fn required() -> Result<Self> {
+    fn required(label: &str) -> Result<Self> {
         use guitar_crnn::GuitarModel;
-        let label = env::var("GVA_EVAL_GUITAR_MODEL")?;
-        let (choice, engine) = match label.as_str() {
+        let (choice, engine) = match label {
             "gaps" => (GuitarModel::Gaps, guitar_crnn::ENGINE_NAME),
             "electric" => (GuitarModel::Electric, guitar_crnn::ELECTRIC_ENGINE_NAME),
             _ => return Err("GVA_EVAL_GUITAR_MODEL must be gaps or electric".into()),
@@ -166,7 +425,7 @@ impl Engines {
         }
         Ok(Self {
             choice,
-            label,
+            label: label.into(),
             engine,
             sha,
             separation: format!("{} + {}", separator.name(), lead.name()),
@@ -205,10 +464,29 @@ fn export(alias: &Path, stage: &Path, repo: &Path, engines: &Engines) -> Result<
         spotify_track_id: None,
         youtube_video_id: None,
     };
-    READS.set(Some(Vec::new()));
-    let result = super::run(&request, &mut |_| {}, &AtomicBool::new(false));
-    let reads = READS.take().unwrap();
+    READS.set(Some(Reads::default()));
+    let mut last_stage = None;
+    let started = std::time::Instant::now();
+    let result = super::run(
+        &request,
+        &mut |p| {
+            if last_stage != Some(p.stage) {
+                eprintln!(
+                    "  {} {:?} {:.1}s",
+                    engines.label,
+                    p.stage,
+                    started.elapsed().as_secs_f64()
+                );
+                last_stage = Some(p.stage);
+            }
+        },
+        &AtomicBool::new(false),
+    );
+    let Reads { crnn: reads, beat } = READS.take().unwrap();
     let out = result?;
+    if beat.is_none() && env::var_os("GVA_EVAL_BEAT_POSTS").is_some() {
+        return Err("missing per-request beat provenance".into());
+    }
     let mut meta = out.metadata;
     if reads.is_empty()
         || reads.iter().any(|sha| sha != &engines.sha)
@@ -242,6 +520,10 @@ fn export(alias: &Path, stage: &Path, repo: &Path, engines: &Engines) -> Result<
         engines.sha,
         reads.len()
     );
+    if let Some(beat) = beat {
+        meta.transcription.push_str("; ");
+        meta.transcription.push_str(&beat);
+    }
     meta.origin = "research-replay".into();
     let gp = out.tab_path;
     let tracks = repository::track_audio_dir(&gp);
@@ -301,7 +583,23 @@ fn eval_cached_real_exports() -> Result<()> {
     {
         return Err("use a scratch repository, not the app repository".into());
     }
-    let engines = Engines::required()?;
+    let models = env::var("GVA_EVAL_GUITAR_MODEL")?;
+    let paired = models == "both";
+    let mut runs = Vec::new();
+    for label in if paired {
+        vec!["gaps", "electric"]
+    } else {
+        vec![models.as_str()]
+    } {
+        let engines = Engines::required(label)?;
+        let dest = if paired {
+            repo.join(label)
+        } else {
+            repo.clone()
+        };
+        fs::create_dir_all(&dest)?;
+        runs.push((dest, engines));
+    }
     let stage = repo.join(format!(".cached-export-{}", std::process::id()));
     fs::create_dir(&stage)?;
     let result = (|| -> Result<()> {
@@ -314,7 +612,15 @@ fn eval_cached_real_exports() -> Result<()> {
             if row.contains('\t') {
                 return Err("expected one WAV path per line, not a labelled TSV".into());
             }
-            export(Path::new(&row), &stage, &repo, &engines).map_err(|e| format!("{row}: {e}"))?;
+            PAIR.set(paired.then(Pair::default));
+            for (i, (dest, engines)) in runs.iter().enumerate() {
+                if i == 1 {
+                    PAIR.with_borrow_mut(|p| p.as_mut().unwrap().second = true);
+                }
+                export(Path::new(&row), &stage, dest, engines)
+                    .map_err(|e| format!("{row}: {e}"))?;
+            }
+            PAIR.take();
             count += 1;
             eprintln!("exported {count}: {row}");
         }
@@ -323,8 +629,45 @@ fn eval_cached_real_exports() -> Result<()> {
         }
         Ok(())
     })();
+    PAIR.take();
     fs::remove_dir_all(stage)?;
     result
+}
+
+#[test]
+fn beat_cache_requires_every_archived_anchor() {
+    let rhythm = Rhythm {
+        beats: (0..=12).map(|i| i as f64 * 0.5).collect(),
+        downbeats: vec![0, 4, 8, 12],
+        bpm: 120.0,
+        engine: "synthetic",
+    };
+    assert!(anchor_check(&rhythm, &[0., 2.0005, 4., 6.]).0);
+    let (ok, detail) = anchor_check(&rhythm, &[0., 2.002, 4., 6.]);
+    assert!(!ok && detail.contains("anchor_max_error_ms=2.000000"));
+    // An identical prefix is not enough when the archived closing anchor is missing.
+    let (ok, detail) = anchor_check(&rhythm, &[0., 2., 4.]);
+    assert!(!ok && detail.contains("anchors=4/3; anchor_max_error_ms=0.000000"));
+}
+
+#[test]
+fn paired_replay_reuses_only_identical_waveforms() -> Result<()> {
+    PAIR.set(Some(Pair::default()));
+    let got = basic_pitch(&[0.3], || {
+        Ok(basic_pitch::Posteriors {
+            times: vec![0.2],
+            ..Default::default()
+        })
+    })?;
+    assert_eq!(got.times, [0.2]);
+    PAIR.with_borrow_mut(|p| p.as_mut().unwrap().second = true);
+    assert!(basic_pitch(&[0.4], || Err("different samples".into())).is_err());
+    assert_eq!(
+        basic_pitch(&[0.3], || panic!("recomputed identical input"))?.times,
+        [0.2]
+    );
+    assert!(PAIR.take().unwrap().bp.is_empty());
+    Ok(())
 }
 
 #[test]

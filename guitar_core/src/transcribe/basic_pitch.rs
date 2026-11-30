@@ -70,6 +70,19 @@ pub fn posteriors(
     progress: &mut dyn FnMut(f32),
     cancel: &AtomicBool,
 ) -> Result<Posteriors, String> {
+    #[cfg(test)]
+    {
+        return super::eval_cached_exports::basic_pitch(audio, || infer(audio, progress, cancel));
+    }
+    #[cfg(not(test))]
+    infer(audio, progress, cancel)
+}
+
+fn infer(
+    audio: &[f32],
+    progress: &mut dyn FnMut(f32),
+    cancel: &AtomicBool,
+) -> Result<Posteriors, String> {
     let model = model()?;
     let duration = audio.len() as f64 / SAMPLE_RATE as f64;
     let mut padded = vec![0f32; OVERLAP / 2];

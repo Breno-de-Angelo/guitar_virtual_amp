@@ -4,7 +4,10 @@
 //! `{"model":"gaps","policy":"baseline","onset":0.3,"frame":0.1,"legacy_tuning":true}`.
 //! Use `SAVED_TABS_LIST=dev SAVED_TABS_SETTING=baseline cargo test --release --workspace
 //! --exclude guitar_android replay_saved_tabs -- --ignored --nocapture`. Use a new setting
-//! name per experiment. `production` is the default policy; see `production_notes`.
+//! name per experiment. `production` is the default policy. `keep_rhythm_attacks`
+//! optionally overrides repeat merging on the base part for single-stage ablations.
+//! `baseline` uses stock note thresholds but the current tree's techniques/assembly;
+//! the archived 7734deb GP5, not this replay, is the end-to-end baseline.
 //!
 //! Shared cache: verified mix beat grid and lossless BP time/contour rows per stem hash.
 //! Each setting gets a flat `repo/` for score_real_tabs.py plus `notes/<id>/trackN.*.tsv`.
@@ -28,6 +31,8 @@ struct Setting {
     frame: Option<f32>,
     #[serde(default)]
     legacy_tuning: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    keep_rhythm_attacks: Option<bool>,
 }
 
 #[derive(Debug, Default, Deserialize, Serialize)]
@@ -38,13 +43,11 @@ enum Policy {
     Production,
 }
 
-/// Single integration point for a new production extractor across all sweep settings.
-/// The archived baseline keeps its separate, plain extract_notes call.
-fn production_notes(
-    post: &guitar_crnn::Posteriors,
-    decoder: &guitar_crnn::Decoder,
-) -> Vec<NoteEstimate> {
-    decoder.extract(post)
+impl Setting {
+    fn keeps_rhythm_attacks(&self) -> bool {
+        self.keep_rhythm_attacks
+            .unwrap_or(matches!(self.policy, Policy::Production))
+    }
 }
 
 fn decoder(s: &Setting) -> Result<guitar_crnn::Decoder> {
@@ -54,11 +57,15 @@ fn decoder(s: &Setting) -> Result<guitar_crnn::Decoder> {
         "electric" => guitar_crnn::ELECTRIC_ENGINE_NAME,
         _ => return Err("expected gaps/electric".into()),
     };
-    let mut decoder = guitar_crnn::Decoder::for_guitar(engine, matches!(s.policy, Policy::Production));
+    let mut decoder =
+        guitar_crnn::Decoder::for_guitar(engine, matches!(s.policy, Policy::Production));
     let p = &mut decoder.params;
     p.onset_threshold = s.onset.unwrap_or(p.onset_threshold);
     p.frame_threshold = s.frame.unwrap_or(p.frame_threshold);
-    if [p.onset_threshold, p.frame_threshold].iter().any(|x| !(0.0..=1.0).contains(x)) {
+    if [p.onset_threshold, p.frame_threshold]
+        .iter()
+        .any(|x| !(0.0..=1.0).contains(x))
+    {
         return Err("expected thresholds in [0,1]".into());
     }
     Ok(decoder)
@@ -369,7 +376,7 @@ fn song(run: &Run, s: &Setting, id: &str, name: &str) -> Result<()> {
         let pruned = {
             let samples = audio.at(guitar_crnn::SAMPLE_RATE);
             let mut decoder = decoder(s)?;
-            if matches!(s.policy, Policy::Production) && info.stem == "guitar (base)" {
+            if s.keeps_rhythm_attacks() && info.stem == "guitar (base)" {
                 let engine = if s.model == "electric" {
                     guitar_crnn::ELECTRIC_ENGINE_NAME
                 } else {
@@ -380,7 +387,7 @@ fn song(run: &Run, s: &Setting, id: &str, name: &str) -> Result<()> {
             let post = posteriors(&post_path, samples.len())?;
             let raw = match s.policy {
                 Policy::Baseline => guitar_crnn::extract_notes(&post, &decoder.params),
-                Policy::Production => production_notes(&post, &decoder),
+                Policy::Production => decoder.extract(&post),
             };
             dump(&diag, "raw", &raw)?;
             let merged = decoder.finish_repeats(raw, &post, &samples);
@@ -541,15 +548,34 @@ fn replay_saved_tabs() -> Result<()> {
 }
 
 #[test]
+fn isolated_rhythm_ablation_keeps_the_chosen_extractor() {
+    let s: Setting = serde_json::from_value(serde_json::json!({
+        "model": "gaps", "policy": "baseline", "keep_rhythm_attacks": true
+    }))
+    .unwrap();
+    assert!(s.keeps_rhythm_attacks());
+    assert_eq!(
+        decoder(&s).unwrap(),
+        guitar_crnn::Decoder::for_guitar(guitar_crnn::ENGINE_NAME, false)
+    );
+}
+
+#[test]
 fn saved_production_uses_the_decoder_for_the_archived_model() {
     for (model, engine) in [
         ("gaps", guitar_crnn::ENGINE_NAME),
         ("electric", guitar_crnn::ELECTRIC_ENGINE_NAME),
     ] {
         let mut s: Setting = serde_json::from_value(serde_json::json!({"model": model})).unwrap();
-        assert_eq!(decoder(&s).unwrap(), guitar_crnn::Decoder::for_guitar(engine, true));
+        assert_eq!(
+            decoder(&s).unwrap(),
+            guitar_crnn::Decoder::for_guitar(engine, true)
+        );
         s.policy = Policy::Baseline;
-        assert_eq!(decoder(&s).unwrap(), guitar_crnn::Decoder::for_guitar(engine, false));
+        assert_eq!(
+            decoder(&s).unwrap(),
+            guitar_crnn::Decoder::for_guitar(engine, false)
+        );
     }
 }
 
