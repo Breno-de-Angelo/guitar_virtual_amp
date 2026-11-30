@@ -383,6 +383,25 @@ mod desktop {
         }
     }
 
+    /// ALSA's midir backend appends " client:port" to the device/endpoint names. USB
+    /// unplug/replug may assign a new client number. Keep the endpoint name AND port; never
+    /// guess between two candidates. Other backends' names are opaque.
+    #[cfg(target_os = "linux")]
+    fn alsa_endpoint(name: &str) -> Option<(&str, u32)> {
+        let (names, address) = name.rsplit_once(' ')?;
+        let (client, port) = address.split_once(':')?;
+        if !names.contains(':') { return None; }
+        client.parse::<u32>().ok()?;
+        Some((names, port.parse().ok()?))
+    }
+
+    fn replug_match(wanted: &str, name: &str) -> bool {
+        #[cfg(target_os = "linux")]
+        { alsa_endpoint(wanted).is_some_and(|key| Some(key) == alsa_endpoint(name)) }
+        #[cfg(not(target_os = "linux"))]
+        { let _ = (wanted, name); false }
+    }
+
     /// Apply a single enumeration. Keep an existing handle only for the same selection AND
     /// the same OS port. Never route controls to a different device on an ambiguous name.
     fn reconcile<P: PartialEq, C>(
@@ -396,8 +415,11 @@ mod desktop {
         ports.dedup();
         let input = (|| {
             let Some(wanted) = wanted else { return Ok(None) };
-            let mut found = entries.into_iter().filter(|(name, _)| name == wanted.as_ref());
-            let Some((_, port)) = found.next() else {
+            let exact = entries.iter().any(|(name, _)| name == wanted.as_ref());
+            let mut found = entries.into_iter().filter(|(name, _)| {
+                if exact { name == wanted.as_ref() } else { replug_match(&wanted, name) }
+            });
+            let Some((actual_name, port)) = found.next() else {
                 return Err(crate::trf!("MIDI port \"{wanted}\" not found", "Porta MIDI \"{wanted}\" não encontrada"));
             };
             if found.next().is_some() {
@@ -405,6 +427,13 @@ mod desktop {
                     "More than one MIDI port is named \"{wanted}\"",
                     "Mais de uma porta MIDI tem o nome \"{wanted}\""
                 ));
+            }
+            if !exact {
+                // Keep the saved profile selected instead of offering the re-numbered device
+                // as a second, unmapped controller in the picker.
+                if let Some(item) = ports.iter_mut().find(|name| **name == actual_name) {
+                    *item = wanted.to_string();
+                }
             }
             if let Some(old) = live.as_ref()
                 && Arc::ptr_eq(&old.selection, &wanted)
@@ -506,6 +535,22 @@ mod desktop {
             assert_ne!(disconnected, midi.generation());
             assert_eq!(midi.poll(), [(1, MidiEvent::Continue)]);
             assert_eq!(opens, 2);
+        }
+
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn alsa_replug_keeps_profile_after_client_renumber_but_never_guesses_between_twins() {
+            let wanted = Arc::<str>::from("Stage Board:Pedal In 24:0");
+            let mut live = None;
+            let mut scan = |names: &[&str]| {
+                reconcile(&mut live, Some(wanted.clone()), names.iter().enumerate().map(|(i, &s)| (s.to_owned(), i)).collect(), |_, _| Ok(()))
+            };
+            let report = scan(&["Stage Board:Pedal In 31:0", "Stage Board:Pedal In 31:1"]);
+            assert!(report.input.unwrap().is_some());
+            assert!(report.ports.unwrap().iter().any(|p| p == wanted.as_ref()));
+            assert!(scan(&["Stage Board:Pedal In 31:1"]).input.is_err());
+            assert!(scan(&["Stage Board:Pedal In 25:0", "Stage Board:Pedal In 31:0"]).input.is_err());
+            assert!(scan(&[&wanted, "Stage Board:Pedal In 31:0"]).input.unwrap().is_some());
         }
 
         #[test]
