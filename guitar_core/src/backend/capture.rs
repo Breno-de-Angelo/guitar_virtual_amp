@@ -181,6 +181,7 @@ impl OutputRenderer {
         pedal_rx: &Receiver<Vec<PedalInstance>>,
         input_rx: &Receiver<i16>,
         audio_tx: &Sender<i16>,
+        tap_dry: impl Fn(usize, &[i16]),
         mut write: impl FnMut(usize, i16, i16),
     ) {
         for msg in pedal_rx.try_iter() {
@@ -213,6 +214,7 @@ impl OutputRenderer {
                 peak = peak.max(sample.saturating_abs()).max(raw_clip);
             }
             self.controls.record_input_peak(peak as f32 / i16::MAX as f32);
+            tap_dry(done, block);
             let dry_tap = self.controls.analysis_dry();
             if dry_tap {
                 self.dry[..len].copy_from_slice(block);
@@ -721,11 +723,12 @@ fn build_output_stream(
             move |data: &mut [$ty], _: &cpal::OutputCallbackInfo| {
                 let callback_start = Instant::now();
                 let frames = data.len() / channels_usize;
+                let practice = song_player.practice_tap.begin_callback();
                 let song = render_song_block(&song_player, &mut song_buffer, frames);
                 let volume = controls.effective_volume();
                 let record = controls.record_source();
                 let mut peak = 0.0f32;
-                renderer.render(frames, &pedal_rx, &input_rx, &audio_tx, |i, guitar, click| {
+                renderer.render(frames, &pedal_rx, &input_rx, &audio_tx, practice.pair_with(song, volume), |i, guitar, click| {
                     let (out, recorded) = mix_frame(guitar, click, song[i], volume, record);
                     peak = peak.max(out.abs());
                     if record.is_some() {
@@ -787,6 +790,7 @@ impl OfflineOutput {
     /// one output callback would.
     pub fn render(&mut self, frames: usize) -> &[f32] {
         let OutputShared { input_rx, audio_tx, pedal_rx, song_player, controls, record_tx, .. } = &self.shared;
+        let practice = song_player.practice_tap.begin_callback();
         let song = render_song_block(song_player, &mut self.song_buffer, frames);
         let volume = controls.effective_volume();
         let record = controls.record_source();
@@ -794,7 +798,7 @@ impl OfflineOutput {
         self.out.resize(frames, 0.0);
         let out = &mut self.out;
         let mut peak = 0.0f32;
-        self.renderer.render(frames, pedal_rx, input_rx, audio_tx, |i, guitar, click| {
+        self.renderer.render(frames, pedal_rx, input_rx, audio_tx, practice.pair_with(song, volume), |i, guitar, click| {
             let (sample, recorded) = mix_frame(guitar, click, song[i], volume, record);
             peak = peak.max(sample.abs());
             if record.is_some() {
@@ -1175,7 +1179,7 @@ mod tests {
             input_tx.send(s).unwrap();
         }
         let mut out = [99i16; 5];
-        renderer.render(5, &pedal_rx, &input_rx, &audio_tx, |i, s, click| {
+        renderer.render(5, &pedal_rx, &input_rx, &audio_tx, |_, _| {}, |i, s, click| {
             assert_eq!(click, 0);
             out[i] = s;
         });
@@ -1215,7 +1219,7 @@ mod tests {
             input_tx.send(s).unwrap();
         }
         let mut out = [0i16; 2];
-        renderer.render(2, &pedal_rx, &input_rx, &audio_tx, |i, s, _| out[i] = s);
+        renderer.render(2, &pedal_rx, &input_rx, &audio_tx, |_, _| {}, |i, s, _| out[i] = s);
         assert_eq!(out, [200, i16::MIN]);
         // The visualizer gets the same (gained) guitar signal.
         assert_eq!(audio_rx.try_iter().collect::<Vec<_>>(), vec![200, i16::MIN]);
@@ -1236,9 +1240,9 @@ mod tests {
             input_tx.send(s).unwrap();
         }
         let mut clicks = Vec::new();
-        renderer.render(2, &pedal_rx, &input_rx, &audio_tx, |_, _, _| {});
+        renderer.render(2, &pedal_rx, &input_rx, &audio_tx, |_, _| {}, |_, _, _| {});
         controls.request_pulse();
-        renderer.render(2, &pedal_rx, &input_rx, &audio_tx, |_, _, click| clicks.push(click));
+        renderer.render(2, &pedal_rx, &input_rx, &audio_tx, |_, _| {}, |_, _, click| clicks.push(click));
         assert_eq!(audio_rx.try_iter().collect::<Vec<_>>(), vec![1000, 2000, 3000, 4000], "dry by default");
         assert_eq!(controls.pulse_sent_at(), Some(2), "pulse starts at the third analysis sample");
         assert_eq!(controls.analysis_sent(), 4);
