@@ -145,6 +145,7 @@ impl PracticeSession {
     pub(crate) fn set_transport(&mut self, speed: f64, looping: Option<LoopClock>) {
         if self.transport.and_then(|(_, l)| l).map(|l| (l.start, l.end)) != looping.map(|l| (l.start, l.end)) {
             self.last_pass = None;
+            self.comparison.latest = None;
         }
         self.transport = Some((speed, looping));
     }
@@ -193,6 +194,7 @@ impl PracticeSession {
             self.clear_history();
             wrap = None;
         }
+        self.comparison.configure(looping.map(|l| (l.start, l.end, speed, self.settings)), looping.map_or(0, |l| l.passes));
         let mut start = self.clock.last_score.unwrap_or(score - dt);
         if self.clock.last_score.is_none() {
             self.clock.seek(&self.beats, start);
@@ -254,6 +256,7 @@ impl PracticeSession {
                     let summary = std::mem::take(&mut self.pass_timing);
                     let accuracy = (summary.judged > 0).then(|| summary.matched as f32 / summary.judged as f32);
                     self.last_pass = Some(summary);
+                    self.run.comparison = self.comparison.finish(pass);
                     // The UI drains this every feed. Also bound it for API
                     // callers that only inspect marks and never run a trainer.
                     if self.clock.finished.len() == 32 {

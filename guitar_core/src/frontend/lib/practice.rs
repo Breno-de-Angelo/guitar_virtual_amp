@@ -23,6 +23,7 @@ use crate::shared::tab::model::ScoreTrack;
 use crate::shared::tab::timeline::Timeline;
 
 mod onsets;
+mod pass_compare;
 mod transport;
 #[cfg(test)]
 mod boundaries;
@@ -331,6 +332,7 @@ pub struct PracticeSession {
     advice: Option<PendingAdvice>,
     offsets: HashMap<NoteKey, i16>,
     stats: PracticeStats,
+    comparison: pass_compare::PassCompare,
     pass_timing: TimingSummary,
     last_pass: Option<TimingSummary>,
     run: TimingTake,
@@ -357,6 +359,7 @@ impl PracticeSession {
             offsets: HashMap::new(),
             advice: None,
             stats: PracticeStats::default(),
+            comparison: Default::default(),
             pass_timing: TimingSummary::default(),
             last_pass: None,
             run: TimingTake::default(),
@@ -417,11 +420,15 @@ impl PracticeSession {
         self.offsets.clear();
         self.pass_timing = TimingSummary::default();
         self.last_pass = None;
+        self.comparison = Default::default();
         self.run = TimingTake::default();
         self.clear_history();
     }
 
     fn clear_history(&mut self) {
+        // Keep the completed comparison visible on pause; no observations
+        // from the interrupted pass may be paired with a resumed take.
+        self.comparison.forget_observations();
         self.samples.clear();
         self.first_index = 0;
         self.onsets.reset();
@@ -517,11 +524,12 @@ impl PracticeSession {
             outer.sort_by(|a, b| (*a as f64 - due.center).abs().total_cmp(&(*b as f64 - due.center).abs()));
             if let Some(at) = outer.into_iter().find(|&at| (at as f64 - due.center).abs() > due.tolerance
                     && self.available_attack(at, p, &pitched, &mut verified)) {
-                observations.push((key, p, at, ordinal));
+                observations.push((i, key, p, at, ordinal));
             }
         }
-        for (key, p, at, ordinal) in observations {
+        for (i, key, p, at, ordinal) in observations {
             let ms = self.offset_ms(at, due.center);
+            self.comparison.observe(due.index, i, ms);
             self.used[p as usize] = Some(at);
             self.offsets.insert(key, ms);
             self.pass_timing.explain_miss(ms);
@@ -559,6 +567,7 @@ impl PracticeSession {
             let offset_ms = picked.map(|at| self.offset_ms(at, due.center));
             self.marks.insert(key, picked.is_some());
             if let Some((at, ms)) = picked.zip(offset_ms) {
+                self.comparison.observe(due.index, i, ms);
                 self.used[p as usize] = Some(at);
                 self.offsets.insert(key, ms);
             } else {

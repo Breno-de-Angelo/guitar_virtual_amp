@@ -5,7 +5,7 @@ use std::path::Path;
 use eframe::egui::{self, RichText, Ui};
 
 use crate::shared::i18n::{language, tr, Language};
-use crate::shared::practice_timing::{NoteAttempt, TimingFocus, TimingHistory, TimingRun, TimingSummary, TimingTake};
+use crate::shared::practice_timing::{NoteAttempt, PassComparison, TimingFocus, TimingHistory, TimingRun, TimingSummary, TimingTake};
 use crate::shared::settings::{save_settings_checked, AppSettings};
 use crate::trf;
 
@@ -108,7 +108,29 @@ fn summary_row(ui: &mut Ui, title: &str, s: &TimingSummary) {
     });
 }
 
-pub(super) fn live(ui: &mut Ui, current: &TimingSummary, last_pass: Option<&TimingSummary>, settling: bool) {
+/// Don't imply improvement below the timing marker's resolution.
+fn comparison_text(old: u32, new: u32) -> String {
+    let delta = old.abs_diff(new);
+    if delta <= u32::from(crate::frontend::ui::tab_view::CENTERED_MS) {
+        tr("similar timing", "tempo semelhante").to_owned()
+    } else if new < old { trf!("{delta} ms closer", "{delta} ms mais perto") }
+    else { trf!("{delta} ms farther", "{delta} ms mais longe") }
+}
+
+fn comparison_row(ui: &mut Ui, c: PassComparison) {
+    let (old, new, paired) = (c.old_ms, c.new_ms, c.paired);
+    let result = comparison_text(c.old_ms, c.new_ms);
+    let pass = c.pass;
+    ui.label(RichText::new(trf!("Pass {pass} vs previous: {result}", "Passada {pass} x anterior: {result}")).strong());
+    ui.label(trf!("Mean distance: {old} to {new} ms on {paired} notes measured in both passes.",
+                  "Desvio médio: de {old} para {new} ms em {paired} notas medidas nas duas passadas."));
+    if c.old_count != paired || c.new_count != paired {
+        ui.weak(trf!("Measured notes: {} before, {} now. Unpaired notes are excluded.",
+                     "Notas medidas: {} antes, {} agora. Notas sem par não entram na comparação.", c.old_count, c.new_count));
+    }
+}
+
+pub(super) fn live(ui: &mut Ui, current: &TimingSummary, last_pass: Option<&TimingSummary>, settling: bool, comparison: Option<PassComparison>) {
     if current.judged > 0 || settling {
         let title = if settling { tr("Finishing pass…", "Concluindo a passada…") } else { tr("Live timing", "Tempo dos ataques") };
         summary_row(ui, title, current);
@@ -117,6 +139,7 @@ pub(super) fn live(ui: &mut Ui, current: &TimingSummary, last_pass: Option<&Timi
     }
     if let Some(pass) = last_pass {
         summary_row(ui, tr("Last loop pass", "Última passada do loop"), pass);
+        if let Some(c) = comparison { comparison_row(ui, c); }
     }
     let center = crate::frontend::ui::tab_view::CENTERED_MS;
     let inspect = if ui.ctx().screen_rect().width() < crate::frontend::style::NARROW_WIDTH {
@@ -176,6 +199,7 @@ pub(super) fn history(ui: &mut Ui, path: &Path, track: usize, name: &str, histor
                     .id_salt(run.number)
                     .show(ui, |ui| {
                         summary_row(ui, tr("Run timing", "Tempo da sessão"), s);
+                        if let Some(c) = run.take.comparison { comparison_row(ui, c); }
                         if (!stopped || run.number != latest.number) && let Some(f) = run.focus.filter(|f| f.bar < bar_count) {
                             retry = focus_row(ui, f, run.number).or(retry);
                         }
@@ -218,6 +242,14 @@ fn attempt_pages(ui: &mut Ui, take: &TimingTake) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn practice_timing_pass_comparison_describes_distance_not_signed_bias() {
+        assert_eq!(comparison_text(70, 10), "60 ms closer");
+        assert_eq!(comparison_text(10, 70), "60 ms farther");
+        assert_eq!(comparison_text(19, 9), "similar timing");
+        assert_eq!(comparison_text(9, 9), "similar timing");
+    }
 
     #[test]
     fn practice_timing_formats_signed_milliseconds_in_both_languages() {

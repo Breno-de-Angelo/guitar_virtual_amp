@@ -143,7 +143,10 @@ fn shot(dir: &Path, tab: &Path, name: &str, size: Vec2, theme: ThemePref) {
         "hit-rate baseline can't distinguish these bars"
     );
     // The action must already be accessible with the run history collapsed.
-    assert!(h.query_by_label(tr("Run 1 · 12/12 hits", "Sessão 1 · 12/12 acertos")).is_none());
+    assert!(
+        h.query_by_label(tr("Run 1 · 12/12 hits", "Sessão 1 · 12/12 acertos"))
+            .is_none()
+    );
     let label = tr("Loop bar 2", "Repetir compasso 2");
     h.get_by_label(label).scroll_to_me();
     h.run_steps(4);
@@ -164,7 +167,9 @@ fn shot(dir: &Path, tab: &Path, name: &str, size: Vec2, theme: ThemePref) {
         "{reason}"
     );
     println!("{name}: 12/12 credited; {reason}");
-    super::save(&mut h, dir, name);
+    if !name.starts_with("practice_progress_") {
+        super::save(&mut h, dir, name);
+    }
     // One click with history still collapsed must select the exact bar
     // without starting playback. Two seconds, not two bars, complete a pass.
     h.get_by_label(label).click_accesskit();
@@ -172,6 +177,84 @@ fn shot(dir: &Path, tab: &Path, name: &str, size: Vec2, theme: ThemePref) {
     assert!(!player.status().playing());
     assert!((player.status().score_secs() - BAR_SECS).abs() < 0.002);
     let passes = player.status().loop_passes();
+    if name.starts_with("practice_progress_") {
+        let mut retries = Vec::new();
+        for (pass, offsets) in [vec![-70, 70, -70, 70], vec![-10, 10, -10]].into_iter().enumerate() {
+            for (i, ms) in offsets.into_iter().enumerate() {
+                let start = pass as f64 * BAR_SECS + 0.25 + i as f64 * 0.5 + f64::from(ms) / 1000.0 + latency;
+                retries.push(pluck::Note {
+                    start,
+                    end: start + 0.14,
+                    pitch: 64 + i as u8,
+                    velocity: 0.8,
+                });
+            }
+        }
+        let retry_di = pluck::render_with(
+            &pluck::Model {
+                di_eq: false,
+                release_secs: 0.06,
+                ..Default::default()
+            },
+            &retries,
+            (4.19 * f64::from(rate)) as usize,
+            rate,
+        );
+        player.play();
+        for block in retry_di.chunks(2048) {
+            for &v in block {
+                input.try_send((v.clamp(-1.0, 1.0) * 32767.0) as i16).unwrap();
+            }
+            output.render(block.len());
+            h.step();
+        }
+        assert_eq!(player.status().loop_passes(), passes + 2);
+        h.get_by_label("⏹").click_accesskit();
+        h.run_steps(3);
+        let title = tr("Pass 2 vs previous: ", "Passada 2 x anterior: ");
+        let node = h.get_by_label_contains(title);
+        let value = node.value().unwrap();
+        let delta: i32 = value
+            .strip_prefix(title)
+            .unwrap()
+            .split_once(" ms")
+            .unwrap()
+            .0
+            .parse()
+            .unwrap();
+        assert!(
+            value.ends_with(tr("closer", "mais perto")) && (delta - 60).abs() <= 10,
+            "{value}"
+        );
+        node.scroll_to_me();
+        h.run_steps(3);
+        h.get_by_label_contains(tr(
+            "3 notes measured in both passes",
+            "3 notas medidas nas duas passadas",
+        ));
+        h.get_by_label_contains(tr("4 before, 3 now", "4 antes, 3 agora"));
+        h.get_by_label_contains(tr("notes 19/20", "notas 19/20"));
+        super::save(&mut h, dir, name);
+        h.get_by_label(tr("Recent runs for this track", "Sessões recentes desta faixa"))
+            .click_accesskit();
+        h.run_steps(3);
+        h.get_by_label(tr("Run 2 · 7/8 hits", "Sessão 2 · 7/8 acertos"))
+            .click_accesskit();
+        h.run_steps(3);
+        assert_eq!(
+            h.query_all_by_label_contains(title).count(),
+            2,
+            "completed comparison also present in saved run"
+        );
+        let actual = h
+            .get_all_by_label_contains(tr("Mean distance:", "Desvio médio: de"))
+            .next()
+            .unwrap()
+            .value()
+            .unwrap();
+        println!("{name}: {actual}; {delta} ms closer; second run 7/8 hits");
+        return;
+    }
     player.play();
     for _ in 0..103 {
         output.render(960);
@@ -188,9 +271,11 @@ fn shot(dir: &Path, tab: &Path, name: &str, size: Vec2, theme: ThemePref) {
         player.stop();
         h.run_steps(3);
         assert!(h.query_by_label(label).is_none());
-        h.get_by_label(tr("Recent runs for this track", "Sessões recentes desta faixa")).click_accesskit();
+        h.get_by_label(tr("Recent runs for this track", "Sessões recentes desta faixa"))
+            .click_accesskit();
         h.run_steps(3);
-        h.get_by_label(tr("Run 1 · 12/12 hits", "Sessão 1 · 12/12 acertos")).click_accesskit();
+        h.get_by_label(tr("Run 1 · 12/12 hits", "Sessão 1 · 12/12 acertos"))
+            .click_accesskit();
         h.run_steps(3);
         h.get_by_label(label);
     }
@@ -203,6 +288,10 @@ pub(super) fn shots(dir: &Path, scratch: &Path, filter: &str) {
         ("practice_focus_light", super::WIDE, ThemePref::Light),
         ("practice_focus_phone_dark", super::PHONE, ThemePref::Dark),
         ("practice_focus_phone_light", super::PHONE, ThemePref::Light),
+        ("practice_progress_dark", super::WIDE, ThemePref::Dark),
+        ("practice_progress_light", super::WIDE, ThemePref::Light),
+        ("practice_progress_phone_dark", super::PHONE, ThemePref::Dark),
+        ("practice_progress_phone_light", super::PHONE, ThemePref::Light),
     ] {
         if name.contains(filter) {
             shot(dir, &tab, name, size, theme);

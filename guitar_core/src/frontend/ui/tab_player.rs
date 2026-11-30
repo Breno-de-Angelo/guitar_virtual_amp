@@ -1702,7 +1702,7 @@ impl TabPlayerPanel {
                     }
                 });
             }
-            timing::live(ui, session.current_timing(), session.last_pass_timing(), session.settling());
+            timing::live(ui, session.current_timing(), session.last_pass_timing(), session.settling(), session.pass_comparison());
         }
         if reset {
             self.record_run(settings);

@@ -92,9 +92,23 @@ impl TimingSummary {
     }
 }
 
+/// Mean absolute timing on the same measured score notes in two loop passes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct PassComparison {
+    pub pass: u32,
+    pub paired: u32,
+    pub old_count: u32,
+    pub new_count: u32,
+    pub old_ms: u32,
+    pub new_ms: u32,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TimingTake {
     pub(crate) summary: TimingSummary,
+    /// Comparison for the last completed pass in this take, if eligible.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) comparison: Option<PassComparison>,
     /// Oldest to newest, so overflow discards only the oldest detail in O(1).
     #[serde(deserialize_with = "read_recent::<_, _, MAX_ATTEMPTS>")]
     pub(crate) attempts: VecDeque<NoteAttempt>,
@@ -240,6 +254,10 @@ mod tests {
         assert_eq!(serde_json::from_str::<TimingTake>(&serde_json::to_string(&take).unwrap()).unwrap(), take);
         let legacy: TimingTake = serde_json::from_str(r#"{"summary":{"judged":1,"matched":1,"rhythm_hits":0,"rhythm_total":0,"last_hit_ms":20,"sum_ms":20,"sum_squared_ms":400},"attempts":[{"bar":0,"voice":0,"beat":3,"note":0,"offset_ms":20,"rhythm_only":false}]}"#).unwrap();
         assert_eq!(legacy.summary.mean_spread_ms(), Some((20.0, 0.0)));
+        let comparison = PassComparison { pass: 2, paired: 3, old_count: 4, new_count: 3, old_ms: 70, new_ms: 10 };
+        take.comparison = Some(comparison);
+        assert_eq!(serde_json::from_str::<TimingTake>(&serde_json::to_string(&take).unwrap()).unwrap().comparison, Some(comparison));
+        assert_eq!(legacy.comparison, None);
         assert_eq!(legacy.attempts[0].outside_tolerance_ms, None);
     }
 
