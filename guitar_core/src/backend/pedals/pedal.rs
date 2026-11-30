@@ -84,23 +84,28 @@ impl PedalChain {
     /// preferring in-place updates (see `Pedal::update_in_place`) over
     /// reconstruction so pedals with meaningful session state (the `Looper`)
     /// survive edits to *other* pedals in the chain, or to their own
-    /// transport/parameters. A length change invalidates positional matching;
-    /// only cabinets can be retained by IR identity across an insertion/removal.
+    /// transport/parameters. When another pedal is inserted, removed or moved,
+    /// keep file-backed effects by asset, and loopers in their original order
+    /// if their count is unchanged. Descriptions don't carry persistent IDs.
     pub fn apply_description(&mut self, description: Vec<PedalInstance>) {
-        if description.len() != self.pedals.len() {
+        let topology_changed = description.len() != self.pedals.len() || self.pedals.iter().zip(&description)
+            .any(|(old, new)| old.kind != std::mem::discriminant(&new.description));
+        if topology_changed {
             let mut previous = std::mem::take(&mut self.pedals);
+            let looper = std::mem::discriminant(&PedalDescription::Looper(Default::default()));
+            let keep_loops = previous.iter().filter(|p| p.kind == looper).count()
+                == description.iter().filter(|p| matches!(p.description, PedalDescription::Looper(_))).count();
             self.pedals = description.into_iter().map(|instance| {
-                if matches!(&instance.description, PedalDescription::Cabinet(_)) {
-                    let kind = std::mem::discriminant(&instance.description);
-                    if let Some(index) = previous.iter_mut().position(|old| {
-                        old.kind == kind && old.pedal.update_in_place(&instance.description)
-                    }) {
-                        // Consume each cabinet at most once (duplicates need
-                        // independent convolution tails); keep old order on ties.
-                        let mut entry = previous.remove(index);
-                        entry.enabled = instance.enabled;
-                        return entry;
-                    }
+                let kind = std::mem::discriminant(&instance.description);
+                let keep = matches!(&instance.description, PedalDescription::Cabinet(_) | PedalDescription::Nam(_))
+                    || (kind == looper && keep_loops);
+                if keep && let Some(index) = previous.iter_mut().position(|old| {
+                    old.kind == kind && old.pedal.update_in_place(&instance.description)
+                }) {
+                    // Consume each effect at most once; duplicates need independent DSP state.
+                    let mut entry = previous.remove(index);
+                    entry.enabled = instance.enabled;
+                    return entry;
                 }
                 Self::build_entry(instance)
             }).collect();
@@ -339,6 +344,27 @@ mod tests {
         // isn't silence (i.e. the buffer wasn't wiped).
         let played_back: Vec<i16> = recorded.iter().map(|_| chain.process_sample(0)).collect();
         assert!(played_back.iter().any(|&s| s != 0));
+    }
+
+    #[test]
+    fn a_recorded_loop_keeps_its_samples_and_position_through_structural_edits() {
+        let looper = |command| PedalInstance::new(PedalDescription::Looper(LooperParams { command, ..Default::default() }));
+        let mut amp = PedalInstance::new(PedalDescription::Amp(AmpParams::default()));
+        amp.enabled = false;
+        let mut chain = PedalChain::from_description(vec![looper(LooperCommand::Record)]);
+        for sample in [111, 222, 333, 444] { chain.process_sample(sample); }
+        let playing = looper(LooperCommand::Play);
+        chain.apply_description(vec![playing.clone()]);
+        assert_eq!(chain.process_sample(0), 111);
+        chain.apply_description(vec![amp.clone(), playing.clone()]);
+        assert_eq!(chain.process_sample(0), 222, "inserting a pedal lost the loop");
+        chain.apply_description(vec![playing.clone(), amp.clone()]);
+        assert_eq!(chain.process_sample(0), 333, "moving a pedal rewound the loop");
+        chain.apply_description(vec![playing.clone()]);
+        assert_eq!(chain.process_sample(0), 444, "removing another pedal lost the loop");
+        chain.apply_description(vec![amp]);
+        chain.apply_description(vec![playing]);
+        assert_eq!(chain.process_sample(17), 17, "a genuinely removed loop must not reappear");
     }
 
     /// The output callback processes blocks; it must sound exactly like the
