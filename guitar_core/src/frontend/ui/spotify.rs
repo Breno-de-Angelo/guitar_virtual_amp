@@ -1187,12 +1187,14 @@ impl SpotifyPanel {
                         if let Some(url) = pick_image(&track.album.images, 40) {
                             remote_image(ui, url, Vec2::splat(32.0));
                         }
-                        let is_playing = playing_id.is_some() && playing_id == track.id;
-                        let title = RichText::new(&track.name);
-                        let title = if is_playing {
-                            title.strong().color(spotify_ink(ui))
+                        let current = playing_id.is_some() && playing_id == track.id;
+                        let title = if current {
+                            let state = if self.playback.as_ref().is_some_and(|s| s.is_playing) {
+                                tr("Now playing", "Tocando agora")
+                            } else { tr("Paused", "Em pausa") };
+                            RichText::new(format!("{state} · {}", track.name)).strong().color(spotify_ink(ui))
                         } else {
-                            title.strong()
+                            RichText::new(&track.name).strong()
                         };
                         let mut details = format!("{} · {}", track.artists_label(), format_ms(track.duration_ms));
                         if let Some(source) = entry.context.as_ref().and_then(|uri| sources.get(uri)) {
@@ -1363,6 +1365,24 @@ mod tests {
         }
     }
     use crate::spotify::types::Artist;
+
+    #[test]
+    fn daylight_track_rows_name_the_current_song_without_color() {
+        use crate::frontend::ui::tab_start::row_test::{frame, text_rect};
+        let ctx = egui::Context::default();
+        ctx.set_visuals(egui::Visuals::light());
+        let mut page = SpotifyPanel::new();
+        page.client = None;
+        let current = entry("A", &["Demo"], None);
+        page.view = Some(View::Queue);
+        page.tracks = Some((View::Queue, vec![current.clone(), entry("B", &["Demo"], None)]));
+        for (playing, expected) in [(true, "Now playing · Song A"), (false, "Paused · Song A")] {
+            page.playback = Some(PlaybackState { is_playing: playing, item: Some(current.track.clone()), ..Default::default() });
+            let out = frame(&ctx, 1160.0, vec![], |ui| { page.tracks_ui(ui, &mut AppSettings::default()); });
+            text_rect(&out, expected);
+            text_rect(&out, "Song B");
+        }
+    }
 
     fn render(panel: &mut SpotifyPanel, settings: &mut AppSettings) {
         let ctx = egui::Context::default();
