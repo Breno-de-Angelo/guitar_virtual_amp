@@ -1,10 +1,86 @@
-# Pedal palette — agent/pedals
+# Four new pedals — `agent/pedals`
 
-In progress on the 2026-11-30 worktree. Scope: new mono pedals, their board controls, factory sounds and offline evidence. No new dependencies. Existing pedal variants and presets keep their meanings.
+## What a player can do
 
-- First slice: Envelope Filter responds to pick strength, not an LFO. Tape Echo has saturating record gain, a moving playback head and successively darker repeats. Both preserve DSP history on live knob edits.
-- Fuzz adds two clipping stages, a smoothed bias control and a scooped tone blend. Harmonic Tremolo alternates lows and highs around a player-adjustable crossover. The metronome's existing note-value sync also sets Harmonic Tremolo rate and Tape Echo time within their supported ranges.
-- Presets: Velvet Fuzz, Touch Funk, Tidal Tremolo. Added the factory generator recipes and tests for preset compatibility, reset, modulation and envelope response. Workspace verification is queued. WAVs and PNGs go to `~/gva_agents/pedals-out/`, not git.
-- Build environment: `export PKG_CONFIG_PATH="$HOME/.local/alsa-dev/usr/lib/x86_64-linux-gnu/pkgconfig" CARGO_BUILD_JOBS=6` before invoking the serialized `cargo` wrapper. Baseline `cargo check --release --locked --offline --workspace --exclude guitar_android` passed.
+Open Pedals → Add pedal, or load one of the three new Factory presets. No downloads, captures, external IRs or new dependencies. The cards use the existing family colors, gear labels, bypass, undo and knob reset; the menu descriptions are in English and Brazilian Portuguese.
 
-Final measurements, verification and proposed release notes will be recorded here.
+| Pedal (family) | How to play it |
+| --- | --- |
+| Fuzz (Drive) | Sustain drives two clipping stages; Bias makes the second clip asymmetrically. Tone blends low-pass and high-pass branches around a mid scoop. Level sets output. Turn down Sustain or the guitar for a cleaner attack. |
+| Envelope Filter (Filter & EQ) | Pick harder to open the wah, ease off to close it. Sens, Base (100–1000 Hz), Q, Release (30–600 ms) and Mix. Unlike the existing WahWah it has no LFO. |
+| Harmonic Tremolo (Modulation) | Bass gets louder while treble gets quieter and vice versa. Rate (0.2–12 Hz), Depth and Split (150–2400 Hz). At zero Depth the bands recombine to the dry sample. |
+| Tape Echo (Delay & Reverb) | Set Time (35–650 ms), Feedback, Wow, Drive and Mix. A moving read head gives slow wow and fast flutter. Each repeat loses treble and the record stage rounds off loud hits. Turning Time glides the head instead of throwing away the recording. Mix at zero is dry but still feeds the tape. |
+
+Factory boards: **Velvet Fuzz** (High gain: Fuzz → Tape Echo), **Touch Funk** (Funk & wah: Envelope Filter → clean Amp), **Tidal Tremolo** (Ambient & effects: Harmonic Tremolo → Tape Echo). The metronome's existing note-value sync sets Tape Echo time and Harmonic Tremolo rate, clamped to their supported ranges. No existing preset was renamed or overwritten.
+
+## Sound and real-time behavior
+
+All four are mono at the app's 48 kHz. Deserialization fills omitted new controls from their defaults. At construction controls start at their setting; subsequent edits ramp for 480 samples, keeping tails, filter history and LFO phase. Tape's head has an additional slew limit. Near-zero feedback/filter states are flushed. “Reset to defaults” restores knobs; remove and re-add for a fresh DSP state. Bypass retains but does not advance state, like other pedals.
+
+A new tape line is 128 KiB. The normal mono device stream now has a bounded board-builder worker (`backend/pedals/pedal/live.rs`); the callback never constructs those boxes. A single supported knob edit and bypass are still immediate at the next block. A change requiring fresh boxes leaves the current board sounding while the worker prepares replacements; subsequent updates stay in order. Unchanged pedals keep their state (including legacy delay tails); at equal lengths the looper/NAM in-place rules are preserved. As before, a change of chain length starts a fresh board. `OfflineOutput` uses the same rules synchronously. This is not a claim that unrelated parts of a device callback or the separate opt-in multichannel API are allocation-free.
+
+### Measured sound (synthetic input, not fitted on recordings)
+
+From the workspace root on this machine:
+
+```sh
+export PKG_CONFIG_PATH="$HOME/.local/alsa-dev/usr/lib/x86_64-linux-gnu/pkgconfig" CARGO_BUILD_JOBS=6
+OUT="$HOME/gva_agents/pedals-out"
+cargo test --release --locked --offline --workspace --exclude guitar_android backend::pedals:: -- --nocapture
+```
+
+56 pedal tests passed. Protocols live beside each DSP; raw run in `$OUT/first-pair.log`:
+
+- Fuzz, 125 Hz sine at 0.12 FS peak, Tone 0.5, Level 0.7: settled third harmonic / fundamental **0.0108 → 0.2209** (Sustain 0 vs 0.9, centered Bias). At Sustain 0.25, Bias +0.8, second / fundamental **0.3708**. Both clean silence under a live Bias edit and settled DC were tested before PCM saturation.
+- Envelope Filter, identical 250 + 1500 Hz input scaled to 0.025 vs 0.85 FS, analysis normalized by input level: gains at the two frequencies **0.788 / 0.225 → 0.212 / 0.808**. With Sens zero the quiet/hard gains agree within 0.0001. The 3 ms rectified follower and adjustable release sweep a constant-peak bandpass; high Q need not boost the center level.
+- Harmonic Tremolo, 100 Hz vs 4 kHz tones at 0.2 FS, 650 Hz split, full depth: correlation of the two output RMS envelopes in 10 ms windows **−0.987**; measured **4.00 Hz** at Rate 4. At zero depth the entire i16 range passes bit-exactly.
+- Tape Echo, short 375 Hz / 9 kHz bursts at 50 ms, Feedback 0.7, Wow and Drive 0, wet only: second/first repeat RMS **0.697 / 0.314**. With Wow 0 a click train had no arrival drift; at Wow 1 the peak-to-peak span was **250 samples (5.21 ms)**. First unmodulated repeat landed on frames **1680 / 14400 / 31200** at 35 / 300 / 650 ms. A 35→650 ms live edit preserved a queued repeat and moved it from 128 to **257 frames** after the edit.
+
+Additional tests cover raw float output at extreme/nonfinite controls, silence, DC and alternating full scale; partial preset JSON/bypass round-trip; the actual card reset and factory recipes; a live layout swap preserving a recorded loop; and reinstallation reproducing a fresh board bit-for-bit. A thread-local allocator test observes **zero heap allocations** across 1,500 blocks of 128 samples and four individual live knob edits, with all four new pedals and an unchanged legacy Delay in the chain. It excludes UI-side preparation of the incoming settings vectors.
+
+### Real-time budget
+
+Intel Core i7-14700HX, Linux x86_64. Median of five run means, pinned to logical CPU 0. For each case: fresh mono chain, repeating ±8000 square (16 samples per half-cycle), 48,000 samples warmup and 240,000 timed through `process_block` including the input copy. Same input for the empty baseline and every pedal. Mean cost, **not** worst-case latency, audio-device I/O or a mobile measurement.
+
+```sh
+cargo build --release --locked --offline -p guitar_desktop --bin bench_pedal_chain
+for trial in 1 2 3 4 5; do taskset -c 0 target/release/bench_pedal_chain --palette; done
+```
+
+| Chain | 64 frames (µs/block) | 128 frames (µs/block) |
+| --- | ---: | ---: |
+| Empty | 0.01 | 0.01 |
+| Fuzz | 2.04 | 4.20 |
+| Envelope Filter | 2.06 | 4.16 |
+| Harmonic Tremolo | 1.44 | 2.91 |
+| Tape Echo | 2.36 | 4.71 |
+| All four in series | **8.02** | **15.86** |
+| Time to play the block | **1333.33** | **2666.67** |
+
+The four-pedal chain used about **0.60%** of either period on this host. Raw measurements: `$OUT/bench-palette.log`.
+
+## Remaining evidence / resume
+
+The desktop release compile, filtered DSP tests, generator parity and reset/allocation checks passed. The offscreen renderer is queued behind the shared Cargo gate; WAVs, visual inspection and the full workspace suite are next. No Android APK or physical interface has been tested.
+
+```sh
+cargo run --release --locked --offline -p guitar_desktop --example render_pedal_palette -- --out "$OUT/plucks"
+CARGO_TARGET_DIR="$PWD/target" cargo build --release --locked --offline --manifest-path tools/ui_snapshots/Cargo.toml
+for lang in en pt; do
+  for preset in 'Velvet Fuzz' 'Touch Funk' 'Tidal Tremolo'; do
+    GVA_SNAPSHOT_LANG="$lang" VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json \
+      target/release/ui_snapshots "$OUT/boards/$lang/$preset" preset_board "$preset"
+  done
+done
+cargo test --release --locked --offline --workspace --exclude guitar_android
+```
+
+The WAV example uses seeded synthetic plucks, sets the dry peak **once**, then runs identical PCM through dry and each default pedal; it refuses to overwrite an existing output WAV. Use a fresh directory on repeat. Keep WAVs/PNGs/logs out of git.
+
+## Merge and release notes
+
+Shared hooks are limited to the pedal registry/chain/cards, mono output board updates, metronome sync, three factory groups/recipes and the offscreen tool. No settings migration, crate dependency, platform-specific DSP or change to TONE3000, looper transport or tone search. Factory consumers can now see three additional candidates; tone-estimation quality was not benchmarked here.
+
+- CHANGELOG proposal: “Add Fuzz, pick-sensitive Envelope Filter, Harmonic Tremolo and Tape Echo, with three ready-to-play factory sounds. Tape time and harmonic tremolo rate can sync to the metronome. Live knob edits retain pedal tails.”
+- ROADMAP status: four more mono effect families represented by standalone pedals, controls and offline evidence; not a stereo chain or a measurement of round-trip latency.
+- Promo scene to add: play the soft/hard E3 pair on Touch Funk, A/B dry vs Velvet Fuzz on the sustained note, then let a Tidal Tremolo chord ring into its warbling tape repeats. Show the card names and Sync in the metronome panel.

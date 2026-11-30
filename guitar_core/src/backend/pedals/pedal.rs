@@ -42,8 +42,14 @@ pub trait Pedal: Send {
     }
 }
 
+mod live;
+pub(crate) use live::LiveBoardUpdates;
+
 pub struct PedalChain {
     pedals: Vec<PedalEntry>,
+    // The applied settings, not a second set of DSP instances. Keeping the
+    // incoming Vec lets a knob edit skip every unchanged pedal on the board.
+    description: Vec<PedalInstance>,
 }
 
 /// One live pedal in the chain: whether it's bypassed, the discriminant of
@@ -64,44 +70,50 @@ impl Default for PedalChain {
 
 impl PedalChain {
     pub fn new() -> Self {
-        PedalChain { pedals: Vec::new() }
+        PedalChain { pedals: Vec::new(), description: Vec::new() }
     }
 
     pub fn from_description(description: Vec<PedalInstance>) -> Self {
-        PedalChain {
-            pedals: description
-                .into_iter()
-                .map(|instance| PedalEntry {
-                    enabled: instance.enabled,
-                    kind: std::mem::discriminant(&instance.description),
-                    pedal: Self::build_pedal(instance.description),
-                })
-                .collect(),
+        let pedals = description.iter().map(|instance| PedalEntry {
+            enabled: instance.enabled,
+            kind: std::mem::discriminant(&instance.description),
+            pedal: Self::build_pedal(instance.description.clone()),
+        }).collect();
+        Self { pedals, description }
+    }
+
+    fn set_enabled(&mut self, next: &[PedalInstance]) {
+        for (entry, instance) in self.pedals.iter_mut().zip(next) {
+            entry.enabled = instance.enabled;
         }
     }
 
-    /// Applies an updated chain description to an already-running chain,
-    /// preferring in-place updates (see `Pedal::update_in_place`) over
-    /// reconstruction so pedals with meaningful session state (the `Looper`)
-    /// survive edits to *other* pedals in the chain, or to their own
-    /// transport/parameters. Falls back to a full rebuild (`from_description`)
-    /// if the chain's length changed (a pedal was added/removed/reordered),
-    /// since positions no longer line up 1:1 with the previous chain.
-    pub fn apply_description(&mut self, description: Vec<PedalInstance>) {
-        if description.len() != self.pedals.len() {
-            *self = Self::from_description(description);
-            return;
+    /// Bypass changes and a single pedal's knob/transport edits are the
+    /// common live path. Examine the whole edit before mutating anything.
+    /// Return the previous Vec on success so live output can retire it off-thread.
+    fn try_controls(&mut self, next: Vec<PedalInstance>) -> Result<Vec<PedalInstance>, Vec<PedalInstance>> {
+        if next.len() != self.pedals.len() {
+            return Err(next);
         }
-
-        for (entry, instance) in self.pedals.iter_mut().zip(description) {
-            entry.enabled = instance.enabled;
-            let new_kind = std::mem::discriminant(&instance.description);
-            let updated_in_place =
-                new_kind == entry.kind && entry.pedal.update_in_place(&instance.description);
-            if !updated_in_place {
-                entry.kind = new_kind;
-                entry.pedal = Self::build_pedal(instance.description);
+        let mut changed = self.description.iter().zip(&next).enumerate()
+            .filter(|(_, (a, b))| a.description != b.description);
+        if let Some((i, (_, new))) = changed.next() {
+            let slot = &mut self.pedals[i];
+            if changed.next().is_some() || slot.kind != std::mem::discriminant(&new.description)
+                || !slot.pedal.update_in_place(&new.description)
+            {
+                return Err(next);
             }
+        }
+        self.set_enabled(&next);
+        Ok(std::mem::replace(&mut self.description, next))
+    }
+
+    /// Synchronous path for offline rendering. Live output uses the same
+    /// decision and install logic, but prepares replacements off the callback.
+    pub fn apply_description(&mut self, description: Vec<PedalInstance>) {
+        if let Err(next) = self.try_controls(description) {
+            live::Prepared::new(std::mem::take(&mut self.description), next).install(self);
         }
     }
 
