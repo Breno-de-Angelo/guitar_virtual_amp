@@ -72,6 +72,17 @@ impl MetronomePanel {
         self.sync_audio();
     }
 
+    /// External tempo is already measured in BPM; do not round it to a slider detent.
+    pub fn set_bpm(&mut self, prefs: &mut UiPrefs, bpm: f32) -> bool {
+        if !bpm.is_finite() { return false; }
+        let bpm = bpm.clamp(30.0, 300.0);
+        let changed = self.metronome.bpm != bpm || prefs.metronome_bpm != bpm;
+        self.metronome.bpm = bpm;
+        prefs.metronome_bpm = bpm;
+        self.sync_audio();
+        changed
+    }
+
     pub fn tap(&mut self, prefs: &mut UiPrefs) {
         self.metronome.tap();
         prefs.metronome_bpm = self.metronome.bpm;
@@ -130,7 +141,9 @@ impl MetronomePanel {
                 }
             }
         });
-        self.metronome.bpm = self.metronome.bpm.clamp(30.0, 300.0).round();
+        if self.metronome.bpm != before {
+            self.metronome.bpm = self.metronome.bpm.clamp(30.0, 300.0).round();
+        }
 
         // Beat lights.
         let beats = prefs.metronome_beats_per_bar.max(1);
@@ -221,12 +234,14 @@ pub fn sync_pedals(pedal_chain: &mut [PedalInstance], bpm: f32, note: f32) -> bo
     for instance in pedal_chain.iter_mut() {
         match &mut instance.description {
             PedalDescription::Delay(params) => {
-                params.delay_ms = (60_000.0 / bpm * note).clamp(1.0, 2000.0);
-                updated = true;
+                let ms = (60_000.0 / bpm * note).clamp(1.0, 2000.0);
+                updated |= params.delay_ms != ms;
+                params.delay_ms = ms;
             }
             PedalDescription::Tremolo(params) => {
-                params.rate_hz = (bpm / 60.0 / note).clamp(0.5, 10.0);
-                updated = true;
+                let hz = (bpm / 60.0 / note).clamp(0.5, 10.0);
+                updated |= params.rate_hz != hz;
+                params.rate_hz = hz;
             }
             _ => {}
         }

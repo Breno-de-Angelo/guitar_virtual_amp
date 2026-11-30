@@ -48,8 +48,17 @@ impl MidiDecoder {
                     return None;
                 };
                 match kind {
-                    0xB => (MidiTrigger::ControlChange { channel, controller: key }, byte),
-                    _ => (MidiTrigger::Note { channel, note: key }, if kind == 0x8 { 0 } else { byte }),
+                    0xB => (
+                        MidiTrigger::ControlChange {
+                            channel,
+                            controller: key,
+                        },
+                        byte,
+                    ),
+                    _ => (
+                        MidiTrigger::Note { channel, note: key },
+                        if kind == 0x8 { 0 } else { byte },
+                    ),
                 }
             }
             _ => return None, // Stray data, SysEx/system common, pressure or pitch bend.
@@ -126,11 +135,20 @@ mod tests {
     #[test]
     fn running_status_survives_packet_boundaries_and_realtime() {
         let mut d = MidiDecoder::default();
-        let cc = MidiTrigger::ControlChange { channel: 2, controller: 80 };
+        let cc = MidiTrigger::ControlChange {
+            channel: 2,
+            controller: 80,
+        };
         let pc = MidiTrigger::ProgramChange { channel: 15 };
         assert_eq!(decode(&mut d, &[0xB2, 80, 0xFA]), [Start]);
-        assert_eq!(decode(&mut d, &[127, 80, 0xF8, 0xFE, 0]), [Input(cc, 127), Clock, Input(cc, 0)]);
-        assert_eq!(decode(&mut d, &[0xCF, 0xFB, 0, 0xFC, 127]), [Continue, Input(pc, 0), Stop, Input(pc, 127)]);
+        assert_eq!(
+            decode(&mut d, &[127, 80, 0xF8, 0xFE, 0]),
+            [Input(cc, 127), Clock, Input(cc, 0)]
+        );
+        assert_eq!(
+            decode(&mut d, &[0xCF, 0xFB, 0, 0xFC, 127]),
+            [Continue, Input(pc, 0), Stop, Input(pc, 127)]
+        );
     }
 
     #[test]
@@ -150,9 +168,15 @@ mod tests {
         let pc = MidiTrigger::ProgramChange { channel: 1 };
         assert!(decode(&mut d, &[24, 7, 0x91, 60, 0xF0, 0x7D, 1]).is_empty());
         assert_eq!(decode(&mut d, &[0xF8, 0, 0xFA, 2, 0xF7, 60, 127]), [Clock, Start]);
-        assert_eq!(decode(&mut d, &[0x91, 62, 100, 0xF2, 1, 2, 62, 127]), [Input(note, 100)]);
+        assert_eq!(
+            decode(&mut d, &[0x91, 62, 100, 0xF2, 1, 2, 62, 127]),
+            [Input(note, 100)]
+        );
         // Unsupported channel messages and a missing SysEx terminator can't leak old notes.
-        assert_eq!(decode(&mut d, &[0xA1, 62, 9, 0xD1, 7, 0xE1, 0, 64, 0xF0, 7, 0xC1, 11]), [Input(pc, 11)]);
+        assert_eq!(
+            decode(&mut d, &[0xA1, 62, 9, 0xD1, 7, 0xE1, 0, 64, 0xF0, 7, 0xC1, 11]),
+            [Input(pc, 11)]
+        );
     }
 
     fn tick_time(i: u64, bpm: u64) -> u64 {

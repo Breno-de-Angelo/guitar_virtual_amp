@@ -9,7 +9,7 @@ use crate::backend::recorder::{Recording, list_recordings, recordings_dir};
 use crate::frontend::devices::DeviceManager;
 use crate::frontend::lib::latency::{LatencyProbe, ProbeState};
 use crate::frontend::style::{self, Palette};
-use crate::shared::midi::MidiAction;
+use super::midi_settings::MidiEditor;
 use crate::shared::pedals::PedalInstance;
 use crate::shared::i18n::{LanguagePref, tr};
 use crate::shared::settings::{AppSettings, ThemePref};
@@ -136,9 +136,7 @@ fn level_row(
 
 #[derive(Default)]
 pub struct SettingsPage {
-    /// The action waiting for a MIDI message to bind ("MIDI learn").
-    pub learning: Option<MidiAction>,
-    pub last_input: Option<(crate::shared::midi::MidiTrigger, u8)>,
+    pub midi: MidiEditor,
     recordings: Option<Vec<Recording>>,
     /// The section the index was clicked for: scrolled to when it's drawn.
     jump_to: Option<Section>,
@@ -357,7 +355,7 @@ impl SettingsPage {
             });
 
             section(ui, Section::Midi, &mut |ui| {
-                save |= self.midi_ui(ui, settings, chain, midi);
+                save |= self.midi.ui(ui, &mut settings.ui.midi, &settings.ui.setlist, chain, midi);
             });
 
             section(ui, Section::Recordings, &mut |ui| self.recordings_ui(ui));
@@ -421,130 +419,6 @@ impl SettingsPage {
         });
         out.save |= save;
         out
-    }
-
-    fn midi_ui(
-        &mut self,
-        ui: &mut Ui,
-        settings: &mut AppSettings,
-        chain: &[PedalInstance],
-        midi: &mut MidiInputManager,
-    ) -> bool {
-        let palette = Palette::of(ui.ctx());
-        let mut changed = false;
-        if let Some((trigger, value)) = self.last_input {
-            ui.label(trf!("Last control: {} = {value}", "Último controle: {} = {value}", trigger.label()));
-        }
-        ui.horizontal_wrapped(|ui| {
-            ui.label(tr("Input port:", "Porta de entrada:"));
-            // What's left of the row after the refresh button: a combo box
-            // doesn't wrap.
-            let combo_width = (ui.available_size_before_wrap().x - 60.0).clamp(120.0, 260.0);
-            let current = settings.ui.midi.input_port.as_deref().unwrap_or(tr("(none)", "(nenhuma)")).to_string();
-            let mut picked: Option<Option<String>> = None;
-            egui::ComboBox::from_id_salt("midi_port").selected_text(current).width(combo_width).show_ui(ui, |ui| {
-                if ui.selectable_label(midi.port().is_none(), tr("(none)", "(nenhuma)")).clicked() {
-                    picked = Some(None);
-                }
-                for port in midi.ports() {
-                    if ui.selectable_label(settings.ui.midi.input_port.as_ref() == Some(port), port).clicked() {
-                        picked = Some(Some(port.clone()));
-                    }
-                }
-            });
-            if ui.button("🔄").on_hover_text(tr("Look for MIDI devices again", "Procurar dispositivos MIDI de novo")).clicked() {
-                midi.refresh(settings.ui.midi.input_port.as_deref(), true);
-            }
-            match picked {
-                Some(None) => {
-                    midi.disconnect();
-                    settings.ui.midi.input_port = None;
-                    changed = true;
-                }
-                Some(Some(port)) if midi.connect(&port).is_ok() => {
-                    settings.ui.midi.input_port = Some(port);
-                    changed = true;
-                }
-                _ => {}
-            }
-        });
-        if let Some(e) = midi.scan_error() {
-            ui.colored_label(palette.warn, trf!("MIDI unavailable: {e}", "MIDI indisponível: {e}"));
-        } else if midi.ports().is_empty() {
-            ui.label(RichText::new(tr(
-                "Plug in a MIDI controller. The input list refreshes automatically.",
-                "Conecte um controlador MIDI. A lista de entradas é atualizada automaticamente.",
-            )).color(palette.text_dim));
-        }
-        if let Some(error) = midi.error() {
-            ui.colored_label(palette.danger, error);
-        }
-        ui.label(
-            RichText::new(tr(
-                "Press Learn, then move a knob, press a footswitch or send a program change. \
-                 Footswitch CCs toggle on press (value ≥ 64).",
-                "Clique em Aprender e então mexa um knob, pise num footswitch ou envie um program change. \
-                 CCs de footswitch alternam ao pisar (valor ≥ 64).",
-            ))
-            .small()
-            .color(palette.text_dim),
-        );
-        let mut actions: Vec<MidiAction> = MidiAction::GLOBAL.to_vec();
-        actions.extend((0..chain.len().min(16)).map(MidiAction::TogglePedal));
-        let label = |action: MidiAction| match action {
-            MidiAction::TogglePedal(i) => trf!("Toggle pedal {} ({})", "Ligar/desligar pedal {} ({})", i + 1, chain[i].description.name()),
-            other => other.label(),
-        };
-        // Three columns don't fit on a phone: the binding goes under its action.
-        if ui.ctx().screen_rect().width() < style::NARROW_WIDTH {
-            for action in actions {
-                ui.label(label(action));
-                ui.horizontal(|ui| changed |= self.binding_cells(ui, settings, action));
-                ui.add_space(style::space::XS);
-            }
-            return changed;
-        }
-        egui::Grid::new("midi_bindings").num_columns(3).spacing([12.0, 4.0]).striped(true).show(ui, |ui| {
-            for action in actions {
-                ui.label(label(action));
-                changed |= self.binding_cells(ui, settings, action);
-                ui.end_row();
-            }
-        });
-        changed
-    }
-
-    /// An action's MIDI trigger and its Learn / Unbind buttons. Returns
-    /// whether a binding was removed.
-    fn binding_cells(&mut self, ui: &mut Ui, settings: &mut AppSettings, action: MidiAction) -> bool {
-        let palette = Palette::of(ui.ctx());
-        let mut changed = false;
-        let learning = self.learning == Some(action);
-        match settings.ui.midi.trigger_for(action) {
-            _ if learning => {
-                ui.colored_label(palette.accent, tr("waiting for MIDI…", "aguardando MIDI…"));
-            }
-            Some(trigger) => {
-                ui.label(RichText::new(trigger.label()).monospace());
-            }
-            None => {
-                ui.label(RichText::new("—").color(palette.text_dim));
-            }
-        }
-        ui.horizontal(|ui| {
-            if learning {
-                if ui.small_button(tr("Cancel", "Cancelar")).clicked() {
-                    self.learning = None;
-                }
-            } else if ui.small_button(tr("Learn", "Aprender")).clicked() {
-                self.learning = Some(action);
-            }
-            if settings.ui.midi.trigger_for(action).is_some() && ui.small_button("✖").on_hover_text(tr("Unbind", "Desvincular")).clicked() {
-                settings.ui.midi.unbind(action);
-                changed = true;
-            }
-        });
-        changed
     }
 
     fn recordings_ui(&mut self, ui: &mut Ui) {
