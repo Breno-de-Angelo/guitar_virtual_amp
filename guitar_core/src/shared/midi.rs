@@ -101,7 +101,7 @@ impl MidiPrefs {
         self.bindings
             .iter()
             .filter(|b| b.trigger == trigger)
-            .filter(|b| b.action.is_continuous() || matches!(trigger, MidiTrigger::ProgramChange { .. }) || value >= 64)
+            .filter(|b| b.action.is_continuous() || !matches!(trigger, MidiTrigger::ControlChange { .. }) || value >= 64)
             .map(|b| b.action)
             .collect()
     }
@@ -165,6 +165,19 @@ mod tests {
         assert_eq!(prefs.actions_for(switch, 127), vec![MidiAction::TogglePedal(2)]);
         assert!(prefs.actions_for(switch, 0).is_empty());
         assert_eq!(prefs.actions_for(expression, 10), vec![MidiAction::OutputVolume]);
+    }
+
+    #[test]
+    fn learned_notes_fire_for_quiet_presses_but_not_note_offs() {
+        let mut prefs = MidiPrefs::default();
+        let (pad, _) = parse_message(&[0x90, 48, 40]).unwrap();
+        prefs.bind(pad, MidiAction::TogglePedal(0));
+        for velocity in [1, 40, 127] {
+            let (trigger, value) = parse_message(&[0x90, 48, velocity]).unwrap();
+            assert_eq!(prefs.actions_for(trigger, value), [MidiAction::TogglePedal(0)]);
+        }
+        assert!(parse_message(&[0x90, 48, 0]).is_none());
+        assert!(parse_message(&[0x80, 48, 40]).is_none());
     }
 
     #[test]
