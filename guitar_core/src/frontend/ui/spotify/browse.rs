@@ -1,0 +1,506 @@
+//! Saved songs, catalog results and Spotify Connect destinations. No audio or
+//! third-party tab search is involved in any of these views.
+
+use super::*;
+use crate::spotify::SearchArtist;
+
+#[cfg(test)]
+mod tests;
+
+pub(super) struct Browse {
+    // Ignore replies to an older submission (including leaving and re-entering a view).
+    request: u64,
+    busy: bool,
+    pub(super) liked: Option<Vec<Track>>,
+    pub(super) next_offset: Option<u32>,
+    pub(super) query: String,
+    pub(super) kind: SearchKind,
+    pub(super) submitted: Option<String>,
+    pub(super) results: Option<SearchResults>,
+    pub(super) devices_open: bool,
+    pub(super) devices: Option<Vec<Device>>,
+    pub(super) loading_devices: bool,
+    pub(super) transferring: bool,
+}
+
+impl Default for Browse {
+    fn default() -> Self {
+        Self {
+            request: 0,
+            busy: false,
+            liked: None,
+            next_offset: None,
+            query: String::new(),
+            kind: SearchKind::Tracks,
+            submitted: None,
+            results: None,
+            devices_open: false,
+            devices: None,
+            loading_devices: false,
+            transferring: false,
+        }
+    }
+}
+
+impl Browse {
+    pub(super) fn reset_results(&mut self) {
+        self.request = self.request.wrapping_add(1);
+        self.busy = false;
+        self.liked = None;
+        self.next_offset = None;
+        self.results = None;
+        self.submitted = None;
+    }
+
+    fn begin_request(&mut self) -> u64 {
+        self.busy = true;
+        self.request = self.request.wrapping_add(1);
+        self.request
+    }
+}
+
+impl SpotifyPanel {
+    /// On a phone the source is a selector instead of a second, squeezed column.
+    pub(super) fn source_picker(&mut self, ui: &mut Ui) {
+        let label = |view: &View| match view {
+            View::Liked => tr("Liked Songs", "Músicas Curtidas"),
+            View::Search => tr("Search Spotify", "Buscar no Spotify"),
+            View::Queue => tr("Up next", "Fila atual"),
+            View::Recent => tr("Recently played", "Tocadas recentemente"),
+            View::Playlist(_) => "Playlist",
+        };
+        let mut next = self.view.clone();
+        let selected = match &next {
+            Some(View::Playlist(id)) => self
+                .playlists
+                .iter()
+                .flatten()
+                .find(|p| &p.id == id)
+                .map_or("Playlist", |p| &p.name),
+            Some(v) => label(v),
+            None => tr("Choose a source", "Escolha uma origem"),
+        };
+        egui::ComboBox::from_label(tr("Browse", "Explorar"))
+            .selected_text(selected)
+            .show_ui(ui, |ui| {
+                for v in [View::Liked, View::Search, View::Queue, View::Recent] {
+                    let text = label(&v);
+                    ui.selectable_value(&mut next, Some(v), text);
+                }
+                let user = self.user.as_ref().map(|u| u.id.as_str());
+                for p in self.playlists.iter().flatten() {
+                    ui.add_enabled_ui(user.is_none_or(|id| p.tracks_readable_by(id)), |ui| {
+                        ui.selectable_value(&mut next, Some(View::Playlist(p.id.clone())), &p.name);
+                    });
+                }
+            });
+        if next != self.view
+            && let Some(v) = next
+        {
+            self.open_view(v);
+        }
+    }
+
+    pub(super) fn load_liked(&mut self, offset: u32) {
+        if self.browse.busy || self.missing_scope(&View::Liked) || self.cooldown().is_some() {
+            return;
+        }
+        let request = self.browse.begin_request();
+        self.spawn(move |c| Job::Liked(request, offset, c.liked_songs(offset)));
+    }
+
+    pub(super) fn finish_liked(
+        &mut self,
+        request: u64,
+        offset: u32,
+        result: Result<LikedPage, SpotifyError>,
+    ) {
+        if self.view != Some(View::Liked) || request != self.browse.request {
+            return;
+        }
+        self.browse.busy = false;
+        match result {
+            Ok(page) => {
+                self.browse.next_offset = page.next_offset;
+                if offset == 0 {
+                    self.browse.liked = Some(page.tracks);
+                } else {
+                    self.browse
+                        .liked
+                        .get_or_insert_with(Vec::new)
+                        .extend(page.tracks);
+                }
+            }
+            Err(e) => self.view_error(&View::Liked, e), // Keep loaded pages and the failed offset for Retry.
+        }
+    }
+
+    fn submit_search(&mut self) {
+        let query = self.browse.query.trim().to_string();
+        if query.is_empty() || self.cooldown().is_some() {
+            return;
+        }
+        if self.browse.busy && self.browse.submitted.as_ref() == Some(&query) {
+            return;
+        }
+        let request = self.browse.begin_request();
+        self.browse.submitted = Some(query.clone());
+        self.browse.results = None;
+        let kind = self.browse.kind;
+        self.spawn(move |c| Job::Search(request, c.search(&query, kind)));
+    }
+
+    pub(super) fn finish_search(
+        &mut self,
+        request: u64,
+        result: Result<SearchResults, SpotifyError>,
+    ) {
+        if self.view != Some(View::Search) || request != self.browse.request {
+            return;
+        }
+        self.browse.busy = false;
+        match result {
+            Ok(results) => self.browse.results = Some(results),
+            Err(e) => self.handle_error(e),
+        }
+    }
+
+    pub(super) fn load_devices(&mut self) {
+        if self.browse.loading_devices || self.browse.transferring || self.cooldown().is_some() {
+            return;
+        }
+        self.browse.loading_devices = true;
+        self.spawn(|c| Job::Devices(c.devices()));
+    }
+
+    pub(super) fn devices_ui(&mut self, ui: &mut Ui) {
+        style::card_frame(&Palette::of(ui.ctx())).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                ui.strong("Spotify Connect");
+                if ui.add_enabled(!self.browse.loading_devices && !self.browse.transferring && self.cooldown().is_none(), egui::Button::new(tr("Refresh devices", "Atualizar aparelhos"))).clicked() {
+                    self.load_devices();
+                }
+                if self.browse.loading_devices || self.browse.transferring { ui.spinner(); }
+            });
+            ui.weak(tr("Choose where Spotify plays. Transferring keeps a paused song paused.", "Escolha onde o Spotify toca. A transferência mantém pausada uma música que estava em pausa."));
+            let Some(devices) = self.browse.devices.as_ref() else { return };
+            if devices.is_empty() {
+                ui.label(tr("No devices found. Open Spotify on a phone, computer or speaker, then refresh.", "Nenhum aparelho encontrado. Abra o Spotify no celular, computador ou caixa de som e atualize."));
+            }
+            let ready = self.cooldown().is_none() && !self.browse.loading_devices && !self.browse.transferring;
+            let mut target = None;
+            for d in devices {
+                let name = if d.name.is_empty() { tr("Unnamed device", "Aparelho sem nome") } else { &d.name };
+                let state = if d.is_active { tr("Active", "Ativo") } else if !d.transferable() { tr("Unavailable", "Indisponível") } else { tr("Transfer here", "Transferir para cá") };
+                let text = format!("{name} · {state}");
+                let button = egui::Button::selectable(d.is_active, text);
+                if ui.add_enabled(ready && d.transferable() && !d.is_active, button).clicked() {
+                    target = d.id.clone().map(|id| (id, name.to_string()));
+                }
+            }
+            if let Some((id, name)) = target {
+                self.browse.transferring = true;
+                self.spawn(move |c| Job::Transferred(name, c.transfer_playback(&id)));
+            }
+        });
+    }
+
+    pub(super) fn browse_ui(
+        &mut self,
+        ui: &mut Ui,
+        settings: &AppSettings,
+        view: &View,
+    ) -> Option<SpotifyAction> {
+        let liked = *view == View::Liked;
+        let ready = self.cooldown().is_none();
+        if liked {
+            ui.heading(tr("Liked Songs", "Músicas Curtidas"));
+            ui.horizontal_wrapped(|ui| {
+                if let Some(songs) = &self.browse.liked {
+                    let n = songs.len();
+                    ui.weak(trf!(
+                        "Saved tracks loaded: {n}",
+                        "Músicas salvas carregadas: {n}"
+                    ));
+                }
+                // An all-unavailable first page can still have a next page.
+                if let Some(offset) = self.browse.next_offset {
+                    if ui
+                        .add_enabled(
+                            ready && !self.browse.busy,
+                            egui::Button::new(tr("Load more", "Carregar mais")),
+                        )
+                        .clicked()
+                    {
+                        self.load_liked(offset);
+                    }
+                } else if self.browse.liked.is_none()
+                    && !self.browse.busy
+                    && ui
+                        .add_enabled(
+                            ready,
+                            egui::Button::new(tr("Load songs", "Carregar músicas")),
+                        )
+                        .clicked()
+                {
+                    self.load_liked(0);
+                }
+            });
+        } else {
+            ui.heading(tr("Search Spotify", "Buscar no Spotify"));
+            ui.horizontal_wrapped(|ui| {
+                let before = self.browse.kind;
+                ui.selectable_value(
+                    &mut self.browse.kind,
+                    SearchKind::Tracks,
+                    tr("Tracks", "Músicas"),
+                );
+                ui.selectable_value(
+                    &mut self.browse.kind,
+                    SearchKind::Artists,
+                    tr("Artists", "Artistas"),
+                );
+                if before != self.browse.kind {
+                    self.browse.reset_results();
+                }
+                ui.weak(tr("Up to 10 results", "Até 10 resultados"));
+            });
+            ui.horizontal(|ui| {
+                let hint = match self.browse.kind {
+                    SearchKind::Tracks => tr("Track title or artist", "Nome da música ou artista"),
+                    SearchKind::Artists => tr("Artist name", "Nome do artista"),
+                };
+                let width = (ui.available_width() - 90.0).clamp(50.0, 360.0);
+                let input = ui.add(
+                    egui::TextEdit::singleline(&mut self.browse.query)
+                        .hint_text(hint)
+                        .char_limit(250)
+                        .desired_width(width),
+                );
+                let enter = input.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                let enabled = ready && !self.browse.query.trim().is_empty();
+                if ui
+                    .add_enabled(enabled, egui::Button::new(tr("Search", "Buscar")))
+                    .clicked()
+                    || enabled && enter
+                {
+                    self.submit_search();
+                }
+            });
+        }
+        if self.browse.busy {
+            ui.spinner();
+        }
+        let artists = !liked && self.browse.kind == SearchKind::Artists;
+        let len = if liked {
+            self.browse.liked.as_ref()?.len()
+        } else {
+            let results = self.browse.results.as_ref()?;
+            if artists {
+                results.artists.len()
+            } else {
+                results.tracks.len()
+            }
+        };
+        if !liked && let Some(query) = &self.browse.submitted {
+            ui.weak(trf!("Results for “{query}”", "Resultados para “{query}”"));
+        }
+        if len == 0 {
+            ui.label(if liked {
+                tr(
+                    "No playable saved tracks on the loaded pages.",
+                    "Nenhuma música salva disponível nas páginas carregadas.",
+                )
+            } else {
+                tr(
+                    "No matches. Try a different search.",
+                    "Nenhum resultado. Tente outra busca.",
+                )
+            });
+            return None;
+        }
+        // Virtualize even a very large Liked Songs library. Clone only the
+        // visible rows so tab/transport actions can mutably borrow the panel.
+        let narrow = ui.available_width() < 590.0;
+        let height = if narrow {
+            48.0 + ui.spacing().interact_size.y + ui.spacing().item_spacing.y
+        } else {
+            48.0
+        };
+        let mut action = None;
+        egui::ScrollArea::vertical()
+            .id_salt(("spotify_catalog", liked, self.browse.submitted.as_deref()))
+            .auto_shrink([false, false])
+            .max_height(ui.available_height().max(140.0))
+            .show_rows(ui, height, len, |ui, range| {
+                for i in range {
+                    ui.push_id(i, |ui| {
+                        ui.set_min_height(height);
+                        if artists {
+                            // A click on Songs submits a new search mid-frame.
+                            if let Some(a) = self
+                                .browse
+                                .results
+                                .as_ref()
+                                .and_then(|r| r.artists.get(i))
+                                .cloned()
+                            {
+                                self.artist_row(ui, &a, ready, narrow);
+                            }
+                        } else {
+                            let track = if liked {
+                                self.browse.liked.as_ref()?.get(i)?
+                            } else {
+                                self.browse.results.as_ref()?.tracks.get(i)?
+                            }
+                            .clone();
+                            if let Some(open) =
+                                self.catalog_track_row(ui, &track, settings, ready, narrow)
+                            {
+                                action = Some(open);
+                            }
+                        }
+                        Some(())
+                    });
+                }
+            });
+        action
+    }
+
+    fn catalog_track_row(
+        &mut self,
+        ui: &mut Ui,
+        track: &Track,
+        settings: &AppSettings,
+        ready: bool,
+        narrow: bool,
+    ) -> Option<SpotifyAction> {
+        let mut action = None;
+        let buttons = |ui: &mut Ui| {
+            if ui
+                .add_enabled(ready, egui::Button::new(tr("Play", "Tocar")))
+                .on_hover_text(tr("Play on Spotify", "Tocar no Spotify"))
+                .clicked()
+            {
+                // Some responses omit uri but include the catalog ID.
+                if let Some(id) = &track.id {
+                    let uri = format!("spotify:track:{id}");
+                    self.command(move |c| c.play_track(None, &uri));
+                }
+            }
+            action = self.local_tab_button(ui, track, settings);
+            self.track_spotify_link(ui, track);
+        };
+        let details = format!(
+            "{} · {}",
+            track.artists_label(),
+            format_ms(track.duration_ms)
+        );
+        catalog_row(
+            ui,
+            narrow,
+            &track.name,
+            &details,
+            pick_image(&track.album.images, 48),
+            buttons,
+        );
+        action
+    }
+
+    fn artist_row(&mut self, ui: &mut Ui, artist: &SearchArtist, ready: bool, narrow: bool) {
+        catalog_row(
+            ui,
+            narrow,
+            &artist.name,
+            tr("Artist", "Artista"),
+            pick_image(&artist.images, 48),
+            |ui| {
+                if ui
+                    .add_enabled(ready, egui::Button::new(tr("Play", "Tocar")))
+                    .on_hover_text(tr(
+                        "Play this artist on Spotify",
+                        "Tocar este artista no Spotify",
+                    ))
+                    .clicked()
+                {
+                    let id = artist.id.clone();
+                    self.command(move |c| c.play_artist(&id));
+                }
+                if ui
+                    .add_enabled(
+                        ready && !artist.name.is_empty(),
+                        egui::Button::new(tr("Find tracks", "Ver músicas")),
+                    )
+                    .clicked()
+                {
+                    self.browse.kind = SearchKind::Tracks;
+                    self.browse.query = format!("artist:\"{}\"", artist.name.replace('"', " "));
+                    self.submit_search();
+                }
+                spotify_link(
+                    ui,
+                    "artist",
+                    &artist.id,
+                    artist.external_urls.spotify.as_deref(),
+                );
+            },
+        );
+    }
+
+    pub(super) fn track_spotify_link(&self, ui: &mut Ui, track: &Track) {
+        if let Some(id) = &track.id {
+            spotify_link(ui, "track", id, track.external_urls.spotify.as_deref());
+        }
+    }
+}
+
+fn spotify_link(ui: &mut Ui, kind: &str, id: &str, url: Option<&str>) {
+    let fallback = format!("https://open.spotify.com/{kind}/{id}");
+    let url = url
+        .filter(|u| u.starts_with("https://open.spotify.com/"))
+        .or_else(|| spotify::client::is_valid_id(id).then_some(fallback.as_str()));
+    if let Some(url) = url {
+        link(ui, tr("Open in Spotify", "Abrir no Spotify"), url);
+    }
+}
+
+fn catalog_row(
+    ui: &mut Ui,
+    narrow: bool,
+    title: &str,
+    detail: &str,
+    image: Option<&str>,
+    buttons: impl FnOnce(&mut Ui),
+) {
+    let meta = |ui: &mut Ui| {
+        if let Some(url) = image {
+            remote_image(ui, url, Vec2::splat(36.0));
+        }
+        ui.vertical(|ui| {
+            let title = if title.is_empty() {
+                tr("Untitled", "Sem título")
+            } else {
+                title
+            };
+            ui.add(egui::Label::new(RichText::new(title).strong()).truncate())
+                .on_hover_text(title);
+            ui.add(egui::Label::new(RichText::new(detail).small().weak()).truncate())
+                .on_hover_text(detail);
+        });
+    };
+    if narrow {
+        ui.horizontal(meta);
+        ui.horizontal_wrapped(buttons);
+    } else {
+        ui.horizontal(|ui| {
+            let width = (ui.available_width() - 300.0).max(100.0);
+            ui.allocate_ui_with_layout(
+                egui::vec2(width, 46.0),
+                egui::Layout::left_to_right(egui::Align::Center),
+                meta,
+            );
+            buttons(ui);
+        });
+    }
+}

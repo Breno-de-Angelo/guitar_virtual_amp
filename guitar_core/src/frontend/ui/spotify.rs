@@ -20,6 +20,12 @@
 //! channel polled once per frame. Nothing from Spotify is written to disk
 //! except the sign-in tokens and the user's own track-to-tab links.
 
+mod browse;
+mod local_tabs;
+mod snapshot;
+
+use browse::Browse;
+use local_tabs::TabLookup;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -36,7 +42,8 @@ use crate::shared::i18n::tr;
 use crate::shared::settings::{AppSettings, save_settings};
 use crate::shared::tab::library::{LibraryIndex, clean_title, library_cache_path, read_tab_info, scan_library};
 use crate::spotify::types::{User, pick_image};
-use crate::spotify::{self, Context, PlaybackState, Playlist, SpotifyClient, SpotifyError, Track};
+use crate::frontend::style::{self, Palette};
+use crate::spotify::{self, Context, Device, LikedPage, PlaybackState, Playlist, SearchKind, SearchResults, SpotifyClient, SpotifyError, Track};
 use crate::transcribe::youtube;
 use crate::trf;
 
@@ -82,6 +89,19 @@ enum View {
     /// The song playing and the next ones.
     Queue,
     Recent,
+    Liked,
+    Search,
+}
+
+impl View {
+    fn read_scope(&self) -> Option<&'static str> {
+        match self {
+            Self::Liked => Some("user-library-read"),
+            Self::Recent => Some("user-read-recently-played"),
+            Self::Queue => Some("user-read-currently-playing"),
+            _ => None,
+        }
+    }
 }
 
 /// A song of the list shown, with the URI of what it's played from.
@@ -137,7 +157,12 @@ fn visible_entries(entries: &[Entry], view: &View, source: Option<&str>, filter:
 }
 
 enum Job {
+    SignInPage(String, bool),
     SignedIn(Result<(), SpotifyError>),
+    Liked(u64, u32, Result<LikedPage, SpotifyError>),
+    Search(u64, Result<SearchResults, SpotifyError>),
+    Devices(Result<Vec<Device>, SpotifyError>),
+    Transferred(String, Result<(), SpotifyError>),
     User(Result<User, SpotifyError>),
     Playlists(Result<Vec<Playlist>, SpotifyError>),
     Tracks(View, Result<Vec<Entry>, SpotifyError>),
@@ -217,6 +242,11 @@ pub struct SpotifyPanel {
     /// Library match per track ID (`None` = no match), cleared on rescan.
     match_cache: HashMap<String, Option<PathBuf>>,
     message: Option<(String, bool)>,
+    browse: Browse,
+    tab_lookup: Option<TabLookup>,
+    denied_scopes: HashSet<&'static str>,
+    /// An explicitly seeded renderer has no client, session or network workers.
+    offline_scene: bool,
     started: bool,
 }
 
@@ -230,6 +260,10 @@ impl SpotifyPanel {
     pub fn new() -> Self {
         let client =
             spotify::client_id().map(|id| SpotifyClient::new(id, spotify::redirect_port()));
+        Self::with_client(client)
+    }
+
+    fn with_client(client: Option<SpotifyClient>) -> Self {
         let (tx, rx) = unbounded();
         Self {
             client,
@@ -256,6 +290,10 @@ impl SpotifyPanel {
             scanning: false,
             match_cache: HashMap::new(),
             message: None,
+            browse: Browse::default(),
+            tab_lookup: None,
+            denied_scopes: HashSet::new(),
+            offline_scene: false,
             started: false,
         }
     }
@@ -282,8 +320,29 @@ impl SpotifyPanel {
             }
             self.forget_account();
             self.set_message(tr("Spotify session expired: connect again.", "Sessão do Spotify expirada: conecte de novo."), true);
+        } else if let SpotifyError::RateLimited { .. } = error {
+            // The shared client provides the live countdown for every view.
+            self.message = None;
         } else if error != SpotifyError::Cancelled {
             self.set_message(error.to_string(), true);
+        }
+    }
+
+    fn cooldown(&self) -> Option<u64> {
+        self.client.as_ref().and_then(SpotifyClient::retry_after_secs)
+    }
+
+    fn missing_scope(&self, view: &View) -> bool {
+        view.read_scope().is_some_and(|s| {
+            self.denied_scopes.contains(s) || self.client.as_ref().is_some_and(|c| !c.has_scope(s))
+        })
+    }
+
+    fn view_error(&mut self, view: &View, error: SpotifyError) {
+        if error.is_missing_scope() && let Some(s) = view.read_scope() {
+            self.denied_scopes.insert(s);
+        } else {
+            self.handle_error(error);
         }
     }
 
@@ -298,25 +357,46 @@ impl SpotifyPanel {
         self.context_names.clear();
         self.confirm_batch = false;
         self.playback = None;
+        self.playback_at = None;
+        self.next_poll = None;
+        self.polling = false;
+        self.loading_tracks = false;
+        self.loading_playlists = false;
+        self.filter.clear();
+        self.browse = Browse::default();
+        self.tab_lookup = None;
+        self.denied_scopes.clear();
+        self.match_cache.clear();
+        if let Some((_, cancel)) = self.signing_in.take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        // Jobs that were already on the wire must not repopulate a new login.
+        (self.tx, self.rx) = unbounded();
+        if self.scanning {
+            self.library_dirs.clear();
+            self.scanning = false;
+        }
         self.started = false;
     }
 
     fn start_sign_in(&mut self) {
-        let Some(client) = self.client.clone() else {
+        if self.signing_in.is_some() || self.cooldown().is_some() {
             return;
-        };
-        match client.begin_sign_in() {
-            Ok(pending) => {
-                let cancel = Arc::new(AtomicBool::new(false));
-                self.signing_in = Some((pending.url.clone(), cancel.clone()));
-                open_external(&pending.url);
-                let tx = self.tx.clone();
-                std::thread::spawn(move || {
-                    let _ = tx.send(Job::SignedIn(pending.wait(&client, &cancel)));
-                });
-            }
-            Err(e) => self.set_message(e.to_string(), true),
         }
+        let Some(client) = self.client.clone() else { return };
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.signing_in = Some((String::new(), cancel.clone()));
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            // Binding/retrying the loopback port and launching the browser can block too.
+            let result = client.begin_sign_in().and_then(|pending| {
+                if cancel.load(Ordering::Relaxed) { return Err(SpotifyError::Cancelled); }
+                let opened = webbrowser::open(&pending.url).is_ok();
+                let _ = tx.send(Job::SignInPage(pending.url.clone(), opened));
+                pending.wait(&client, &cancel)
+            });
+            let _ = tx.send(Job::SignedIn(result));
+        });
     }
 
     fn load_account(&mut self) {
@@ -333,7 +413,7 @@ impl SpotifyPanel {
 
     fn poll_playback_if_due(&mut self) {
         let due = self.next_poll.is_some_and(|t| Instant::now() >= t);
-        if !due || self.polling {
+        if !due || self.polling || self.cooldown().is_some() {
             return;
         }
         self.polling = true;
@@ -350,6 +430,9 @@ impl SpotifyPanel {
 
     fn open_view(&mut self, view: View) {
         self.view = Some(view.clone());
+        self.browse.reset_results();
+        self.filter.clear();
+        self.loading_tracks = false;
         self.tracks = None;
         self.recent_source = None;
         self.confirm_batch = false;
@@ -359,9 +442,16 @@ impl SpotifyPanel {
     /// Fetches the songs of `view` again (keeping the ones shown until
     /// they arrive).
     fn reload_view(&mut self, view: View) {
-        let scoped = matches!(view, View::Queue | View::Recent);
-        if scoped && self.client.as_ref().is_some_and(SpotifyClient::lacks_scopes) {
+        if self.missing_scope(&view) {
             self.loading_tracks = false;
+            return;
+        }
+        if view == View::Liked {
+            self.load_liked(0);
+            return;
+        }
+        // A catalog query is sent only on explicit submission, never on keystrokes or polls.
+        if view == View::Search {
             return;
         }
         self.loading_tracks = self.tracks.is_none();
@@ -388,6 +478,7 @@ impl SpotifyPanel {
                     .collect()
             };
             let result = match &view {
+                View::Liked | View::Search => unreachable!("handled before spawning"),
                 View::Playlist(id) => c.playlist_tracks(id).map(|t| entries(t, playlist_uri)),
                 View::Queue => c.queue().map(|t| entries(t, queue_context)),
                 View::Recent => c.recently_played().map(|history| {
@@ -471,12 +562,43 @@ impl SpotifyPanel {
     fn process_jobs(&mut self) {
         while let Ok(job) = self.rx.try_recv() {
             match job {
+                Job::SignInPage(url, opened) => {
+                    if let Some((page, _)) = &mut self.signing_in { *page = url; }
+                    if !opened {
+                        self.set_message(tr("Could not open a browser. Use the sign-in link below.", "Não foi possível abrir o navegador. Use o link de login abaixo."), true);
+                    }
+                }
                 Job::SignedIn(result) => {
                     self.signing_in = None;
                     match result {
                         Ok(()) => {
+                            let view = self.view.clone().filter(|v| !matches!(v, View::Playlist(_)));
+                            self.forget_account();
                             self.set_message(tr("Connected to Spotify.", "Conectado ao Spotify."), false);
                             self.load_account();
+                            self.open_view(view.unwrap_or(View::Liked));
+                        }
+                        Err(SpotifyError::NotSignedIn) => self.set_message(tr("Authorization expired. Sign in again.", "A autorização expirou. Conecte de novo."), true),
+                        Err(e) => self.handle_error(e),
+                    }
+                }
+                Job::Liked(request, offset, result) => self.finish_liked(request, offset, result),
+                Job::Search(request, result) => self.finish_search(request, result),
+                Job::Devices(result) => {
+                    self.browse.loading_devices = false;
+                    match result {
+                        Ok(list) => self.browse.devices = Some(list),
+                        Err(e) => self.handle_error(e),
+                    }
+                }
+                Job::Transferred(name, result) => {
+                    self.browse.transferring = false;
+                    match result {
+                        Ok(()) => {
+                            self.set_message(trf!("Transfer requested: {name}.", "Transferência solicitada: {name}."), false);
+                            self.browse.devices_open = false;
+                            self.browse.devices = None;
+                            self.request_playback(AFTER_COMMAND_POLL);
                         }
                         Err(e) => self.handle_error(e),
                     }
@@ -500,13 +622,7 @@ impl SpotifyPanel {
                             self.request_context_names(&entries);
                             self.tracks = Some((view, entries));
                         }
-                        Err(e) if e.is_missing_scope() => self.set_message(
-                            tr(
-                                "Spotify refused: the app lacks a permission. Connect again (Disconnect, then Connect).",
-                                "O Spotify recusou: falta uma permissão ao app. Conecte de novo (Desconectar e depois Conectar).",
-                            ),
-                            true,
-                        ),
+                        Err(e) if e.is_missing_scope() => self.view_error(&view, e),
                         Err(SpotifyError::Api { status: 403, .. }) if matches!(view, View::Playlist(_)) => self.set_message(
                             tr(
                                 "Spotify only gives access to tracks of playlists you created or collaborate on.",
@@ -518,8 +634,11 @@ impl SpotifyPanel {
                     }
                 }
                 Job::ContextName(uri, result) => {
-                    if let Ok(name) = result {
-                        self.context_names.insert(uri, Some(name));
+                    match result {
+                        Ok(name) => { self.context_names.insert(uri, Some(name)); }
+                        Err(e @ (SpotifyError::RateLimited { .. } | SpotifyError::NotSignedIn)) => self.handle_error(e),
+                        // Some contexts (e.g. Daily Mix) intentionally have no API name.
+                        Err(_) => {}
                     }
                 }
                 Job::Playback(result) => {
@@ -552,6 +671,7 @@ impl SpotifyPanel {
                     if self.library_dirs == dirs {
                         self.library = index;
                         self.match_cache.clear();
+                        if let Some(lookup) = &mut self.tab_lookup { lookup.refresh(&self.library); }
                     }
                 }
             }
@@ -579,71 +699,73 @@ impl SpotifyPanel {
 
     pub fn ui(&mut self, ui: &mut Ui, settings: &mut AppSettings) -> Option<SpotifyAction> {
         self.process_jobs();
-        let mut action = None;
+        let viewport_height = ui.available_height();
+        let action = egui::ScrollArea::vertical().id_salt("spotify_page").auto_shrink([false, false]).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            self.page_contents(ui, settings, viewport_height)
+        }).inner;
+        self.tab_lookup_window(ui.ctx(), settings);
+        action
+    }
 
-        ui.horizontal(|ui| {
+    fn page_contents(&mut self, ui: &mut Ui, settings: &mut AppSettings, viewport_height: f32) -> Option<SpotifyAction> {
+        let top = ui.cursor().top();
+        ui.horizontal_wrapped(|ui| {
             spotify_mark(ui);
-            ui.label(
-                RichText::new(tr(
-                    "Play songs from your playlists and open their tabs.",
-                    "Toque músicas das suas playlists e abra a tab correspondente.",
-                ))
-                    .weak(),
-            );
+            ui.weak(tr("Control Spotify Connect and find your local tabs.", "Controle o Spotify Connect e encontre suas tabs locais."));
         });
         if let Some((text, is_error)) = &self.message {
-            let color = if *is_error {
-                Color32::LIGHT_RED
-            } else {
-                ui.visuals().weak_text_color()
+            ui.colored_label(if *is_error { ui.visuals().error_fg_color } else { ui.visuals().weak_text_color() }, text);
+        }
+        if let Some(secs) = self.cooldown() {
+            ui.colored_label(ui.visuals().warn_fg_color, trf!("Spotify rate limit: requests paused for {secs} s.", "Limite do Spotify: pedidos pausados por {secs} s."));
+            ui.ctx().request_repaint_after(Duration::from_secs(1));
+        }
+        if !self.offline_scene {
+            let Some(client) = self.client.clone() else {
+                not_configured_ui(ui);
+                return None;
             };
-            ui.colored_label(color, text);
+            if !client.is_signed_in() {
+                if self.started { self.handle_error(SpotifyError::NotSignedIn); }
+                self.signed_out_ui(ui);
+                return None;
+            }
+            if !self.started {
+                self.load_account();
+                self.open_view(if client.has_scope("user-library-read") { View::Liked } else { View::Search });
+            }
+            let wanted: Vec<PathBuf> = settings.tab_library_dir.iter().cloned().chain(repository_dir(settings)).collect();
+            if wanted != self.library_dirs {
+                self.library_dirs = wanted.clone();
+                self.library = LibraryIndex::default();
+                self.match_cache.clear();
+                self.scan_library_dirs(wanted);
+            }
+            self.poll_playback_if_due();
         }
-
-        let Some(client) = self.client.clone() else {
-            not_configured_ui(ui);
-            return None;
-        };
-        if !client.is_signed_in() {
-            self.forget_account();
-            self.signed_out_ui(ui);
-            return None;
-        }
-        if !self.started {
-            self.load_account();
-        }
-        let wanted: Vec<PathBuf> = settings.tab_library_dir.iter().cloned().chain(repository_dir(settings)).collect();
-        if wanted != self.library_dirs {
-            self.library_dirs = wanted.clone();
-            self.library = LibraryIndex::default();
-            self.match_cache.clear();
-            self.scan_library_dirs(wanted);
-        }
-        self.poll_playback_if_due();
-
-        self.account_row(ui, &client);
-        self.library_row(ui, settings);
-        ui.separator();
-        if let Some(a) = self.now_playing(ui, settings) {
-            action = Some(a);
-        }
-        ui.separator();
-
-        let available = (ui.available_height() - 24.0).max(160.0);
-        ui.horizontal_top(|ui| {
-            let list_width = (ui.available_width() * 0.3).clamp(160.0, 320.0);
-            ui.allocate_ui(egui::vec2(list_width, available), |ui| {
-                ui.set_min_height(available);
-                self.playlists_ui(ui);
+        self.account_row(ui, settings);
+        if !self.started { return None; }
+        if self.browse.devices_open { self.devices_ui(ui); }
+        ui.collapsing(tr("Local tab library", "Biblioteca de tabs locais"), |ui| self.library_row(ui, settings));
+        let mut action = self.now_playing(ui, settings);
+        ui.add_space(style::space::S);
+        let available = (viewport_height - (ui.cursor().top() - top) - 38.0).max(200.0);
+        if ui.available_width() < style::NARROW_WIDTH {
+            self.source_picker(ui);
+            ui.allocate_ui(egui::vec2(ui.available_width(), available), |ui| {
+                if let Some(a) = self.tracks_ui(ui, settings) { action = Some(a); }
             });
-            ui.separator();
-            ui.vertical(|ui| {
-                ui.set_min_height(available);
-                if let Some(a) = self.tracks_ui(ui, settings) {
-                    action = Some(a);
-                }
+        } else {
+            ui.horizontal_top(|ui| {
+                let list_width = (ui.available_width() * 0.23).clamp(156.0, 220.0);
+                ui.allocate_ui_with_layout(egui::vec2(list_width, available), egui::Layout::top_down(egui::Align::Min), |ui| self.playlists_ui(ui));
+                ui.separator();
+                ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), available), egui::Layout::top_down(egui::Align::Min), |ui| {
+                    if let Some(a) = self.tracks_ui(ui, settings) { action = Some(a); }
+                });
             });
-        });
+        }
         ui.horizontal(|ui| {
             ui.label(
                 RichText::new(tr(
@@ -676,7 +798,9 @@ impl SpotifyPanel {
         });
         let url = url.clone();
         ui.horizontal(|ui| {
-            link(ui, tr("Open the sign-in page again", "Abrir a página de login de novo"), &url);
+            if !url.is_empty() {
+                link(ui, tr("Open the sign-in page", "Abrir a página de login"), &url);
+            }
             if ui.button(tr("Cancel", "Cancelar")).clicked() {
                 cancel.store(true, Ordering::Relaxed);
             }
@@ -684,18 +808,15 @@ impl SpotifyPanel {
         true
     }
 
-    /// For a session from before the queue and recently played songs: what
-    /// they need, and a button to connect again.
-    fn reconnect_ui(&mut self, ui: &mut Ui) {
-        ui.label(RichText::new(tr("Permissions missing", "Faltam permissões")).strong());
-        ui.label(tr(
-            "To list the queue and the recently played songs (the way to reach Daily Mixes and artist radios), \
-             the app needs two more Spotify permissions: see what's playing and what you played recently. \
-             Connect again to grant them.",
-            "Para listar a fila e as tocadas recentemente (o jeito de chegar aos Daily Mix e às rádios de artista), \
-             o app precisa de mais duas permissões do Spotify: ver o que está tocando e o que você ouviu \
-             recentemente. Conecte de novo para concedê-las.",
-        ));
+    /// Only gate the source whose read scope is missing. An older session can
+    /// still search, control playback and use previously granted permissions.
+    fn reconnect_ui(&mut self, ui: &mut Ui, view: &View) {
+        ui.heading(tr("Permission needed", "Permissão necessária"));
+        ui.label(match view {
+            View::Liked => tr("Sign in again to let this app read your Liked Songs. Your playlists and local tabs are unchanged.", "Conecte de novo para permitir a leitura das suas Músicas Curtidas. Suas playlists e tabs locais não mudam."),
+            View::Queue => tr("Sign in again to read your Spotify queue.", "Conecte de novo para ler sua fila do Spotify."),
+            _ => tr("Sign in again to see your recently played tracks.", "Conecte de novo para ver suas músicas tocadas recentemente."),
+        });
         if !self.signing_in_ui(ui)
             && ui
                 .button(RichText::new(tr("Connect to Spotify again", "Conectar de novo com o Spotify")).strong())
@@ -718,16 +839,16 @@ impl SpotifyPanel {
         }
         ui.add_space(6.0);
         ui.label(RichText::new(tr(
-            "Opens the browser so you can authorize the app. Permissions requested: read your playlists, \
+            "Opens the browser so you can authorize the app. Permissions requested: read your playlists and Liked Songs, \
              see/control what's playing and see what you played recently. Playing requires Spotify Premium and the Spotify app open \
              on some device (phone, computer, speaker).",
-            "Abre o navegador para você autorizar o app. Permissões pedidas: ler suas playlists, \
+            "Abre o navegador para você autorizar o app. Permissões pedidas: ler suas playlists e Músicas Curtidas, \
              ver/controlar o que está tocando e ver o que você ouviu recentemente. Tocar exige Spotify Premium e o app do Spotify aberto \
              em algum aparelho (celular, computador, caixa de som).",
         )).weak());
     }
 
-    fn account_row(&mut self, ui: &mut Ui, client: &SpotifyClient) {
+    fn account_row(&mut self, ui: &mut Ui, settings: &mut AppSettings) {
         ui.horizontal_wrapped(|ui| {
             let name = self
                 .user
@@ -735,7 +856,11 @@ impl SpotifyPanel {
                 .map(|u| u.display_name.clone().unwrap_or_else(|| u.id.clone()))
                 .unwrap_or_else(|| "...".into());
             ui.label(trf!("Connected as {name}", "Conectado como {name}"));
-            if ui.button(tr("🔄 Refresh", "🔄 Atualizar")).clicked() {
+            if ui.selectable_label(self.browse.devices_open, tr("Devices", "Aparelhos")).clicked() {
+                self.browse.devices_open = !self.browse.devices_open;
+                if self.browse.devices_open { self.load_devices(); }
+            }
+            if ui.add_enabled(self.cooldown().is_none() && !self.loading_playlists, egui::Button::new(tr("Refresh", "Atualizar"))).clicked() {
                 self.load_account();
                 if let Some(view) = self.view.clone() {
                     self.reload_view(view);
@@ -744,14 +869,18 @@ impl SpotifyPanel {
             if ui
                 .button(tr("Disconnect", "Desconectar"))
                 .on_hover_text(tr(
-                    "Deletes the session from this computer. To revoke access for good: spotify.com/account/apps",
-                    "Apaga a sessão deste computador. Para revogar o acesso de vez: spotify.com/account/apps",
+                    "Forgets the session and saved Spotify tab links, not your tab files. Revoke access at spotify.com/account/apps.",
+                    "Esquece a sessão e as associações do Spotify, sem apagar seus arquivos de tab. Revogue o acesso em spotify.com/account/apps.",
                 ))
                 .clicked()
             {
-                client.sign_out();
+                if let Some(client) = &self.client { client.sign_out(); }
                 self.forget_account();
                 self.set_message(tr("Disconnected from Spotify.", "Desconectado do Spotify."), false);
+                if !settings.spotify_tab_links.is_empty() {
+                    settings.spotify_tab_links.clear();
+                    self.save_links(settings);
+                }
             }
         });
     }
@@ -794,92 +923,56 @@ impl SpotifyPanel {
     }
 
     fn now_playing(&mut self, ui: &mut Ui, settings: &AppSettings) -> Option<SpotifyAction> {
-        let mut action = None;
         let Some(state) = self.playback.clone() else {
-            ui.label(RichText::new(tr("Nothing playing on Spotify right now.", "Nada tocando no Spotify agora.")).weak());
+            ui.weak(tr("Nothing playing. Open Spotify on a device or choose one under Devices.", "Nada tocando. Abra o Spotify em um aparelho ou escolha um em Aparelhos."));
             return None;
         };
-        let Some(track) = state.item.clone().filter(|t| t.kind == "track") else {
-            ui.label(
-                RichText::new(tr(
-                    "Playing something that isn't a song (ad or podcast).",
-                    "Tocando algo que não é uma música (anúncio ou podcast).",
-                )).weak(),
-            );
+        let Some(track) = state.item.filter(|t| t.kind == "track") else {
+            ui.weak(tr("No song to match (ad or podcast).", "Nenhuma música para associar (anúncio ou podcast)."));
             return None;
         };
-        ui.horizontal(|ui| {
-            if let Some(url) = pick_image(&track.album.images, 64) {
-                remote_image(ui, url, Vec2::splat(64.0));
-            }
-            ui.vertical(|ui| {
-                ui.label(RichText::new(&track.name).strong());
-                ui.label(format!("{} · {}", track.artists_label(), track.album.name));
-                ui.horizontal(|ui| {
-                    if ui.button("⏮").on_hover_text(tr("Previous", "Anterior")).clicked() {
-                        self.command(|c| c.previous());
-                    }
-                    let playing = state.is_playing;
-                    if ui.button(if playing { "⏸" } else { "▶" }).clicked() {
-                        if playing {
-                            self.command(|c| c.pause());
-                        } else {
-                            self.command(|c| c.resume());
-                        }
-                    }
-                    if ui.button("⏭").on_hover_text(tr("Next", "Próxima")).clicked() {
-                        self.command(|c| c.next());
-                    }
-                    let elapsed = if state.is_playing {
-                        self.playback_at
-                            .map(|t| t.elapsed().as_millis() as u64)
-                            .unwrap_or(0)
-                    } else {
-                        0
-                    };
-                    let progress =
-                        (state.progress_ms.unwrap_or(0) + elapsed).min(track.duration_ms);
-                    ui.monospace(format!(
-                        "{} / {}",
-                        format_ms(progress),
-                        format_ms(track.duration_ms)
-                    ));
-                    if let Some(device) = &state.device {
-                        ui.label(RichText::new(trf!("on {}", "em {}", device.name)).weak());
-                    }
-                    if let Some(url) = &track.external_urls.spotify {
-                        link(ui, tr("Open in Spotify", "Abrir no Spotify"), url);
-                    }
+        style::card_frame(&Palette::of(ui.ctx())).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let status = if state.is_playing { tr("Now playing", "Tocando agora") } else { tr("Paused", "Pausado") };
+            let status = match &state.device {
+                Some(d) if !d.name.is_empty() => format!("{status} · {}", d.name),
+                _ => status.to_string(),
+            };
+            ui.label(RichText::new(status).small().strong());
+            ui.horizontal(|ui| {
+                if let Some(url) = pick_image(&track.album.images, 64) {
+                    remote_image(ui, url, Vec2::splat(52.0));
+                }
+                ui.vertical(|ui| {
+                    ui.add(egui::Label::new(RichText::new(&track.name).heading()).truncate()).on_hover_text(&track.name);
+                    let artist = track.artists_label();
+                    let details = if track.album.name.is_empty() { artist } else { format!("{artist} · {}", track.album.name) };
+                    ui.add(egui::Label::new(details.as_str()).truncate()).on_hover_text(details);
                 });
             });
-            ui.separator();
-            if let Some((path, _)) = self.tab_for(&track, settings) {
-                if ui
-                    .button(RichText::new(tr("🎼 Open this song's tab", "🎼 Abrir tab desta música")).strong())
-                    .on_hover_text(path.display().to_string())
-                    .clicked()
-                {
-                    action = Some(SpotifyAction::OpenTab(path));
-                }
-            } else {
-                if ui
-                    .button(tr("⚡ Transcribe", "⚡ Transcrever"))
-                    .on_hover_text(tr(
-                        "Makes the tab from an audio file of this song that you have",
-                        "Gera a tab a partir de um arquivo de áudio desta música que você tenha",
-                    ))
-                    .clicked()
-                {
-                    action = transcribe_action(&track);
-                }
-                link(ui, tr("🔎 Search the web for a tab", "🔎 Procurar tab na web"), &tab_search_url(&track));
-            }
-        });
-        action
+            ui.horizontal_wrapped(|ui| {
+                ui.add_enabled_ui(self.cooldown().is_none(), |ui| {
+                    if ui.button("⏮").on_hover_text(tr("Previous", "Anterior")).clicked() { self.command(SpotifyClient::previous); }
+                    if ui.button(if state.is_playing { "⏸" } else { "▶" }).on_hover_text(tr("Play / pause", "Tocar / pausar")).clicked() {
+                        if state.is_playing { self.command(SpotifyClient::pause); } else { self.command(SpotifyClient::resume); }
+                    }
+                    if ui.button("⏭").on_hover_text(tr("Next", "Próxima")).clicked() { self.command(SpotifyClient::next); }
+                });
+                let elapsed = if state.is_playing { self.playback_at.map_or(0, |at| at.elapsed().as_millis() as u64) } else { 0 };
+                let progress = state.progress_ms.unwrap_or(0).saturating_add(elapsed).min(track.duration_ms);
+                ui.monospace(format!("{} / {}", format_ms(progress), format_ms(track.duration_ms)));
+                self.track_spotify_link(ui, &track);
+            });
+            // Re-evaluated for the *current* track only; the index and even negative
+            // matches are cached. A poll never opens a tab or drives its transport.
+            self.local_tab_offer(ui, &track, settings)
+        }).inner
     }
 
     fn playlists_ui(&mut self, ui: &mut Ui) {
         let special = [
+            (View::Liked, tr("Liked Songs", "Músicas Curtidas"), tr("Songs saved in your Spotify library", "Músicas salvas na sua biblioteca do Spotify")),
+            (View::Search, tr("Search Spotify", "Buscar no Spotify"), tr("Search the catalog for tracks or artists", "Busque músicas ou artistas no catálogo")),
             (
                 View::Queue,
                 tr("▶ Up next", "▶ Fila atual"),
@@ -949,6 +1042,7 @@ impl SpotifyPanel {
     fn tracks_header(&mut self, ui: &mut Ui, view: &View, entries: &[Entry]) {
         ui.horizontal_wrapped(|ui| {
             match view {
+                View::Liked | View::Search => return,
                 View::Playlist(id) => {
                     let playlist = self.playlists.iter().flatten().find(|p| p.id == *id).cloned();
                     if let Some(p) = playlist {
@@ -1113,9 +1207,12 @@ impl SpotifyPanel {
             ui.label(RichText::new(tr("Choose a playlist.", "Escolha uma playlist.")).weak());
             return None;
         };
-        if matches!(view, View::Queue | View::Recent) && self.client.as_ref().is_some_and(SpotifyClient::lacks_scopes) {
-            self.reconnect_ui(ui);
+        if self.missing_scope(&view) {
+            self.reconnect_ui(ui, &view);
             return None;
+        }
+        if view == View::Liked || view == View::Search {
+            return self.browse_ui(ui, settings, &view);
         }
         let entries: Vec<Entry> = self
             .tracks
@@ -1244,7 +1341,7 @@ impl SpotifyPanel {
                 }
                 if let Some(path) = dialog.pick_file() {
                     settings.spotify_tab_links.insert(id.clone(), path);
-                    save_settings(settings);
+                    self.save_links(settings);
                 }
             }
         }
@@ -1257,7 +1354,7 @@ impl SpotifyPanel {
                         .clicked()
                 {
                     settings.spotify_tab_links.remove(&id);
-                    save_settings(settings);
+                    self.save_links(settings);
                 }
                 let name = path
                     .file_name()
@@ -1350,7 +1447,7 @@ mod tests {
     fn renders_without_a_client_id() {
         let mut panel = SpotifyPanel {
             client: None,
-            ..SpotifyPanel::new()
+            ..SpotifyPanel::with_client(None)
         };
         render(&mut panel, &mut AppSettings::default());
     }
@@ -1360,7 +1457,7 @@ mod tests {
         let client = SpotifyClient::with_session("id".into(), 0, None, None);
         let mut panel = SpotifyPanel {
             client: Some(client),
-            ..SpotifyPanel::new()
+            ..SpotifyPanel::with_client(None)
         };
         render(&mut panel, &mut AppSettings::default());
         assert!(!panel.started);
@@ -1370,7 +1467,7 @@ mod tests {
     fn manual_links_win_over_library_matches() {
         let mut panel = SpotifyPanel {
             client: None,
-            ..SpotifyPanel::new()
+            ..SpotifyPanel::with_client(None)
         };
         panel.library = LibraryIndex::new(vec![PathBuf::from("/tabs/AC DC - Back In Black.gp5")]);
         let track = Track {
@@ -1421,7 +1518,7 @@ mod tests {
             entry("d", &["Someone Else"], None),
         ];
         assert_eq!(top_artists(&entries, MIX, 2), ["Legião Urbana", "Titãs"]);
-        let mut panel = SpotifyPanel { client: None, ..SpotifyPanel::new() };
+        let mut panel = SpotifyPanel { client: None, ..SpotifyPanel::with_client(None) };
         let label = panel.context_label(Some(MIX), &entries);
         assert!(label.contains("Legião Urbana, Titãs, Herbert Vianna"), "{label}");
         // A name Spotify gave wins, and the user's own playlists are named.
@@ -1451,7 +1548,7 @@ mod tests {
 
     #[test]
     fn transcribe_all_offers_only_the_songs_without_a_tab() {
-        let mut panel = SpotifyPanel { client: None, ytdlp: Some(true), ..SpotifyPanel::new() };
+        let mut panel = SpotifyPanel { client: None, ytdlp: Some(true), ..SpotifyPanel::with_client(None) };
         let mut settings = AppSettings::default();
         settings.spotify_tab_links.insert("a".into(), PathBuf::from("/tabs/a.gp"));
         let entries = vec![entry("a", &["X"], None), entry("b", &["Y"], None), entry("b", &["Y"], None)];
@@ -1492,7 +1589,7 @@ mod tests {
             // Already loaded, and no library scan: no threads, no network.
             started: true,
             library_dirs: settings.tab_library_dir.iter().cloned().chain(repository_dir(&settings)).collect(),
-            ..SpotifyPanel::new()
+            ..SpotifyPanel::with_client(None)
         };
         panel.view = Some(View::Queue);
         panel.reload_view(View::Queue);

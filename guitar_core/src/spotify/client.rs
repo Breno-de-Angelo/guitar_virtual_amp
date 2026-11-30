@@ -398,6 +398,14 @@ impl SpotifyClient {
         format!("{base}{path}")
     }
 
+    /// Remaining shared 429 cooldown, rounded up for the UI countdown.
+    pub fn retry_after_secs(&self) -> Option<u64> {
+        match self.check_cooldown() {
+            Err(SpotifyError::RateLimited { retry_after_secs }) => Some(retry_after_secs),
+            _ => None,
+        }
+    }
+
     fn check_cooldown(&self) -> Result<(), SpotifyError> {
         self.inner.cooldown.lock().unwrap().check(Instant::now())
     }

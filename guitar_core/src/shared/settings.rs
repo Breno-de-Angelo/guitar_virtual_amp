@@ -245,20 +245,19 @@ pub fn load_settings() -> AppSettings {
 /// silently ignored since losing "remember last device" state isn't worth
 /// surfacing an error to the user over.
 pub fn save_settings(settings: &AppSettings) {
-    let Some(path) = settings_path() else {
-        return;
-    };
-    if let Some(parent) = path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    if let Ok(json) = serde_json::to_string_pretty(settings) {
-        // Write then rename, so a crash mid-write can't leave a truncated
-        // file (which would reset every setting on the next launch).
-        let tmp = path.with_extension("json.tmp");
-        if fs::write(&tmp, json).is_ok() {
-            let _ = fs::rename(&tmp, &path);
-        }
-    }
+    let _ = try_save_settings(settings);
+}
+
+/// A user-initiated save (e.g. remembering a local tab) can surface an I/O
+/// failure instead of promising that the change will survive a restart.
+pub(crate) fn try_save_settings(settings: &AppSettings) -> std::io::Result<()> {
+    let path = settings_path().ok_or(std::io::ErrorKind::NotFound)?;
+    if let Some(parent) = path.parent() { fs::create_dir_all(parent)?; }
+    let json = serde_json::to_string_pretty(settings)?;
+    // Rename only a complete file, preserving the previous settings on failure.
+    let tmp = path.with_extension("json.tmp");
+    fs::write(&tmp, json)?;
+    fs::rename(&tmp, &path)
 }
 
 #[cfg(test)]
