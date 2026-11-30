@@ -492,24 +492,28 @@ impl PresetPanel {
                 ui.label(RichText::new(setlist_hint()).small().color(palette.text_dim));
                 let mut action: Option<(usize, isize)> = None;
                 for (i, entry) in prefs.setlist.iter().enumerate() {
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(format!("{:>2}.", i + 1)).monospace().color(palette.text_dim));
-                        let name = preset_ref_name(entry);
-                        let is_current = current == Some(entry);
-                        let text = if is_current { RichText::new(&name).strong().color(palette.accent) } else { RichText::new(&name) };
-                        if ui.selectable_label(is_current, text).on_hover_text(tr("Load", "Carregar")).clicked()
-                            && let Some(p) = load_preset_ref(entry)
-                        {
-                            loaded = Some(LoadedPreset::new(p, entry.clone()));
-                        }
-                        kind_badge(ui, self.kind_of(entry));
-                        if ui.small_button("⬆").clicked() {
+                    ui.horizontal_wrapped(|ui| {
+                        // Keep the index and badge with the name; the controls can wrap below.
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(format!("{:>2}.", i + 1)).monospace().color(palette.text_dim));
+                            kind_badge(ui, self.kind_of(entry));
+                            let name = preset_ref_name(entry);
+                            let is_current = current == Some(entry);
+                            let text = if is_current { RichText::new(&name).strong().color(palette.accent) } else { RichText::new(&name) };
+                            if ui.add(egui::Button::selectable(is_current, text).truncate())
+                                .on_hover_text(trf!("Load {}", "Carregar {}", name)).clicked()
+                                && let Some(p) = load_preset_ref(entry)
+                            {
+                                loaded = Some(LoadedPreset::new(p, entry.clone()));
+                            }
+                        });
+                        if row_button(ui, "⬆", tr("Move up in the setlist", "Subir na setlist")).clicked() {
                             action = Some((i, -1));
                         }
-                        if ui.small_button("⬇").clicked() {
+                        if row_button(ui, "⬇", tr("Move down in the setlist", "Descer na setlist")).clicked() {
                             action = Some((i, 1));
                         }
-                        if ui.small_button("✖").on_hover_text(tr("Remove from the setlist", "Remover da setlist")).clicked() {
+                        if row_button(ui, "✖", tr("Remove from the setlist", "Remover da setlist")).clicked() {
                             action = Some((i, 0));
                         }
                     });
@@ -664,23 +668,31 @@ impl PresetPanel {
             outcome.prefs_changed |= setlist_star(ui, prefs, &preset_ref);
             let is_renaming = self.renaming.as_ref().is_some_and(|(path, _)| path == &listing.path);
             if is_renaming {
-                let (_, new_name) = self.renaming.as_mut().expect("checked above");
-                ui.text_edit_singleline(new_name);
-                if ui.button("✔").clicked() {
-                    let new_name = self.renaming.take().expect("checked above").1;
-                    outcome.rename = Some((listing.path.clone(), new_name));
-                }
-                if ui.button("✖").clicked() {
-                    self.renaming = None;
-                }
+                ui.horizontal_wrapped(|ui| {
+                    let (_, new_name) = self.renaming.as_mut().expect("checked above");
+                    ui.add(text_field(ui, new_name, "", ui.spacing().text_edit_width));
+                    if row_button(ui, "✔", tr("Confirm rename", "Confirmar novo nome")).clicked() {
+                        let new_name = self.renaming.take().expect("checked above").1;
+                        outcome.rename = Some((listing.path.clone(), new_name));
+                    }
+                    if row_button(ui, "✖", tr("Cancel rename", "Cancelar renomeação")).clicked() {
+                        self.renaming = None;
+                    }
+                });
             } else if self.confirm_delete.as_ref() == Some(&listing.path) {
-                ui.colored_label(palette.danger, trf!("Delete \"{}\"?", "Excluir \"{}\"?", listing.name));
-                if ui.button(tr("Delete", "Excluir")).clicked() {
-                    outcome.delete = Some(listing.path.clone());
-                }
-                if ui.button(tr("Cancel", "Cancelar")).clicked() {
-                    self.confirm_delete = None;
-                }
+                ui.horizontal_wrapped(|ui| {
+                    let prompt = trf!("Delete \"{}\"?", "Excluir \"{}\"?", listing.name);
+                    ui.add(egui::Label::new(RichText::new(prompt).color(palette.danger)).wrap());
+                    if ui.available_width() < style::NARROW_WIDTH {
+                        ui.end_row(); // Read the full name, then choose between two adjacent actions.
+                    }
+                    if ui.button(tr("Delete", "Excluir")).clicked() {
+                        outcome.delete = Some(listing.path.clone());
+                    }
+                    if ui.button(tr("Cancel", "Cancelar")).clicked() {
+                        self.confirm_delete = None;
+                    }
+                });
             } else {
                 let is_current = current == Some(&preset_ref);
                 let text = if is_current {
@@ -693,28 +705,36 @@ impl PresetPanel {
                         *outcome = Some(LoadedPreset::new(p, preset_ref.clone()));
                     }
                 };
-                if ui.selectable_label(is_current, text).on_hover_text(tr("Load", "Carregar")).clicked() {
-                    load(&mut outcome.load);
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.small_button("🗑").on_hover_text(tr("Delete", "Excluir")).clicked() {
+                let name = |ui: &mut Ui| {
+                    if ui.add(egui::Button::selectable(is_current, text).truncate())
+                        .on_hover_text(trf!("Load {}", "Carregar {}", listing.name)).clicked()
+                    {
+                        load(&mut outcome.load);
+                    }
+                };
+                let mut actions = |ui: &mut Ui| {
+                    if row_button(ui, "🗑", tr("Delete", "Excluir")).clicked() {
                         self.confirm_delete = Some(listing.path.clone());
                     }
                     if listing.estimated {
-                        if ui
-                            .small_button(tr("💾 Save as mine...", "💾 Salvar como meu..."))
-                            .on_hover_text(tr(
-                                "Loads this tone and opens the save form, to keep it (and your edits) among your presets",
-                                "Carrega este timbre e abre o formulário de salvar, para guardá-lo (e suas mudanças) entre os seus presets",
-                            ))
-                            .clicked()
-                        {
+                        if row_button(ui, tr("💾 Save as mine...", "💾 Salvar como meu..."), tr(
+                            "Loads this tone and opens the save form, to keep it (and your edits) among your presets",
+                            "Carrega este timbre e abre o formulário de salvar, para guardá-lo (e suas mudanças) entre os seus presets",
+                        )).clicked() {
                             load(&mut outcome.save_as_own);
                         }
-                    } else if ui.small_button("✏").on_hover_text(tr("Rename", "Renomear")).clicked() {
+                    } else if row_button(ui, "✏", tr("Rename", "Renomear")).clicked() {
                         self.renaming = Some((listing.path.clone(), listing.name.clone()));
                     }
-                });
+                };
+                if ui.available_width() < style::NARROW_WIDTH {
+                    ui.horizontal_wrapped(|ui| {
+                        name(ui);
+                        actions(ui);
+                    });
+                } else {
+                    egui::containers::Sides::new().shrink_left().show(ui, name, actions);
+                }
             }
         });
     }
@@ -764,7 +784,12 @@ impl PresetPanel {
         }
         for (heading, list) in groups {
             let holds_current = list.iter().any(|l| current == Some(&PresetRef::User(l.path.clone())));
-            egui::CollapsingHeader::new(RichText::new(format!("{heading}  ({})", list.len())).color(palette.text))
+            // The built-in header otherwise grows to the full song/artist name,
+            // also pushing the actions in its preset rows past the viewport.
+            let width = (ui.available_width() - ui.spacing().indent - ui.spacing().button_padding.x).max(1.0);
+            let caption = egui::WidgetText::from(RichText::new(format!("{heading}  ({})", list.len())).color(palette.text))
+                .into_galley(ui, Some(egui::TextWrapMode::Wrap), width, egui::TextStyle::Button);
+            egui::CollapsingHeader::new(caption)
                 .id_salt(("estimated_song", &heading))
                 .default_open(holds_current)
                 .open(searching.then_some(true))
@@ -1089,7 +1114,11 @@ fn factory_tile(
             let name_height = name.size().y;
             ui.painter().galley(egui::pos2(rect.left(), top), name, palette.text);
             ui.painter().galley(egui::pos2(rect.left(), top + name_height), summary, palette.text_dim);
-            response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &preset.name));
+            response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, response.enabled(), is_current, &preset.name));
+            if response.has_focus() {
+                // Separate the focused load target from both the current tile border and its star.
+                ui.painter().rect_stroke(rect.expand(2.0), 3.0, (2.0, palette.accent), egui::StrokeKind::Inside);
+            }
             response
         })
         .inner
@@ -1102,6 +1131,17 @@ fn factory_tile(
     (response.on_hover_text(chain.join(" ➡ ")).clicked(), star_changed)
 }
 
+/// Keep desktop rows compact without shrinking the touch hit area to the glyph.
+fn row_button(ui: &mut Ui, label: &str, hint: &str) -> egui::Response {
+    let button = egui::Button::new(label);
+    let button = if ui.spacing().interact_size.y >= style::TOUCH_TARGET {
+        button.min_size(egui::Vec2::splat(style::TOUCH_TARGET))
+    } else {
+        button.small()
+    };
+    ui.add(button).on_hover_text(hint)
+}
+
 /// ★/☆ toggle adding/removing `preset_ref` from the setlist.
 fn setlist_star(ui: &mut Ui, prefs: &mut UiPrefs, preset_ref: &PresetRef) -> bool {
     let palette = Palette::of(ui.ctx());
@@ -1111,7 +1151,11 @@ fn setlist_star(ui: &mut Ui, prefs: &mut UiPrefs, preset_ref: &PresetRef) -> boo
     } else {
         ("☆", palette.text_dim, tr("Add to setlist", "Adicionar à setlist"))
     };
-    if ui.add(egui::Button::new(RichText::new(icon).color(color)).frame(false)).on_hover_text(hover).clicked() {
+    let target = if ui.spacing().interact_size.y >= style::TOUCH_TARGET { style::TOUCH_TARGET } else { 0.0 };
+    let star = egui::Button::new(RichText::new(icon).color(color))
+        .frame_when_inactive(false)
+        .min_size(egui::Vec2::splat(target));
+    if ui.add(star).on_hover_text(hover).clicked() {
         if in_setlist {
             prefs.setlist.retain(|r| r != preset_ref);
         } else {
@@ -1148,19 +1192,92 @@ mod tests {
     }
 
     #[test]
-    fn page_renders_and_stars_toggle_the_setlist() {
+    fn page_renders_without_selecting_a_preset() {
         let ctx = egui::Context::default();
         let mut panel = PresetPanel::new();
         let mut prefs = UiPrefs::default();
-        let star = PresetRef::Factory("Rock Lead".into());
         let _ = ctx.run(egui::RawInput::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
                 let (loaded, changed) = panel.ui(ui, &[], None, &mut prefs);
                 assert!(loaded.is_none());
                 assert!(!changed);
-                assert!(!setlist_star_toggled(ui, &mut prefs, &star));
             });
         });
+    }
+
+    #[test]
+    fn long_preset_on_phone_keeps_delete_and_cancel_reachable() {
+        use crate::frontend::ui::tab_start::row_test::{click, frame, text_rect};
+        let ctx = egui::Context::default();
+        let mut panel = PresetPanel::new();
+        let listing = PresetListing {
+            name: "A long preset name with several takes and variations ".repeat(3),
+            path: "unused.json".into(), estimated: false, song: None, artist: None,
+        };
+        let draw = |panel: &mut PresetPanel, events| {
+            let mut outcome = RowOutcome::default();
+            let output = frame(&ctx, 320.0, events, |ui| {
+                panel.user_row(ui, &listing, &listing.name, None, &mut UiPrefs::default(), &mut outcome);
+            });
+            assert!(outcome.delete.is_none(), "opening or cancelling a confirmation must not delete");
+            output
+        };
+        let normal = draw(&mut panel, vec![]);
+        let delete = text_rect(&normal, "🗑");
+        assert!(delete.top() > text_rect(&normal, &listing.name).bottom());
+        draw(&mut panel, click(delete.center()));
+        assert_eq!(panel.confirm_delete.as_ref(), Some(&listing.path));
+        let confirm = draw(&mut panel, vec![]);
+        let cancel = text_rect(&confirm, "Cancel");
+        assert!(text_rect(&confirm, "Delete").right() < cancel.left());
+        draw(&mut panel, click(cancel.center()));
+        assert!(panel.confirm_delete.is_none());
+    }
+
+    #[test]
+    fn long_setlist_name_leaves_a_touch_target_for_reordering() {
+        use crate::frontend::ui::tab_start::row_test::{click, frame, text_rect};
+        let ctx = egui::Context::default();
+        let mut panel = PresetPanel::new();
+        panel.user_presets.clear();
+        let name = "A long setlist entry ".repeat(8);
+        let first = PresetRef::Factory(name.clone());
+        let mut prefs = UiPrefs { setlist: vec![first.clone(), PresetRef::Factory("Clean Jazz".into())], ..Default::default() };
+        let mut draw = |events| {
+            let mut changed = false;
+            let output = frame(&ctx, 320.0, events, |ui| changed |= panel.ui(ui, &[], None, &mut prefs).1);
+            (changed, output)
+        };
+        let (_, page) = draw(vec![]);
+        let down = text_rect(&page, "⬇");
+        assert!(down.top() > text_rect(&page, &name).bottom());
+        // Tap inside the touch button but below the glyph, not just at its center.
+        assert!(draw(click(down.center() + egui::vec2(0.0, 16.0))).0);
+        assert_eq!(prefs.setlist[1], first);
+    }
+
+    #[test]
+    fn factory_star_and_named_load_target_are_independent_keyboard_stops() {
+        use crate::frontend::ui::tab_start::row_test::{assert_focused_button, frame, key};
+        let ctx = egui::Context::default();
+        let preset = factory_presets().remove(0);
+        let reference = PresetRef::Factory(preset.name.clone());
+        let mut prefs = UiPrefs::default();
+        let mut draw = |key_code| {
+            let mut actions = (false, false);
+            let output = frame(&ctx, 320.0, vec![key(key_code)], |ui| {
+                let palette = Palette::of(ui.ctx());
+                let width = ui.available_width();
+                actions = factory_tile(ui, &palette, &mut prefs, &preset, &reference, true, width);
+            });
+            (actions, output)
+        };
+        draw(egui::Key::Tab);
+        assert_eq!(draw(egui::Key::Enter).0, (false, true), "only the star toggles");
+        let (_, focused) = draw(egui::Key::Tab);
+        assert_focused_button(&ctx, &focused, &preset.name);
+        assert_eq!(draw(egui::Key::Enter).0, (true, false), "only the preset loads");
+        assert_eq!(prefs.setlist, vec![reference]);
     }
 
     #[test]
@@ -1263,10 +1380,5 @@ mod tests {
         assert_eq!(song_heading(Some("One"), Some("Metallica")), "Metallica — One");
         assert_eq!(song_heading(Some(" One "), None), "One");
         assert_eq!(song_heading(None, Some(" ")), "Unknown song");
-    }
-
-    /// `setlist_star` only acts on a click, which a headless frame can't produce.
-    fn setlist_star_toggled(ui: &mut Ui, prefs: &mut UiPrefs, r: &PresetRef) -> bool {
-        setlist_star(ui, prefs, r)
     }
 }
