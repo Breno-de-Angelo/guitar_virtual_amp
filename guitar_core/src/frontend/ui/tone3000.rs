@@ -233,8 +233,18 @@ fn decode_thumbnail(bytes: &[u8]) -> Option<DecodedImage> {
 /// Shows the image at `url` in a `size` box, fetching it in the background
 /// the first time. A placeholder is drawn while loading or on failure.
 pub fn remote_image(ui: &mut Ui, url: &str, size: Vec2) {
+    remote_image_in(ui, url, size, "t3k_images");
+}
+
+/// A separate cache lets an account-bound surface drop just its own artwork
+/// (and disconnect any in-flight image senders) when the session ends.
+pub(super) fn clear_remote_images(ctx: &egui::Context, cache_name: &'static str) {
+    ctx.data_mut(|data| data.remove::<ImageCache>(egui::Id::new(cache_name)));
+}
+
+pub(super) fn remote_image_in(ui: &mut Ui, url: &str, size: Vec2, cache_name: &'static str) {
     let cache = ui.ctx().data_mut(|data| {
-        data.get_temp_mut_or_default::<ImageCache>(egui::Id::new("t3k_images"))
+        data.get_temp_mut_or_default::<ImageCache>(egui::Id::new(cache_name))
             .clone()
     });
     let mut inner = cache.0.lock().unwrap();

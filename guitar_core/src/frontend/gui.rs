@@ -412,6 +412,12 @@ impl AudioApp {
         self.devices.error = None;
     }
 
+    /// Opens a seeded Spotify scene for offscreen snapshots.
+    pub fn show_spotify_snapshot(&mut self, scene: &str) {
+        self.spotify_panel.seed_snapshot(scene, self.settings.tab_library_dir.as_deref());
+        self.page = Page::Spotify;
+    }
+
     /// Opens the Tabs page's transcription form, as the Spotify page does
     /// (for offscreen renders, where the file dialog can't open).
     pub fn show_transcription_form(&mut self, title: &str, artist: &str) {

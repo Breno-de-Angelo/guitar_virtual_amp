@@ -124,13 +124,16 @@ pub fn match_score(file_stem: &str, title: &str, artists: &[String]) -> f64 {
 
 fn score_words(file_words: &[String], title: &str, artists: &[String]) -> f64 {
     let title_words = words(&clean_title(title));
-    if title_words.is_empty() || file_words.is_empty() {
-        return 0.0;
-    }
-    if !title_words.iter().all(|w| file_words.contains(w)) {
-        return 0.0;
-    }
     let artist_words: Vec<String> = artists.iter().flat_map(|a| words(a)).collect();
+    prepared_score(file_words, &title_words, &artist_words)
+}
+
+// The query is the same for every file during a lookup. Normalize it once,
+// not twice per entry (stem + embedded tags) on every Now Playing change.
+fn prepared_score(file_words: &[String], title_words: &[String], artist_words: &[String]) -> f64 {
+    if file_words.is_empty() || title_words.is_empty() || !title_words.iter().all(|w| file_words.contains(w)) {
+        return 0.0;
+    }
     let artist_hits = artist_words
         .iter()
         .filter(|w| file_words.contains(w))
@@ -255,6 +258,11 @@ impl LibraryIndex {
         Self { entries }
     }
 
+    /// Files the player can pick for a manual song-to-tab link (no I/O).
+    pub fn paths(&self) -> impl Iterator<Item = &PathBuf> {
+        self.entries.iter().map(|(path, _, _)| path)
+    }
+
     pub fn len(&self) -> usize {
         self.entries.len()
     }
@@ -265,9 +273,11 @@ impl LibraryIndex {
 
     /// The best tab for the song, if one scores at least [`MIN_MATCH_SCORE`].
     pub fn best_match(&self, title: &str, artists: &[String]) -> Option<&PathBuf> {
+        let title = words(&clean_title(title));
+        let artists: Vec<_> = artists.iter().flat_map(|a| words(a)).collect();
         self.entries
             .iter()
-            .map(|(path, stem, info)| (path, score_words(stem, title, artists).max(score_words(info, title, artists))))
+            .map(|(path, stem, info)| (path, prepared_score(stem, &title, &artists).max(prepared_score(info, &title, &artists))))
             .filter(|(_, score)| *score >= MIN_MATCH_SCORE)
             .max_by(|a, b| a.1.total_cmp(&b.1).then_with(|| b.0.cmp(a.0)))
             .map(|(path, _)| path)
@@ -406,6 +416,31 @@ mod tests {
         symlink(dir.path().join("missing"), library.join("moved.gp5")).unwrap();
         symlink(dir.path(), library.join("not-a-file.gp5")).unwrap();
         assert_eq!(scan_library_checked(&library).unwrap(), [library.join("playable.gp5")]);
+    }
+
+    /// A reproducible, account-free latency check for the Now Playing lookup.
+    /// The timed region excludes file/index construction (as it does in the UI).
+    #[test]
+    #[ignore = "manual library lookup timing"]
+    fn spotify_library_lookup_latency() {
+        let files = (0..20_000)
+            .map(|i| PathBuf::from(format!("Band {:03} - Practice piece {i}.gp5", i % 100)))
+            .collect();
+        let index = LibraryIndex::new(files);
+        let mut ms = Vec::new();
+        for pass in 0..6 {
+            let start = std::time::Instant::now();
+            for j in 0..20 {
+                let i = 719 * j;
+                let expected = format!("Band {:03} - Practice piece {i}.gp5", i % 100);
+                let band = [format!("Band {:03}", i % 100)];
+                let path = std::hint::black_box(&index).best_match(&format!("Practice piece {i} - Remastered"), &band);
+                assert_eq!(path.and_then(|p| p.to_str()), Some(expected.as_str()));
+            }
+            if pass != 0 { ms.push(start.elapsed().as_secs_f64() * 1000.0); }
+        }
+        ms.sort_by(f64::total_cmp);
+        println!("20 exact matches in 20,000 files: {:.3} ms median, samples {ms:?}", ms[2]);
     }
 
     #[test]

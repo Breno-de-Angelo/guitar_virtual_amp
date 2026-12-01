@@ -384,6 +384,11 @@ fn write_settings_to(settings: &AppSettings, path: &Path) -> io::Result<()> {
     write_settings(path, settings, true)
 }
 
+/// A user-initiated save (e.g. remembering a local tab) can surface an I/O failure.
+pub(crate) fn try_save_settings(settings: &AppSettings) -> std::io::Result<()> {
+    save_settings_checked(settings)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
