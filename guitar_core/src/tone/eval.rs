@@ -17,8 +17,15 @@
 //! ```
 //! `GVA_TONE_LIMIT` items (default 8), `GVA_TONE_GENS` CMA-ES generations
 //! (default 30), `GVA_TONE_SECS` excerpt length (default 12),
+//! `GVA_TONE_SEED` sets the search seed (default 1; targets always use 7).
+//! `GVA_TONE_ROWS=<file>` writes full-precision scores per item and method as
+//! TSV (creates a new file; never overwrites an existing result).
 //! `GVA_TONE_ORACLE=0` skips the true-DI search, `GVA_TONE_OUT=<dir>` writes
-//! WAVs (target, estimate from notes, best preset) for listening,
+//! WAVs (target, estimate from notes, best preset) for listening.
+//! `GVA_TONE_DUMP=<dir>` writes native-level float WAVs for the nominal pluck
+//! to `<dir>/<item>_<group>/`: truth, seen, and the pre-cabinet proxy (pluck)
+//! and player (true DI). `match.json` records the fitted chain, level, EQ and
+//! `excerpt` as sample indices `[start, end)` at 48 kHz.
 //! `GVA_TONE_FLOOR` sets the search distance floor (dB), `GVA_TONE_PRIOR`
 //! the weight of the preset prior, `GVA_TONE_PLUCK=0`
 //! skips the pluck dry signal, `GVA_TONE_SAMPLES=<di.wav>:<notes.txt>,...`
@@ -29,26 +36,34 @@
 //! `GVA_TONE_ITEMS=105,125` keeps only those items, `GVA_TONE_VERBOSE=1`
 //! prints each estimate's settings, `GVA_TONE_CALIBRATE=1` adds the pluck dry signal with its colour
 //! calibrated on other EGDB recordings' DI (`tone::colour_from_di`,
-//! `GVA_TONE_CALIBRATION_ITEMS` of them, default 3),
+//! `GVA_TONE_CALIBRATION_ITEMS` of them, default 3), and compares that search
+//! with the factory preset + match selected using the **same calibrated** dry.
+//! `GVA_TONE_CALIBRATION_FILE=<json>` instead supplies one serialized
+//! `GuitarCalibration` measured on a separate take (never a scored DI); this
+//! enables the paired calibration columns without needing other manifest items.
+//! `GVA_TONE_GROUP=<name>` scores only that group (e.g. `sep-Marshall`);
+//! random targets are still generated in the same item order.
 //! `GVA_TONE_ABLATE=1` adds oracle variants of the pluck dry signal with
 //! the true DI's long-term colour, broadband level envelope, or both.
 
 use super::cmaes::Rng;
 use super::template::{PARAMS, Settings};
 use super::sampler::Sampler;
-use super::{Options, estimate, features, matching, pluck};
+use super::{DrySource, Options, estimate, features, fit as fit_tone, matching, pluck};
 use crate::backend::offline::{RENDER_RATE, render_at};
 use crate::shared::pedals::AmpVoicing;
 use std::collections::BTreeMap;
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
-fn load_48k(path: &Path) -> Vec<f32> {
+pub(super) fn load_48k(path: &Path) -> Vec<f32> {
     let a =
         crate::backend::audio_file::decode_file(path).unwrap_or_else(|e| panic!("{path:?}: {e}"));
     crate::transcribe::resample::resample(&a.samples, a.sample_rate, RENDER_RATE)
 }
 
-fn load_notes(path: &Path) -> Vec<pluck::Note> {
+pub(super) fn load_notes(path: &Path) -> Vec<pluck::Note> {
     super::sampler::read_notes(&std::fs::read_to_string(path).unwrap_or_default())
 }
 
@@ -586,6 +601,65 @@ struct Case {
     truth: Vec<f32>,
 }
 
+/// Dump the exact excerpt used for fitting. Unlike `Candidate::render`, these
+/// two renders stop before the matching IR; unlike listening WAVs, none of
+/// the four signals is peak-normalized on export.
+fn dump_pluck(
+    dir: &Path,
+    case: &Case,
+    pluck: &[f32],
+    di: &[f32],
+    best: &super::Candidate,
+    (s, e): (usize, usize),
+) {
+    std::fs::create_dir_all(dir).unwrap_or_else(|err| panic!("{dir:?}: {err}"));
+    let write = |name: &str, samples: &[f32]| {
+        let path = dir.join(name);
+        matching::write_ir(&path, samples, RENDER_RATE).unwrap_or_else(|err| panic!("{path:?}: {err}"));
+    };
+    let pre_cab = |input: &[f32]| render_at(best.pedals.clone(), &input[s..e], best.level);
+    write("truth.wav", &case.truth[s..e]);
+    write("seen.wav", &case.seen[s..e]);
+    write("proxy.wav", &pre_cab(pluck));
+    write("player.wav", &pre_cab(di));
+    let meta = serde_json::json!({
+        "eq_db": best.eq_db,
+        "eq_hz": best.eq_hz,
+        "pedals": best.pedals,
+        "level": best.level,
+        "excerpt": [s, e],
+    });
+    let path = dir.join("match.json");
+    std::fs::write(&path, serde_json::to_vec_pretty(&meta).unwrap())
+        .unwrap_or_else(|err| panic!("{path:?}: {err}"));
+}
+
+const PRESET_MATCH: &str = "preset + match";
+const SEARCH_PLUCK: &str = "search, pluck";
+const CALIBRATED_PRESET: &str = "preset + match, calibrated";
+const CALIBRATED_SEARCH: &str = "search, pluck calibrated";
+
+/// Count strict paired wins on original distances, not the rounded table values.
+fn paired_wins(methods: &[&str], rows: &[Vec<f32>], search: &str, comparator: &str) -> Option<usize> {
+    let search = methods.iter().position(|&m| m == search)?;
+    let comparator = methods.iter().position(|&m| m == comparator)?;
+    Some(rows.iter().filter(|r| r[search] < r[comparator]).count())
+}
+
+/// Load the app's calibration object, not an arbitrary EQ. Reject an empty,
+/// malformed, or unordered curve rather than silently running a flat control.
+fn read_calibration(path: &Path) -> Result<super::GuitarColour, String> {
+    let data = std::fs::read(path).map_err(|e| e.to_string())?;
+    let cal: super::GuitarCalibration = serde_json::from_slice(&data).map_err(|e| e.to_string())?;
+    let c = cal.colour;
+    if c.db.is_empty() || c.hz.len() != c.db.len() || c.db.iter().any(|d| !d.is_finite())
+        || c.hz.iter().any(|f| !f.is_finite() || *f <= 0.0) || c.hz.windows(2).any(|p| p[0] >= p[1])
+    {
+        return Err("expected matching nonempty dB and increasing positive Hz arrays".into());
+    }
+    Ok(c)
+}
+
 #[test]
 #[ignore]
 fn eval_tone() {
@@ -601,13 +675,17 @@ fn eval_tone() {
     if let Some(d) = &out_dir {
         std::fs::create_dir_all(d).unwrap();
     }
+    let dump_dir = std::env::var_os("GVA_TONE_DUMP").filter(|d| !d.is_empty()).map(PathBuf::from);
     let sampler = sampler_from_env();
+    let defaults = Options::default();
     let opts = Options {
         max_secs: env("GVA_TONE_SECS", 12.0),
         generations: env("GVA_TONE_GENS", 30.0) as usize,
+        seed: std::env::var("GVA_TONE_SEED")
+            .map_or(defaults.seed, |v| v.parse().expect("GVA_TONE_SEED must be a u64")),
         floor_db: env("GVA_TONE_FLOOR", features::FLOOR_DB as f64) as f32,
-        prior_weight: env("GVA_TONE_PRIOR", Options::default().prior_weight as f64) as f32,
-        ..Options::default()
+        prior_weight: env("GVA_TONE_PRIOR", defaults.prior_weight as f64) as f32,
+        ..defaults
     };
 
     // notes file -> kind (DI, Marshall, ..., sep-Marshall) -> audio.
@@ -647,10 +725,11 @@ fn eval_tone() {
         items.retain(|(p, _)| only.iter().any(|o| Path::new(p).file_stem().is_some_and(|s| s == *o)));
     }
     let verbose = std::env::var("GVA_TONE_VERBOSE").is_ok_and(|v| v == "1");
+    let only_group = std::env::var("GVA_TONE_GROUP").ok();
 
-    let mut methods = vec!["dry DI", "best preset", "preset + match"];
+    let mut methods = vec!["dry DI", "best preset", PRESET_MATCH];
     if with_pluck {
-        methods.push("search, pluck");
+        methods.push(SEARCH_PLUCK);
     }
     if sampler.is_some() {
         methods.push("search, sampler");
@@ -663,15 +742,28 @@ fn eval_tone() {
     }
     // The stand-in's colour calibrated on another recording of the same
     // guitar, as a player would record a short DI of their own guitar.
-    let calibrate = with_pluck && std::env::var("GVA_TONE_CALIBRATE").is_ok_and(|v| v == "1");
+    let file_colour = std::env::var_os("GVA_TONE_CALIBRATION_FILE").map(|p| {
+        let path = PathBuf::from(p);
+        read_calibration(&path).unwrap_or_else(|err| panic!("calibration {path:?}: {err}"))
+    });
+    assert!(with_pluck || file_colour.is_none(), "a calibration file requires the pluck stand-in");
+    let calibrate = with_pluck && (file_colour.is_some()
+        || std::env::var("GVA_TONE_CALIBRATE").is_ok_and(|v| v == "1"));
     if calibrate {
-        methods.push("search, pluck calibrated");
+        methods.extend([CALIBRATED_PRESET, CALIBRATED_SEARCH]);
     }
     if oracle {
         methods.push("search, true DI");
     }
 
+    let mut rows_out = std::env::var_os("GVA_TONE_ROWS").map(|path| {
+        let path = PathBuf::from(path);
+        let mut file = std::fs::File::create_new(&path).unwrap_or_else(|e| panic!("{path:?}: {e}"));
+        writeln!(file, "item\tgroup\t{}", methods.join("\t")).unwrap();
+        file
+    });
     let mut scores: BTreeMap<String, Vec<Vec<f32>>> = BTreeMap::new();
+    let mut pluck_elapsed: BTreeMap<String, Duration> = BTreeMap::new();
     let mut param_err: BTreeMap<&str, Vec<f64>> = BTreeMap::new();
     // (dry signal, target has a delay) -> (right, total): delay time within
     // 5% when there is one, no delay found when there isn't.
@@ -696,21 +788,23 @@ fn eval_tone() {
             drys.push(("pluck+both", with_envelope_of(&coloured, &di)));
         }
         if calibrate {
-            // The next GVA_TONE_CALIBRATION_ITEMS (default 3) items in
-            // manifest order that are not benchmark items.
-            let count = env("GVA_TONE_CALIBRATION_ITEMS", 3.0) as usize;
-            let at = all_items.iter().position(|(p, _)| p == notes_path).unwrap_or(0);
-            let colours: Vec<_> = (1..all_items.len())
-                .map(|k| &all_items[(at + k) % all_items.len()])
-                .filter(|(p, _)| !items.iter().any(|(q, _)| q == p))
-                .take(count)
-                .map(|(cal_notes, cal_group)| {
-                    let cal_di = load_48k(&cal_group["DI"]);
-                    let cal_dry = pluck::render(&load_notes(Path::new(cal_notes)), cal_di.len(), RENDER_RATE);
-                    super::colour_from_di(&cal_di, &cal_dry)
-                })
-                .collect();
-            let colour = super::mean_colour(&colours);
+            let colour = file_colour.clone().unwrap_or_else(|| {
+                // Use only *other* recordings if a separate app calibration wasn't supplied.
+                let count = env("GVA_TONE_CALIBRATION_ITEMS", 3.0) as usize;
+                let at = all_items.iter().position(|(p, _)| p == notes_path).unwrap();
+                let colours: Vec<_> = (1..all_items.len())
+                    .map(|k| &all_items[(at + k) % all_items.len()])
+                    .filter(|(p, _)| !items.iter().any(|(q, _)| q == p))
+                    .take(count)
+                    .map(|(cal_notes, cal_group)| {
+                        let cal_di = load_48k(&cal_group["DI"]);
+                        let cal_dry = pluck::render(&load_notes(Path::new(cal_notes)), cal_di.len(), RENDER_RATE);
+                        super::colour_from_di(&cal_di, &cal_dry)
+                    })
+                    .collect();
+                assert!(!colours.is_empty(), "no disjoint calibration recordings; supply GVA_TONE_CALIBRATION_FILE or a larger manifest");
+                super::mean_colour(&colours)
+            });
             drys.push(("pluck calibrated", super::apply_colour(&drys[0].1, &colour)));
         }
 
@@ -733,7 +827,10 @@ fn eval_tone() {
         }
 
         for case in &cases {
-            let t0 = std::time::Instant::now();
+            if only_group.as_ref().is_some_and(|g| g != &case.group) {
+                continue;
+            }
+            let t0 = Instant::now();
             let mut row = Vec::new();
             let mut first: Option<super::Estimate> = None;
             let score = |est: &super::Estimate| {
@@ -744,7 +841,16 @@ fn eval_tone() {
                 )
             };
             for (name, dry) in &drys {
-                let est = estimate(&case.seen, dry, &opts);
+                let start = Instant::now();
+                let est = fit_tone(&case.seen, dry, &opts, DrySource::StandIn);
+                let elapsed = start.elapsed();
+                if *name == "pluck" {
+                    *pluck_elapsed.entry(case.group.clone()).or_default() += elapsed;
+                    if let Some(dir) = &dump_dir {
+                        let dir = dir.join(format!("{item}_{}", case.group));
+                        dump_pluck(&dir, case, dry, &di, &est.best, est.excerpt);
+                    }
+                }
                 if first.is_none() {
                     let (s, e) = est.excerpt;
                     let goal = &case.truth[s..e];
@@ -756,6 +862,12 @@ fn eval_tone() {
                         RENDER_RATE,
                     ));
                     row.push(features::plain_distance(goal, &est.preset.render(dry), RENDER_RATE));
+                }
+                if *name == "pluck calibrated" {
+                    // Use the factory candidate *from this fit*: calibration can
+                    // change the nearest preset as well as its cabinet response.
+                    let (s, e) = est.excerpt;
+                    row.push(features::plain_distance(&case.truth[s..e], &est.preset.render(&di[s..e]), RENDER_RATE));
                 }
                 row.push(score(&est).0);
                 if verbose {
@@ -803,6 +915,14 @@ fn eval_tone() {
                 first.as_ref().map_or("-".into(), |e| e.preset.label.clone()),
                 t0.elapsed().as_secs_f64()
             );
+            if let Some(file) = &mut rows_out {
+                assert_eq!(row.len(), methods.len(), "method columns must match the header");
+                write!(file, "{item}\t{}", case.group).unwrap();
+                for value in &row {
+                    write!(file, "\t{value}").unwrap(); // round-trips the original f32
+                }
+                writeln!(file).unwrap();
+            }
             scores.entry(case.group.clone()).or_default().push(row);
         }
     }
@@ -817,6 +937,19 @@ fn eval_tone() {
             .collect();
         eprintln!("| {group} (n={}) | {} |", rows.len(), means.join(" | "));
     }
+    for (group, rows) in &scores {
+        if let Some(wins) = paired_wins(&methods, rows, SEARCH_PLUCK, PRESET_MATCH) {
+            let n = rows.len();
+            let mean_secs = pluck_elapsed[group].as_secs_f64() / n as f64;
+            eprintln!("{group}: {SEARCH_PLUCK} strictly beats {PRESET_MATCH} {wins}/{n}; mean pluck estimate wall time {mean_secs:.3} s");
+        }
+        if let Some(wins) = paired_wins(&methods, rows, CALIBRATED_SEARCH, CALIBRATED_PRESET) {
+            eprintln!("{group}: {CALIBRATED_SEARCH} strictly beats {CALIBRATED_PRESET} {wins}/{}", rows.len());
+        }
+    }
+    if let Some(group) = only_group {
+        assert!(scores.contains_key(&group), "no cases matched GVA_TONE_GROUP={group}");
+    }
     for ((name, has), (ok, n)) in &delay_hits {
         let what = if *has { "delay time within 5%" } else { "no delay found where none" };
         eprintln!("{name}: {what} {ok}/{n}");
@@ -827,4 +960,89 @@ fn eval_tone() {
             errs.iter().sum::<f64>() / errs.len() as f64
         );
     }
+}
+
+#[test]
+fn pluck_wins_count_only_paired_strict_improvements() {
+    let methods = ["search, sampler", PRESET_MATCH, SEARCH_PLUCK, "best preset"];
+    let rows = vec![
+        vec![0.0, 4.003, 4.002, 9.0], // win even though both print as 4.00
+        vec![0.0, 3.0, 3.0, 9.0],     // tie
+        vec![0.0, 1.0, 2.0, 9.0],
+        vec![0.0, 4.0, 4.25, 9.0],
+    ];
+    assert_eq!(paired_wins(&methods, &rows, SEARCH_PLUCK, PRESET_MATCH), Some(1));
+    let alternatives = ["search, sampler", PRESET_MATCH, CALIBRATED_SEARCH, CALIBRATED_PRESET];
+    assert_eq!(paired_wins(&alternatives, &rows, SEARCH_PLUCK, PRESET_MATCH), None);
+    // Picking the uncalibrated comparator here would count none of these
+    // cases. Only the first beats the *equally calibrated* preset.
+    let calibrated = vec![vec![0.0, 1.0, 2.0, 3.0], vec![0.0, 1.0, 2.0, 1.0]];
+    assert_eq!(paired_wins(&alternatives, &calibrated, CALIBRATED_SEARCH, PRESET_MATCH), Some(0));
+    assert_eq!(paired_wins(&alternatives, &calibrated, CALIBRATED_SEARCH, CALIBRATED_PRESET), Some(1));
+}
+
+#[test]
+fn calibration_file_requires_a_usable_app_colour() {
+    let dir = std::env::temp_dir().join(format!("gva_tone_calibration_file_{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("take.json");
+    let colour = super::GuitarColour { hz: vec![300.0, 800.0], db: vec![-2.0, 2.0] };
+    let take = super::GuitarCalibration { colour: colour.clone(), seconds: 60.0, notes: 90, level: Some(0.1) };
+    std::fs::write(&path, serde_json::to_vec(&take).unwrap()).unwrap();
+    assert_eq!(read_calibration(&path).unwrap(), colour);
+    for invalid in ["{}", r#"{"colour":{"db":[1,2],"hz":[400]}}"#,
+        r#"{"colour":{"db":[1,2],"hz":[400,300]}}"#, r#"{"colour":{"db":[0],"hz":[0]}}"#] {
+        std::fs::write(&path, invalid).unwrap();
+        assert!(read_calibration(&path).is_err(), "accepted {invalid}");
+    }
+    std::fs::remove_file(path).unwrap();
+    std::fs::remove_dir(dir).unwrap();
+}
+
+#[test]
+fn dump_keeps_native_excerpt_levels_and_both_renders_before_the_match() {
+    use crate::shared::pedals::{CompressorParams, PedalDescription};
+    use serde_json::json;
+
+    let case = Case {
+        group: "sep-Marshall".into(),
+        truth: vec![0.0, 1.25, -0.0312345, 0.0],
+        seen: vec![0.0, -0.012345, 0.125, 0.0],
+    };
+    let pluck = [4.0, 0.25, 0.0, 4.0];
+    let di = [4.0, 0.0, -0.5, 4.0];
+    let (s, e) = (1, 3);
+    let best = super::Candidate {
+        label: "search".into(),
+        pedals: vec![PedalDescription::Compressor(CompressorParams {
+            ratio: 1.0, makeup_gain: 2.0, ..Default::default()
+        }).into()],
+        level: 0.125,
+        distance: 0.0,
+        eq_db: vec![-12.0, -6.0],
+        eq_hz: vec![200.0, 2000.0],
+    };
+    let root = std::env::temp_dir().join(format!("gva_tone_pluck_dump_{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let dir = root.join("item_sep-Marshall");
+    dump_pluck(&dir, &case, &pluck, &di, &best, (s, e));
+
+    let samples = |name: &str| {
+        let mut r = hound::WavReader::open(dir.join(name)).unwrap();
+        let spec = r.spec();
+        assert_eq!((spec.channels, spec.sample_rate, spec.bits_per_sample), (1, RENDER_RATE, 32));
+        assert_eq!(spec.sample_format, hound::SampleFormat::Float);
+        r.samples::<f32>().collect::<Result<Vec<_>, _>>().unwrap()
+    };
+    assert_eq!(samples("truth.wav"), &case.truth[s..e]);
+    assert_eq!(samples("seen.wav"), &case.seen[s..e]);
+    assert_eq!(samples("proxy.wav"), render_at(best.pedals.clone(), &pluck[s..e], best.level));
+    assert_eq!(samples("player.wav"), render_at(best.pedals.clone(), &di[s..e], best.level));
+    let meta: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join("match.json")).unwrap()).unwrap();
+    assert_eq!(meta["excerpt"], json!([s, e]));
+    assert_eq!(meta["level"], json!(best.level));
+    assert_eq!(meta["pedals"], json!(best.pedals));
+    assert_eq!(meta["eq_hz"], json!(best.eq_hz));
+    assert_eq!(meta["eq_db"], json!(best.eq_db));
+    std::fs::remove_dir_all(root).unwrap();
 }

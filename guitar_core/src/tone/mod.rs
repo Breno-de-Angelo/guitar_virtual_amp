@@ -13,12 +13,16 @@
 //!    amp voicing, rendering through `backend::offline::render_at`
 //!    and scoring with a distance that forgives a smooth EQ
 //!    ([`features`]);
-//! 4. that EQ turned into a minimum-phase impulse response for the Cabinet
-//!    pedal ([`matching`]), placed last in the chain.
+//! 4. for a stand-in, check whether a reverb of the fitted strength could
+//!    decay into the recording's quiet bands ([`ambience`]); lower its mix or
+//!    omit it if not. Fit a minimum-phase cabinet to the surviving pedals'
+//!    mean band amplitudes; leave the exact-DI fit and the independent
+//!    preset + match comparator on their original mean-dB match.
 //!
 //! Blocking and CPU-heavy: call it from a worker thread. The transcription
 //! pipeline's tone stage runs it; `eval_tone` (ignored test) measures it.
 
+mod ambience;
 pub mod analysis;
 pub mod cmaes;
 pub mod features;
@@ -29,6 +33,12 @@ pub mod template;
 
 #[cfg(test)]
 mod eval;
+#[cfg(test)]
+mod eval_cabinet;
+#[cfg(test)]
+mod eval_pair;
+#[cfg(test)]
+mod structure;
 
 #[cfg(test)]
 mod tests {
@@ -50,6 +60,36 @@ mod tests {
         assert!((20.0 * (level / expected).log10()).abs() < 0.5, "{level} vs {expected}");
         // -44 dBFS playing needs about +24 dB to reach -20 dBFS.
         assert!((gain_to_reference_db(10f32.powf(-44.0 / 20.0)) - 24.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn stand_in_refines_only_the_search_and_keeps_the_returned_chain_in_sync() {
+        // Short broadband bursts separated by genuine silence. Zero CMA generations
+        // holds all three voicings to their nonzero neutral reverb setting.
+        let mut rng = cmaes::Rng::new(13);
+        let mut x = vec![0.0; RENDER_RATE as usize * 2];
+        for start in [3000, 20000, 34000, 58000, 81000] {
+            for sample in &mut x[start..start + 1800] {
+                *sample = 0.1 * rng.normal() as f32;
+            }
+        }
+        let opts = Options { max_secs: 2.0, generations: 0, threads: 1, ..Options::default() };
+        let exact = estimate(&x, &x, &opts);
+        let proxy = fit(&x, &x, &opts, DrySource::StandIn);
+        assert_eq!(proxy.preset.pedals, exact.preset.pedals);
+        assert_eq!(proxy.preset.eq_db, exact.preset.eq_db);
+        assert_eq!(proxy.excerpt, exact.excerpt);
+        assert_eq!(proxy.best.pedals, proxy.settings.pedals());
+        assert!(exact.best.pedals.iter().any(|p| matches!(p.description, PedalDescription::Reverb(_))));
+        let mut without_room = exact.best.pedals.clone();
+        without_room.retain(|p| !matches!(p.description, PedalDescription::Reverb(_)));
+        assert_eq!(proxy.best.pedals, without_room);
+        let target = Target::new(&x, RENDER_RATE);
+        let paired_render = render_at(exact.best.pedals, &x, exact.best.level);
+        assert_eq!(exact.best.eq_db, target.compare(&paired_render).eq_db);
+        let render = render_at(proxy.best.pedals, &x, proxy.best.level);
+        assert_eq!(proxy.best.eq_db, target.final_match_eq(&render).0);
+        assert_eq!(proxy.best.distance, target.compare(&render).distance);
     }
 
     #[test]
@@ -284,9 +324,21 @@ fn compare(target: &Target, pedals: Vec<PedalInstance>, dry: &[f32], level: f32)
     target.compare(&render_at(pedals, dry, level))
 }
 
-/// Finds the settings that make `dry` (48 kHz mono, aligned with the
-/// target) sound like `target` (48 kHz mono).
+/// Fits a paired recording: `dry` is the actual signal sent into the unknown
+/// chain (48 kHz mono, aligned with `target`). With transcribed notes instead,
+/// use [`estimate_from_notes`] or [`estimate_from_transcription`]: a synthesized
+/// input is informative about the notes, but not about their exact decay.
 pub fn estimate(target: &[f32], dry: &[f32], opts: &Options) -> Estimate {
+    fit(target, dry, opts, DrySource::Recording)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DrySource {
+    Recording,
+    StandIn,
+}
+
+fn fit(target: &[f32], dry: &[f32], opts: &Options, source: DrySource) -> Estimate {
     let len = target.len().min(dry.len());
     let (start, end) = loudest_window(&target[..len], opts.max_secs, RENDER_RATE);
     let (target, dry) = (&target[start..end], &dry[start..end]);
@@ -349,15 +401,35 @@ pub fn estimate(target: &[f32], dry: &[f32], opts: &Options) -> Estimate {
             best = Some((Settings::new(found.x, voicing).with_delay(delay_ms), found.value));
         }
     }
-    let (settings, _) = best.expect("three voicings searched");
-    let c = compare(&goal, settings.pedals(), dry, settings.level());
+    let (mut settings, _) = best.expect("three voicings searched");
+    if source == DrySource::StandIn
+        && let Some(room) = settings.pedals().iter().find_map(|p| match p.description {
+            PedalDescription::Reverb(r) => Some(r),
+            _ => None,
+        })
+    {
+        let mix = ambience::supported_mix(&goal, &room);
+        if mix < room.mix {
+            settings.x[template::REVERB_MIX] = template::PARAMS[template::REVERB_MIX].unit(mix);
+        }
+    }
+    let pedals = settings.pedals();
+    let render = render_at(pedals.clone(), dry, settings.level());
+    let comparison = goal.compare(&render);
+    // A mean in dB is useful for comparing aligned frames during search, but
+    // overweights quiet harmonics and string tails when exported to another DI.
+    // Keep the exact-DI fit and factory preset + match comparator unchanged.
+    let (eq_db, eq_hz) = match source {
+        DrySource::StandIn => goal.final_match_eq(&render),
+        DrySource::Recording => (comparison.eq_db, comparison.eq_hz),
+    };
     let best = Candidate {
         label: "search".to_string(),
-        pedals: settings.pedals(),
+        pedals,
         level: settings.level(),
-        distance: c.distance,
-        eq_db: c.eq_db,
-        eq_hz: c.eq_hz,
+        distance: comparison.distance,
+        eq_db,
+        eq_hz,
     };
     Estimate {
         best,
@@ -397,7 +469,7 @@ pub fn estimate_from_transcription(
     if let Some(colour) = guitar {
         dry = apply_colour(&dry, colour);
     }
-    estimate(audio, &dry, opts)
+    fit(audio, &dry, opts, DrySource::StandIn)
 }
 
 /// Saves an estimate as two user presets for this song and track, since
@@ -422,7 +494,7 @@ pub fn save_presets(est: &Estimate, title: &str, artist: &str, track: &str) -> R
     ] {
         let stem = sanitize_file_stem(&format!("{base}{suffix}"));
         let ir_path = ir_dir.join(format!("{stem}.wav"));
-        matching::write_ir(&ir_path, &candidate.ir(), RENDER_RATE)?;
+        matching::write_cabinet_match(&ir_path, candidate.ir(), RENDER_RATE)?;
         let preset = Preset {
             name: format!("{title} - {track} ({label})"),
             author: Some("estimativa automática".into()),
@@ -592,5 +664,5 @@ pub fn apply_colour(x: &[f32], colour: &GuitarColour) -> Vec<f32> {
 /// (seconds from the start of `target`).
 pub fn estimate_from_notes(target: &[f32], notes: &[pluck::Note], opts: &Options) -> Estimate {
     let dry = pluck::render(notes, target.len(), RENDER_RATE);
-    estimate(target, &dry, opts)
+    fit(target, &dry, opts, DrySource::StandIn)
 }
