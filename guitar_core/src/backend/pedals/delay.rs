@@ -1,6 +1,9 @@
 use crate::{
     backend::{pedals::pedal::Pedal, ring_buffer::RingBuffer},
-    shared::{config::GLOBAL_CONFIG, pedals::DelayParams},
+    shared::{
+        config::GLOBAL_CONFIG,
+        pedals::{DelayParams, PedalDescription},
+    },
 };
 
 pub struct Delay {
@@ -11,24 +14,44 @@ pub struct Delay {
 }
 
 impl Delay {
-    pub fn new(mut params: DelayParams) -> Self {
-        // Imported presets may not have gone through the pedalboard knobs.
+    /// Imported presets may not have gone through the pedalboard knobs.
+    fn bounded(mut params: DelayParams) -> DelayParams {
         params.taps = params.taps.clamp(1, 8);
-        let delay_samples = ((params.delay_ms.clamp(1.0, 2000.0) / 1000.0) * GLOBAL_CONFIG.sample_rate)
-            .round()
-            .max(1.0) as usize;
+        params.delay_ms = if params.delay_ms.is_finite() { params.delay_ms.clamp(1.0, 2000.0) } else { 2000.0 };
+        params
+    }
 
+    fn samples_for(delay_ms: f32) -> usize {
+        ((delay_ms / 1000.0) * GLOBAL_CONFIG.sample_rate)
+            .round()
+            .max(1.0) as usize
+    }
+
+    pub fn new(params: DelayParams) -> Self {
+        let params = Self::bounded(params);
         Self {
-            // A 30 BPM quarter alone takes 96,000 frames; retain every selected tap.
-            buffer: RingBuffer::new(delay_samples * params.taps),
+            // The Time and Taps knobs can move during a sustained note. Reserve their
+            // full horizon once; even the eighth tap of a 30 BPM quarter must be audible.
+            buffer: RingBuffer::new(Self::samples_for(2000.0) * 8),
+            delay_samples: Self::samples_for(params.delay_ms),
             params,
-            delay_samples,
             last_feedback: 0.0,
         }
     }
 }
 
 impl Pedal for Delay {
+    fn update_in_place(&mut self, description: &PedalDescription) -> bool {
+        let PedalDescription::Delay(params) = description else {
+            return false;
+        };
+        // Move the read taps, not the recorded audio or the feedback filter.
+        let params = Self::bounded(*params);
+        self.delay_samples = Self::samples_for(params.delay_ms);
+        self.params = params;
+        true
+    }
+
     fn apply_effect(&mut self, input: i16) -> i16 {
         let input_f = input as f32;
 
@@ -83,5 +106,55 @@ mod tests {
             let delay = Delay::new(DelayParams { delay_ms: f32::MAX, taps, ..Default::default() });
             assert_eq!((delay.delay_samples, delay.params.taps), (96_000, expected));
         }
+    }
+
+    #[test]
+    fn midi_slowest_clock_and_maximum_taps_are_audible() {
+        let mut delay = Delay::new(DelayParams { delay_ms: 2000.0, taps: 8, gain: 1.0, mix: 1.0, feedback: 0.0, damping: 0.0 });
+        let quarter = Delay::samples_for(2000.0);
+        assert_eq!(delay.apply_effect(16_000), 0);
+        let mut echoes = Vec::new();
+        for sample in 1..=8 * quarter {
+            let out = delay.apply_effect(0);
+            if out != 0 { echoes.push((sample, out)); }
+        }
+        assert_eq!(echoes, (1..=8).map(|tap| (tap * quarter, 2000)).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn retiming_a_pending_echo_keeps_the_audio_and_feedback_history() {
+        let params = DelayParams {
+            delay_ms: 10.0,
+            taps: 1,
+            gain: 1.0,
+            mix: 1.0,
+            feedback: 0.5,
+            damping: 0.5,
+        };
+        let mut delay = Delay::new(params);
+        assert_eq!(delay.apply_effect(12_000), 0);
+        let retimed = DelayParams {
+            delay_ms: 5.0,
+            gain: 0.5,
+            ..params
+        };
+        let span = (0.005 * GLOBAL_CONFIG.sample_rate).round() as usize;
+        for _ in 1..span {
+            assert_eq!(delay.apply_effect(0), 0);
+        }
+        assert!(delay.update_in_place(&PedalDescription::Delay(retimed)));
+        assert_eq!(delay.apply_effect(0), 6000);
+        // Stop feeding new echoes back, but let the damping filter ring out.
+        let tail = DelayParams {
+            feedback: 0.0,
+            gain: 1.0,
+            ..retimed
+        };
+        assert!(delay.update_in_place(&PedalDescription::Delay(tail)));
+        for _ in 1..span {
+            assert_eq!(delay.apply_effect(0), 0);
+        }
+        assert_eq!(delay.apply_effect(0), 1500);
+        assert_eq!(delay.apply_effect(0), 750);
     }
 }

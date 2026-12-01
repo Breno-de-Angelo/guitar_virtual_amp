@@ -87,6 +87,11 @@ impl Biquad {
         Self::new(b0, b1, b2, a0, a1, a2)
     }
 
+    /// Change the coefficients of a live EQ without injecting a zero-history transient.
+    pub(crate) fn retune(&mut self, next: Self) {
+        *self = Self { x1: self.x1, x2: self.x2, y1: self.y1, y2: self.y2, ..next };
+    }
+
     pub fn process(&mut self, x0: f32) -> f32 {
         let y0 = self.b0 * x0 + self.b1 * self.x1 + self.b2 * self.x2
             - self.a1 * self.y1

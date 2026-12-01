@@ -1,139 +1,453 @@
-//! MIDI footswitch / controller bindings: which incoming message does what.
-//! The connection itself is `backend::midi` (desktop only); this module is
-//! the persisted data and the message parsing, shared by every platform.
+//! Controller profiles and native-unit mappings. Only these settings are saved; bank latches,
+//! clock timestamps, pressed switches and expression ramps belong to one live connection.
+
+pub mod knob;
+pub mod router;
+pub mod wire;
+
+use std::collections::{BTreeMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
 use crate::shared::i18n::tr;
 use crate::trf;
+use knob::PedalKnob;
 
-/// The part of a MIDI message a binding listens for. Channels are 0-15.
+/// Wire numbers are zero-based; only the displayed channel and setlist slot are one-based.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum MidiTrigger {
     ControlChange { channel: u8, controller: u8 },
     Note { channel: u8, note: u8 },
-    /// Any program change on the channel; the program number is the value.
     ProgramChange { channel: u8 },
 }
 
 impl MidiTrigger {
-    pub fn label(&self) -> String {
+    pub fn label(self) -> String {
         match self {
-            MidiTrigger::ControlChange { channel, controller } => trf!("CC {controller} (ch {})", "CC {controller} (canal {})", channel + 1),
-            MidiTrigger::Note { channel, note } => trf!("Note {note} (ch {})", "Nota {note} (canal {})", channel + 1),
-            MidiTrigger::ProgramChange { channel } => trf!("Program change (ch {})", "Program change (canal {})", channel + 1),
+            Self::ControlChange { channel, controller } => trf!(
+                "CC {controller} (ch {})",
+                "CC {controller} (canal {})",
+                u16::from(channel) + 1
+            ),
+            Self::Note { channel, note } => {
+                trf!("Note {note} (ch {})", "Nota {note} (canal {})", u16::from(channel) + 1)
+            }
+            Self::ProgramChange { channel } => trf!(
+                "Program change (ch {})",
+                "Program change (canal {})",
+                u16::from(channel) + 1
+            ),
+        }
+    }
+
+    pub fn valid(self) -> bool {
+        match self {
+            Self::ControlChange { channel, controller } => channel < 16 && controller < 128,
+            Self::Note { channel, note } => channel < 16 && note < 128,
+            Self::ProgramChange { channel } => channel < 16,
         }
     }
 }
 
-/// What a binding does.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum MidiAction {
-    /// Bypass on/off for the pedal at this position in the chain.
     TogglePedal(usize),
     NextPreset,
     PreviousPreset,
-    /// Program change N loads setlist entry N.
     SetlistSlot,
     ToggleMute,
     TapTempo,
     ToggleMetronome,
-    /// Continuous: the CC value (0-127) sets the master volume.
     OutputVolume,
-    /// Record / play / overdub cycle of the first Looper pedal.
     LooperCycle,
+    InputGain,
+    Tempo,
+    PedalKnob { slot: usize, knob: PedalKnob },
 }
 
 impl MidiAction {
-    pub fn label(&self) -> String {
+    pub const GLOBAL: [Self; 10] = [
+        Self::NextPreset,
+        Self::PreviousPreset,
+        Self::SetlistSlot,
+        Self::ToggleMute,
+        Self::TapTempo,
+        Self::ToggleMetronome,
+        Self::OutputVolume,
+        Self::InputGain,
+        Self::Tempo,
+        Self::LooperCycle,
+    ];
+
+    pub fn label(self) -> String {
         match self {
-            MidiAction::TogglePedal(i) => trf!("Toggle pedal #{}", "Ligar/desligar pedal #{}", i + 1),
-            MidiAction::NextPreset => tr("Next preset", "Próximo preset").into(),
-            MidiAction::PreviousPreset => tr("Previous preset", "Preset anterior").into(),
-            MidiAction::SetlistSlot => tr("Load setlist slot (program number)", "Carregar item da setlist (nº do programa)").into(),
-            MidiAction::ToggleMute => tr("Mute / unmute", "Silenciar / reativar").into(),
-            MidiAction::TapTempo => tr("Tap tempo", "Marcar o tempo (tap)").into(),
-            MidiAction::ToggleMetronome => tr("Start / stop metronome", "Iniciar / parar metrônomo").into(),
-            MidiAction::OutputVolume => tr("Master volume (expression pedal)", "Volume geral (pedal de expressão)").into(),
-            MidiAction::LooperCycle => tr("Looper: record / play / overdub", "Looper: gravar / tocar / sobrepor").into(),
+            Self::TogglePedal(i) => trf!("Pedal #{} on/off", "Pedal #{} ligado/desligado", i.saturating_add(1)),
+            Self::NextPreset => tr("Next preset", "Próximo preset").into(),
+            Self::PreviousPreset => tr("Previous preset", "Preset anterior").into(),
+            Self::SetlistSlot => tr(
+                "Setlist slot by program number",
+                "Item da setlist por número do programa",
+            )
+            .into(),
+            Self::ToggleMute => tr("Mute / unmute", "Silenciar / reativar").into(),
+            Self::TapTempo => tr("Tap tempo", "Marcar o tempo (tap)").into(),
+            Self::ToggleMetronome => tr("Start / stop metronome", "Iniciar / parar metrônomo").into(),
+            Self::OutputVolume => tr("Master volume (dB)", "Volume geral (dB)").into(),
+            Self::InputGain => tr("Input gain (dB)", "Ganho de entrada (dB)").into(),
+            Self::Tempo => tr("Tempo (BPM)", "Andamento (BPM)").into(),
+            Self::LooperCycle => tr("Looper: record / play / overdub", "Looper: gravar / tocar / sobrepor").into(),
+            Self::PedalKnob { slot, knob } => {
+                format!("#{} {} · {}", slot.saturating_add(1), knob.pedal_name(), knob.label())
+            }
         }
     }
 
-    /// Continuous actions use every value; the others fire on a "press".
-    pub fn is_continuous(&self) -> bool {
-        matches!(self, MidiAction::OutputVolume | MidiAction::SetlistSlot)
+    pub fn range(self) -> Option<(f32, f32)> {
+        match self {
+            Self::OutputVolume => Some((-60.0, 12.0)),
+            Self::InputGain => Some((-24.0, 24.0)),
+            Self::Tempo => Some((30.0, 300.0)),
+            Self::PedalKnob { knob, .. } => Some(knob.range()),
+            _ => None,
+        }
     }
 
-    /// The actions offered in the bindings editor (pedal toggles are added
-    /// per chain position).
-    pub const GLOBAL: [MidiAction; 8] = [
-        MidiAction::NextPreset,
-        MidiAction::PreviousPreset,
-        MidiAction::SetlistSlot,
-        MidiAction::ToggleMute,
-        MidiAction::TapTempo,
-        MidiAction::ToggleMetronome,
-        MidiAction::OutputVolume,
-        MidiAction::LooperCycle,
-    ];
+    pub fn can_hold(self) -> bool {
+        matches!(self, Self::TogglePedal(_) | Self::ToggleMute | Self::ToggleMetronome)
+    }
+
+    pub fn accepts(self, trigger: MidiTrigger) -> bool {
+        if self.range().is_some() {
+            matches!(trigger, MidiTrigger::ControlChange { .. })
+        } else if self == Self::SetlistSlot {
+            matches!(trigger, MidiTrigger::ProgramChange { .. })
+        } else {
+            true
+        }
+    }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SwitchMode {
+    #[default]
+    Rising,
+    AnyValue,
+    Momentary,
+}
+
+impl SwitchMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Rising => tr("Rising edge", "Ao pressionar"),
+            Self::AnyValue => tr("Every value (latching)", "Qualquer valor (alternante)"),
+            Self::Momentary => tr("Momentary (hold)", "Momentâneo (segurar)"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Curve {
+    #[default]
+    Linear,
+    Log,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Expression {
+    pub min: f32,
+    pub max: f32,
+    #[serde(default)]
+    pub curve: Curve,
+    /// Time for a complete ramp from the current value to a stationary target. Zero is immediate.
+    #[serde(default)]
+    pub smoothing_ms: u16,
+}
+
+impl Expression {
+    pub const MAX_SMOOTHING_MS: u16 = 1000;
+
+    pub fn for_action(action: MidiAction) -> Option<Self> {
+        let (min, mut max) = action.range()?;
+        if action == MidiAction::OutputVolume {
+            max = 0.0; // Don't boost above unity on the first pedal sweep.
+        }
+        let curve = if min > 0.0 && max / min >= 100.0 {
+            Curve::Log
+        } else {
+            Curve::Linear
+        };
+        Some(Self {
+            min,
+            max,
+            curve,
+            smoothing_ms: 0,
+        })
+    }
+
+    fn valid(self, action: MidiAction) -> bool {
+        action
+            .range()
+            .is_some_and(|(lo, hi)| (lo..=hi).contains(&self.min) && (lo..=hi).contains(&self.max))
+            && self.smoothing_ms <= Self::MAX_SMOOTHING_MS
+    }
+
+    /// Inverted endpoints are useful for toe-down fades. Positive log ranges interpolate by
+    /// ratio (e.g. 100..10,000 Hz); across zero use a 10:1 taper with well-defined endpoints.
+    pub fn value(self, cc: u8) -> f32 {
+        let t = f32::from(cc.min(127)) / 127.0;
+        if t == 0.0 {
+            return self.min;
+        }
+        if t == 1.0 {
+            return self.max;
+        }
+        if self.curve == Curve::Log && self.min > 0.0 && self.max > 0.0 {
+            return self.min * (self.max / self.min).powf(t);
+        }
+        let t = if self.curve == Curve::Log {
+            (10.0_f32.powf(t) - 1.0) / 9.0
+        } else {
+            t
+        };
+        self.min + (self.max - self.min) * t
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MidiBinding {
     pub trigger: MidiTrigger,
     pub action: MidiAction,
+    #[serde(default)]
+    pub mode: SwitchMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expression: Option<Expression>,
+}
+
+impl MidiBinding {
+    pub fn new(trigger: MidiTrigger, action: MidiAction) -> Self {
+        Self {
+            trigger,
+            action,
+            mode: SwitchMode::Rising,
+            expression: Expression::for_action(action),
+        }
+    }
+
+    /// Old volume bindings (no expression settings in their JSON) keep their audio taper.
+    pub fn expression_value(self, value: u8) -> Option<(f32, u16)> {
+        if self.expression.is_none() && self.action == MidiAction::OutputVolume {
+            let gain = (f32::from(value.min(127)) / 127.0).powi(2);
+            return Some(((20.0 * gain.log10()).max(-60.0), 0));
+        }
+        let e = self.expression.or_else(|| Expression::for_action(self.action))?;
+        e.valid(self.action).then(|| (e.value(value), e.smoothing_ms))
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ProgramAddress {
+    pub channel: u8,
+    pub msb: u8,
+    pub lsb: u8,
+    pub program: u8,
+}
+
+impl ProgramAddress {
+    pub fn index(self) -> usize {
+        ((usize::from(self.msb) * 128 + usize::from(self.lsb)) * 128) + usize::from(self.program)
+    }
+
+    pub fn label(self) -> String {
+        trf!(
+            "ch {} · bank {}:{} · PC {}",
+            "canal {} · banco {}:{} · PC {}",
+            u16::from(self.channel) + 1,
+            self.msb,
+            self.lsb,
+            self.program
+        )
+    }
+
+    fn valid(self) -> bool {
+        self.channel < 16 && self.msb < 128 && self.lsb < 128 && self.program < 128
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProgramMap {
+    pub address: ProgramAddress,
+    /// Zero-based index into the same order used by the top-bar preset switcher.
+    pub slot: usize,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SyncDivision {
+    #[default]
+    Off,
+    Quarter,
+    Eighth,
+    DottedEighth,
+    TripletEighth,
+}
+
+impl SyncDivision {
+    pub const ALL: [Self; 5] = [
+        Self::Off,
+        Self::Quarter,
+        Self::Eighth,
+        Self::DottedEighth,
+        Self::TripletEighth,
+    ];
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Off => tr("Off", "Desligado"),
+            Self::Quarter => tr("Quarter", "Semínima"),
+            Self::Eighth => tr("Eighth", "Colcheia"),
+            Self::DottedEighth => tr("Dotted eighth", "Colcheia pontuada"),
+            Self::TripletEighth => tr("Triplet eighth", "Colcheia em tercina"),
+        }
+    }
+    pub fn quarters(self) -> Option<f32> {
+        match self {
+            Self::Off => None,
+            Self::Quarter => Some(1.0),
+            Self::Eighth => Some(0.5),
+            Self::DottedEighth => Some(0.75),
+            Self::TripletEighth => Some(1.0 / 3.0),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MidiProfile {
+    pub bindings: Vec<MidiBinding>,
+    pub programs: Vec<ProgramMap>,
+    pub program_fallback: bool,
+    pub follow_clock: bool,
+    pub sync: SyncDivision,
+}
+
+impl Default for MidiProfile {
+    fn default() -> Self {
+        Self {
+            bindings: Vec::new(),
+            programs: Vec::new(),
+            program_fallback: true,
+            follow_clock: false,
+            sync: SyncDivision::Off,
+        }
+    }
+}
+
+impl MidiProfile {
+    pub fn bind(&mut self, trigger: MidiTrigger, action: MidiAction) {
+        if let Some(b) = self.bindings.iter_mut().find(|b| b.action == action) {
+            b.trigger = trigger; // Relearning keeps the range, ramp time and switch mode.
+            if matches!(trigger, MidiTrigger::ProgramChange { .. }) {
+                b.mode = SwitchMode::Rising;
+            }
+        } else {
+            self.bindings.push(MidiBinding::new(trigger, action));
+        }
+    }
+
+    pub fn map_program(&mut self, address: ProgramAddress, slot: usize) {
+        if let Some(m) = self.programs.iter_mut().find(|m| m.address == address) {
+            m.slot = slot;
+        } else {
+            self.programs.push(ProgramMap { address, slot });
+        }
+    }
+
+    /// Multiple destinations for a control are allowed, but the editor must make this visible.
+    pub fn conflicts(&self, trigger: MidiTrigger, except: MidiAction) -> impl Iterator<Item = MidiAction> + '_ {
+        self.bindings
+            .iter()
+            .filter(move |b| b.trigger == trigger && b.action != except)
+            .map(|b| b.action)
+    }
+
+    pub const MAX_JSON_BYTES: usize = 256 * 1024;
+
+    /// A named/versioned envelope prevents importing a preset or app settings as an empty map.
+    pub fn to_json(&self) -> Result<String, String> {
+        serde_json::to_string_pretty(&ProfileFile {
+            version: 1,
+            midi_profile: self.clone(),
+        })
+        .map_err(|e| e.to_string())
+    }
+
+    pub fn from_json(json: &str) -> Result<Self, String> {
+        if json.len() > Self::MAX_JSON_BYTES {
+            return Err(tr("Profile exceeds 256 KiB", "O perfil excede 256 KiB").into());
+        }
+        let f: ProfileFile = serde_json::from_str(json).map_err(|e| e.to_string())?;
+        if f.version != 1 {
+            return Err(tr("Unsupported MIDI profile version", "Versão do perfil MIDI incompatível").into());
+        }
+        let p = f.midi_profile;
+        let mut targets = HashSet::new();
+        for b in &p.bindings {
+            if !b.trigger.valid()
+                || !b.action.accepts(b.trigger)
+                || !targets.insert(b.action)
+                || b.expression.is_some_and(|e| !e.valid(b.action))
+                || (b.mode == SwitchMode::Momentary
+                    && (!b.action.can_hold() || matches!(b.trigger, MidiTrigger::ProgramChange { .. })))
+            {
+                return Err(trf!(
+                    "Invalid or duplicate mapping: {}",
+                    "Mapeamento inválido ou duplicado: {}",
+                    b.action.label()
+                ));
+            }
+        }
+        let mut addresses = HashSet::new();
+        for m in &p.programs {
+            if !m.address.valid() || !addresses.insert(m.address) {
+                return Err(trf!(
+                    "Invalid or duplicate program: {}",
+                    "Programa inválido ou duplicado: {}",
+                    m.address.label()
+                ));
+            }
+        }
+        Ok(p)
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct ProfileFile {
+    version: u32,
+    midi_profile: MidiProfile,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MidiPrefs {
-    /// Name of the MIDI input port to open on launch.
     pub input_port: Option<String>,
-    pub bindings: Vec<MidiBinding>,
+    /// Flattening retains the old `midi.bindings` location. A new device starts with these
+    /// defaults; editing it forks a private profile, never edits another controller's maps.
+    #[serde(flatten)]
+    pub base: MidiProfile,
+    pub profiles: BTreeMap<String, MidiProfile>,
 }
 
 impl MidiPrefs {
-    /// Actions bound to `trigger`, with whether they should fire for `value`.
-    /// A footswitch sends a CC of 127 when pressed and 0 when released (or
-    /// 127/0 on alternate presses): only values >= 64 count as a press, so a
-    /// press-and-release toggles once.
-    pub fn actions_for(&self, trigger: MidiTrigger, value: u8) -> Vec<MidiAction> {
-        self.bindings
-            .iter()
-            .filter(|b| b.trigger == trigger)
-            .filter(|b| b.action.is_continuous() || !matches!(trigger, MidiTrigger::ControlChange { .. }) || value >= 64)
-            .map(|b| b.action)
-            .collect()
+    pub fn profile(&self) -> &MidiProfile {
+        self.input_port
+            .as_ref()
+            .and_then(|port| self.profiles.get(port))
+            .unwrap_or(&self.base)
     }
 
-    /// Adds a binding, replacing whatever `action` was bound to before.
-    pub fn bind(&mut self, trigger: MidiTrigger, action: MidiAction) {
-        self.bindings.retain(|b| b.action != action);
-        self.bindings.push(MidiBinding { trigger, action });
-    }
-
-    pub fn trigger_for(&self, action: MidiAction) -> Option<MidiTrigger> {
-        self.bindings.iter().find(|b| b.action == action).map(|b| b.trigger)
-    }
-
-    pub fn unbind(&mut self, action: MidiAction) {
-        self.bindings.retain(|b| b.action != action);
-    }
-}
-
-/// Parses a raw MIDI message into `(trigger, value)`. Note-offs (and
-/// note-ons with velocity 0) and every other message type are ignored.
-pub fn parse_message(bytes: &[u8]) -> Option<(MidiTrigger, u8)> {
-    let status = *bytes.first()?;
-    let channel = status & 0x0F;
-    match status & 0xF0 {
-        0xB0 => Some((MidiTrigger::ControlChange { channel, controller: *bytes.get(1)? & 0x7F }, *bytes.get(2)? & 0x7F)),
-        0x90 => {
-            let velocity = *bytes.get(2)? & 0x7F;
-            (velocity > 0).then_some((MidiTrigger::Note { channel, note: *bytes.get(1)? & 0x7F }, velocity))
+    pub fn profile_mut(&mut self) -> &mut MidiProfile {
+        match &self.input_port {
+            None => &mut self.base,
+            Some(port) => self.profiles.entry(port.clone()).or_insert_with(|| self.base.clone()),
         }
-        0xC0 => Some((MidiTrigger::ProgramChange { channel }, *bytes.get(1)? & 0x7F)),
-        _ => None,
     }
 }
 
@@ -142,54 +456,80 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_cc_note_and_program_change() {
+    fn midi_legacy_volume_taper_and_bindings_survive_a_device_profile_roundtrip() {
+        let json = r#"{"input_port":"Board A","bindings":[{"trigger":{"ControlChange":{"channel":3,"controller":12}},"action":"OutputVolume"}]}"#;
+        let mut prefs: MidiPrefs = serde_json::from_str(json).unwrap();
+        let old = prefs.profile().bindings[0];
+        assert_eq!(old.mode, SwitchMode::Rising);
+        assert_eq!(old.expression_value(0), Some((-60.0, 0)));
+        assert!((old.expression_value(64).unwrap().0 + 11.90).abs() < 0.02);
+        let addr = ProgramAddress {
+            msb: 1,
+            lsb: 2,
+            program: 3,
+            ..Default::default()
+        };
+        prefs.profile_mut().map_program(addr, 4);
+        prefs.profile_mut().map_program(addr, 5);
+        prefs.input_port = Some("Board B".into());
+        assert!(prefs.profile().programs.is_empty());
+        assert_eq!(prefs.profile().bindings, [old]);
+        prefs
+            .profile_mut()
+            .bind(MidiTrigger::Note { channel: 0, note: 45 }, MidiAction::TapTempo);
+        prefs.input_port = Some("Board A".into());
+        assert_eq!(prefs.profile().bindings, [old]);
+        assert_eq!(prefs.profile().programs, [ProgramMap { address: addr, slot: 5 }]);
         assert_eq!(
-            parse_message(&[0xB2, 64, 127]),
-            Some((MidiTrigger::ControlChange { channel: 2, controller: 64 }, 127))
+            prefs,
+            serde_json::from_str(&serde_json::to_string(&prefs).unwrap()).unwrap()
         );
-        assert_eq!(parse_message(&[0x90, 60, 100]), Some((MidiTrigger::Note { channel: 0, note: 60 }, 100)));
-        assert_eq!(parse_message(&[0x90, 60, 0]), None, "note-on with velocity 0 is a note-off");
-        assert_eq!(parse_message(&[0x80, 60, 10]), None);
-        assert_eq!(parse_message(&[0xCF, 5]), Some((MidiTrigger::ProgramChange { channel: 15 }, 5)));
-        assert_eq!(parse_message(&[0xF8]), None, "clock");
-        assert_eq!(parse_message(&[0xB0, 1]), None, "truncated");
     }
 
     #[test]
-    fn toggles_fire_on_press_only_and_continuous_actions_on_every_value() {
-        let mut prefs = MidiPrefs::default();
-        let switch = MidiTrigger::ControlChange { channel: 0, controller: 80 };
-        let expression = MidiTrigger::ControlChange { channel: 0, controller: 7 };
-        prefs.bind(switch, MidiAction::TogglePedal(2));
-        prefs.bind(expression, MidiAction::OutputVolume);
-        assert_eq!(prefs.actions_for(switch, 127), vec![MidiAction::TogglePedal(2)]);
-        assert!(prefs.actions_for(switch, 0).is_empty());
-        assert_eq!(prefs.actions_for(expression, 10), vec![MidiAction::OutputVolume]);
-    }
-
-    #[test]
-    fn learned_notes_fire_for_quiet_presses_but_not_note_offs() {
-        let mut prefs = MidiPrefs::default();
-        let (pad, _) = parse_message(&[0x90, 48, 40]).unwrap();
-        prefs.bind(pad, MidiAction::TogglePedal(0));
-        for velocity in [1, 40, 127] {
-            let (trigger, value) = parse_message(&[0x90, 48, velocity]).unwrap();
-            assert_eq!(prefs.actions_for(trigger, value), [MidiAction::TogglePedal(0)]);
+    fn midi_expression_supports_reversed_endpoints_log_frequency_and_zero_crossings() {
+        let mut e = Expression {
+            min: 2000.0,
+            max: 20.0,
+            curve: Curve::Log,
+            smoothing_ms: 25,
+        };
+        assert_eq!((e.value(0), e.value(127)), (2000.0, 20.0));
+        assert!((e.value(63) - 200.0).abs() < 4.0);
+        e.min = -12.0;
+        for cc in 0..127 {
+            assert!(e.value(cc).is_finite() && e.value(cc) < e.value(cc + 1));
         }
-        assert!(parse_message(&[0x90, 48, 0]).is_none());
-        assert!(parse_message(&[0x80, 48, 40]).is_none());
+        e.curve = Curve::Linear;
+        assert_eq!(e.value(64), e.min + (e.max - e.min) * 64.0 / 127.0);
     }
 
     #[test]
-    fn binding_an_action_again_replaces_its_trigger() {
-        let mut prefs = MidiPrefs::default();
-        let a = MidiTrigger::Note { channel: 0, note: 1 };
-        let b = MidiTrigger::Note { channel: 0, note: 2 };
-        prefs.bind(a, MidiAction::NextPreset);
-        prefs.bind(b, MidiAction::NextPreset);
-        assert_eq!(prefs.bindings.len(), 1);
-        assert_eq!(prefs.trigger_for(MidiAction::NextPreset), Some(b));
-        prefs.unbind(MidiAction::NextPreset);
-        assert!(prefs.bindings.is_empty());
+    fn midi_profile_import_is_portable_versioned_and_rejects_invalid_ranges_or_addresses() {
+        let mut p = MidiProfile::default();
+        let cc = MidiTrigger::ControlChange {
+            channel: 1,
+            controller: 7,
+        };
+        p.bind(cc, MidiAction::OutputVolume);
+        p.bind(cc, MidiAction::ToggleMute);
+        p.map_program(ProgramAddress::default(), 3);
+        let json = p.to_json().unwrap();
+        assert_eq!(p, MidiProfile::from_json(&json).unwrap());
+        assert_eq!(
+            p.conflicts(cc, MidiAction::ToggleMute).collect::<Vec<_>>(),
+            [MidiAction::OutputVolume]
+        );
+        for bad in [
+            "{}",
+            "null",
+            &json.replace("\"version\": 1", "\"version\": 2"),
+            &json.replace("-60.0", "-600.0"),
+            &json.replace("\"msb\": 0", "\"msb\": 128"),
+        ] {
+            assert!(MidiProfile::from_json(bad).is_err(), "{bad}");
+        }
+        p.programs.push(p.programs[0]);
+        assert!(MidiProfile::from_json(&p.to_json().unwrap()).is_err());
     }
 }

@@ -21,6 +21,12 @@ impl CombFilter {
         }
     }
 
+    pub(crate) fn set_decay(&mut self, feedback: f32, damping: f32) {
+        self.feedback = feedback;
+        self.damp1 = damping.clamp(0.0, 0.999);
+        self.damp2 = 1.0 - self.damp1;
+    }
+
     pub fn process(&mut self, input: f32) -> f32 {
         let delayed = if self.buf.len() > self.delay_len {
             self.buf[self.buf.len() - 1 - self.delay_len]

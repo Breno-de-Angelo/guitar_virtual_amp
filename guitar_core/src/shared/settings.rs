@@ -401,6 +401,27 @@ mod tests {
     }
 
     #[test]
+    fn midi_profile_is_written_to_disk_and_write_errors_do_not_replace_the_settings_file() {
+        use crate::shared::midi::{MidiAction, MidiTrigger};
+        let tmp = std::env::temp_dir().join(format!("gva-midi-prefs-{}-{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        fs::create_dir(&tmp).unwrap();
+        let path = tmp.join("settings.json");
+        let mut prefs = AppSettings::default();
+        prefs.ui.midi.input_port = Some("Test board".into());
+        prefs.ui.midi.profile_mut().bind(MidiTrigger::Note { channel: 3, note: 64 }, MidiAction::TapTempo);
+        write_settings_to(&prefs, &path).unwrap();
+        let saved = fs::read(&path).unwrap();
+        let restored: AppSettings = serde_json::from_slice(&saved).unwrap();
+        assert_eq!(restored.ui.midi, prefs.ui.midi);
+        // The existing file can't also be the directory of another save.
+        assert!(write_settings_to(&prefs, &path.join("settings.json")).is_err());
+        assert_eq!(fs::read(&path).unwrap(), saved);
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(tmp).unwrap();
+    }
+
+    #[test]
     fn round_trips_through_json() {
         let settings = AppSettings {
             input_device: Some("Mic".to_string()),
@@ -536,7 +557,7 @@ mod tests {
         assert_eq!(settings.transcription_fingering, Fingering::default());
         assert_eq!(settings.ui.language, crate::shared::i18n::LanguagePref::Portuguese);
         assert_eq!(settings.ui.midi.input_port.as_deref(), Some("Footswitch"));
-        assert_eq!(settings.ui.midi.bindings[0].action, crate::shared::midi::MidiAction::SetlistSlot);
+        assert_eq!(settings.ui.midi.base.bindings[0].action, crate::shared::midi::MidiAction::SetlistSlot);
         assert_eq!(settings.ui.setlist, vec![PresetRef::Factory("Lead".into())]);
         assert_eq!(settings.practice_log["song"].runs, 7);
 

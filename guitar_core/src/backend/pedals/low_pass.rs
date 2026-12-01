@@ -2,7 +2,7 @@ use std::f32::consts::{E, PI};
 
 use crate::{
     backend::pedals::pedal::Pedal,
-    shared::{config::GLOBAL_CONFIG, pedals::LowPassParams},
+    shared::{config::GLOBAL_CONFIG, pedals::{LowPassParams, PedalDescription}},
 };
 
 pub struct LowPass {
@@ -20,6 +20,12 @@ impl LowPass {
 }
 
 impl Pedal for LowPass {
+    fn update_in_place(&mut self, description: &PedalDescription) -> bool {
+        let PedalDescription::LowPass(p) = description else { return false };
+        self.alpha = Self::new(*p).alpha;
+        true
+    }
+
     fn apply_effect(&mut self, input: i16) -> i16 {
         let sample = self.last_sample * self.alpha + input as f32 * (1.0 - self.alpha);
         sample.clamp(-32768.0, 32767.0) as i16

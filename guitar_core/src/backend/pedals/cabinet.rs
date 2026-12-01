@@ -411,6 +411,42 @@ mod tests {
     }
 
     #[test]
+    fn mix_change_keeps_the_loaded_ir_and_pending_impulse() {
+        let path = std::env::temp_dir().join(format!("gva-cabinet-mix-{}.wav", std::process::id()));
+        let mut writer = hound::WavWriter::new(
+            std::fs::File::create_new(&path).unwrap(),
+            hound::WavSpec {
+                channels: 1,
+                sample_rate: 48_000,
+                bits_per_sample: 32,
+                sample_format: hound::SampleFormat::Float,
+            },
+        )
+        .unwrap();
+        writer.write_sample(0.5f32).unwrap();
+        writer.finalize().unwrap();
+
+        let params = CabinetParams {
+            ir_path: Some(path.display().to_string()),
+            ..Default::default()
+        };
+        let mut cabinet = Cabinet::new(params.clone());
+        // A rebuild / second disk read now cannot reproduce the echo.
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(cabinet.apply_effect(16_000), 0);
+        let blended = CabinetParams { mix: 0.5, ..params };
+        assert!(cabinet.update_in_place(&PedalDescription::Cabinet(blended)));
+        for _ in 1..BLOCK_SIZE - 1 {
+            assert_eq!(cabinet.apply_effect(0), 0);
+        }
+        // Dry 16000, wet 8000, even though the file is gone and the impulse
+        // arrived BEFORE the update.
+        assert!((cabinet.apply_effect(0) - 12_000).abs() <= 1);
+        // Clearing / switching IRs still requests a fresh instance.
+        assert!(!cabinet.update_in_place(&PedalDescription::Cabinet(CabinetParams::default())));
+    }
+
+    #[test]
     fn bypasses_input_unchanged_when_no_ir_loaded() {
         let mut cabinet = Cabinet::new(CabinetParams {
             ir_path: None,

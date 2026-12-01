@@ -1,6 +1,9 @@
 use crate::{
     backend::pedals::pedal::Pedal,
-    shared::{config::GLOBAL_CONFIG, pedals::WahWahParams},
+    shared::{
+        config::GLOBAL_CONFIG,
+        pedals::{PedalDescription, WahWahParams},
+    },
 };
 
 pub struct WahWah {
@@ -57,6 +60,16 @@ impl WahWah {
 }
 
 impl Pedal for WahWah {
+    fn update_in_place(&mut self, description: &PedalDescription) -> bool {
+        let PedalDescription::WahWah(params) = description else {
+            return false;
+        };
+        // A foot-controlled frequency sweep should retune the ringing filter,
+        // not restart its impulse response (or its auto-wah LFO) at every CC.
+        self.params = *params;
+        true
+    }
+
     fn apply_effect(&mut self, input: i16) -> i16 {
         let input_f = input as f32;
 
@@ -88,5 +101,28 @@ impl Pedal for WahWah {
         let output = input_f * dry + filtered * wet;
 
         output.clamp(-32768.0, 32767.0) as i16
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frequency_sweep_retunes_the_wah_without_cutting_its_tail() {
+        let params = WahWahParams {
+            mix: 1.0,
+            lfo_depth: 0.0,
+            ..Default::default()
+        };
+        let mut swept = WahWah::new(params);
+        let mut unchanged = WahWah::new(params);
+        swept.apply_effect(16_000);
+        unchanged.apply_effect(16_000);
+        let higher = WahWahParams { frequency: 4000.0, ..params };
+        assert!(swept.update_in_place(&PedalDescription::WahWah(higher)));
+        let tail = swept.apply_effect(0);
+        assert_ne!(tail, 0, "a fresh filter would be silent");
+        assert_ne!(tail, unchanged.apply_effect(0), "frequency change must take effect");
     }
 }

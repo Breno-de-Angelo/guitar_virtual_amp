@@ -1,6 +1,6 @@
 use crate::{
     backend::pedals::pedal::Pedal,
-    shared::{config::GLOBAL_CONFIG, pedals::OctaverParams},
+    shared::{config::GLOBAL_CONFIG, pedals::{OctaverParams, PedalDescription}},
 };
 
 /// Classic analog-style octaver: full-wave rectification of the input
@@ -49,6 +49,12 @@ impl Octaver {
 }
 
 impl Pedal for Octaver {
+    fn update_in_place(&mut self, description: &PedalDescription) -> bool {
+        let PedalDescription::Octaver(p) = description else { return false };
+        self.params = *p;
+        true
+    }
+
     fn apply_effect(&mut self, input: i16) -> i16 {
         let input_f = input as f32 / 32768.0;
 

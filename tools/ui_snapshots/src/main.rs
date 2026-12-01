@@ -8,6 +8,7 @@
 //! the download page's screenshots instead (`site_shots`). Use
 //! `OUT_DIR preset_board "Factory name"` for a single board at desktop
 //! and phone sizes in both themes.
+//! `midi` exercises MIDI learn on the Settings page in both languages, themes and sizes.
 //!
 //! The app runs without audio devices (`AudioSetup::without_audio`), and
 //! `XDG_CONFIG_HOME`/`XDG_DATA_HOME` point at a scratch folder so it never
@@ -64,7 +65,9 @@ fn harness_with(
     ppp: f32,
     clean: bool,
 ) -> (egui_kittest::Harness<'static, AudioApp>, crossbeam::channel::Sender<i16>) {
-    settings.ui.language = language();
+    if settings.ui.language == LanguagePref::System {
+        settings.ui.language = language();
+    }
     let (audio_tx, audio_rx) = crossbeam::channel::bounded(VISUALIZER_CHANNEL_SAMPLES);
     let tx = audio_tx.clone();
     let harness = egui_kittest::Harness::builder().with_size(size).with_pixels_per_point(ppp).build_eframe(move |_cc| {
@@ -198,6 +201,110 @@ fn spotify_extras_shots(dir: &Path, scratch: &Path) {
                         std::thread::sleep(std::time::Duration::from_millis(10));
                     }
                     assert!(harness.query_by_label("◀ Tabs").is_some(), "the original GP5 should be open");
+                }
+            }
+        }
+    }
+}
+
+/// The real Settings page, without opening an input or writing any fixture files.
+mod midi_fixture {
+    use super::*;
+    use egui::accesskit::Role;
+    use guitar_core::shared::midi::{MidiAction, MidiTrigger, ProgramAddress, SwitchMode, SyncDivision, knob::PedalKnob, wire::MidiEvent};
+
+    fn cc(controller: u8) -> MidiTrigger { MidiTrigger::ControlChange { channel: 1, controller } }
+
+    fn settings(lang: LanguagePref, theme: ThemePref) -> AppSettings {
+        let mut settings = AppSettings::default();
+        settings.ui.language = lang;
+        settings.ui.theme = theme;
+        settings.ui.setlist = ["Clean Jazz", "Rock Lead"].map(|p| PresetRef::Factory(p.into())).into();
+        settings.last_preset = Some(settings.ui.setlist[0].clone());
+        let p = &mut settings.ui.midi.base;
+        p.bind(cc(80), MidiAction::TogglePedal(0));
+        p.bindings[0].mode = SwitchMode::AnyValue;
+        p.bind(cc(11), MidiAction::PedalKnob { slot: 1, knob: PedalKnob::AmpGain });
+        p.map_program(ProgramAddress { channel: 1, msb: 1, lsb: 2, program: 7 }, 1);
+        p.follow_clock = true;
+        p.sync = SyncDivision::DottedEighth;
+        settings
+    }
+
+    fn click(h: &mut egui_kittest::Harness<'_, AudioApp>, label: &str) {
+        // Lower rows can be outside the viewport on a phone. Activate the real widget.
+        h.get_by_label(label).click_accesskit();
+        h.run_steps(2);
+    }
+
+    pub(super) fn render(dir: &Path, filter: &str) {
+        for (lang, language) in [(LanguagePref::English, "en"), (LanguagePref::Portuguese, "pt")] {
+            for (theme, shade) in [(ThemePref::Dark, "dark"), (ThemePref::Light, "light")] {
+                for (size, layout) in [(WIDE, "wide"), (PHONE, "narrow")] {
+                    let name = format!("midi_{language}_{shade}_{layout}");
+                    let lost = format!("midi_cable_{language}_{shade}_{layout}");
+                    if !name.contains(filter) && !lost.contains(filter) { continue; }
+                    let (mut h, _tx) = harness(settings(lang, theme), size, Some(Page::Settings));
+                    h.run_steps(3);
+                    h.get_by_role_and_label(Role::Button, tr("🎹 MIDI controller", "🎹 Controlador MIDI")).click();
+                    h.run_steps(3);
+                    let input = h.get_by_role_and_label(Role::ComboBox, tr("MIDI input", "Entrada MIDI")).rect();
+                    assert!((0.0..size.y).contains(&input.center().y), "section index did not scroll to MIDI");
+
+                    if lost.contains(filter) {
+                        let mut decoder = guitar_core::shared::midi::wire::MidiDecoder::default();
+                        h.state().inject_midi_packet(&mut decoder, 0, &[0xfa, 0xfe]);
+                        h.run_steps(1);
+                        std::thread::sleep(std::time::Duration::from_millis(330));
+                        h.run_steps(2);
+                        let warning = tr("MIDI heartbeat lost. Check the controller cable.", "Sinal MIDI interrompido. Verifique o cabo do controlador.");
+                        assert!(h.query_all_by_label(warning).count() >= 1);
+                        save(&mut h, dir, &lost);
+                        if !name.contains(filter) { continue; }
+                        h.state().inject_midi_packet(&mut decoder, 1, &[0xb1, 1, 0]);
+                        h.run_steps(1);
+                    }
+                    let learn = tr("Learn control", "Aprender controle");
+                    click(&mut h, learn);
+                    click(&mut h, tr("Cancel learn", "Cancelar aprendizado"));
+                    assert!(h.query_by_label(tr("Mapped controls (2)", "Controles mapeados (2)")).is_some());
+                    click(&mut h, learn);
+                    h.state().inject_midi(0, MidiEvent::Input(cc(11), 96));
+                    h.run_steps(2);
+                    let mapped = tr("Mapped controls (3)", "Controles mapeados (3)");
+                    assert!(h.query_by_label(mapped).is_some());
+                    // Read the real scratch settings file before idle debounce or app exit.
+                    // A continuous external clock must not postpone learning indefinitely.
+                    let saved = guitar_core::shared::settings::load_settings();
+                    assert!(saved.ui.midi.profile().bindings.iter().any(|b| b.action == MidiAction::OutputVolume && b.trigger == cc(11)));
+                    assert!(h.query_by_label(tr("Cancel learn", "Cancelar aprendizado")).is_none());
+                    assert_eq!(h.query_all_by_label(tr("Shared trigger: 2 destinations", "Controle compartilhado: 2 destinos")).count(), 2);
+
+                    if theme == ThemePref::Light {
+                        click(&mut h, tr("Program map", "Programas"));
+                        click(&mut h, tr("Learn program for slot", "Aprender programa para o item"));
+                        let addr = ProgramAddress { channel: 1, msb: 2, lsb: 5, program: 12 };
+                        h.state().inject_midi(100, MidiEvent::Input(cc(0), addr.msb));
+                        h.state().inject_midi(200, MidiEvent::Input(cc(32), addr.lsb));
+                        h.state().inject_midi(300, MidiEvent::Input(MidiTrigger::ProgramChange { channel: 1 }, addr.program));
+                        h.run_steps(2);
+                        assert!(h.query_by_label(&addr.label()).is_some(), "missing exact program row");
+                        if size == PHONE { click(&mut h, tr("Clock & sync", "Clock e sinc.")); }
+                    } else if size == WIDE {
+                        click(&mut h, tr("Edit manually", "Editar manualmente"));
+                        click(&mut h, tr("Logarithmic", "Logarítmica"));
+                        click(&mut h, tr("Save mapping", "Salvar mapeamento"));
+                        click(&mut h, tr("Edit manually", "Editar manualmente"));
+                    } else {
+                        h.get_by_label(mapped).scroll_to_me();
+                        h.run_steps(2);
+                    }
+                    h.state().inject_midi(1_000, MidiEvent::Input(cc(11), 96));
+                    for i in 0..=24 { h.state().inject_midi(2_000 + i * 20_833, MidiEvent::Clock); }
+                    h.run_steps(3);
+                    assert!(h.query_by_label("Clock: 120.0 BPM").is_some());
+                    assert!(h.query_by_label(tr("Last control: CC 11 (ch 2) = 96", "Último controle: CC 11 (canal 2) = 96")).is_some());
+                    save(&mut h, dir, &name);
                 }
             }
         }
@@ -782,6 +889,7 @@ fn main() {
     for shot in shots.iter().filter(|s| s.name.contains(&filter)) {
         page_shot(shot, &dir);
     }
+    midi_fixture::render(&dir, &filter);
     if "add_menu knob_drag shortcuts".contains(&filter) || filter.is_empty() {
         interaction_shots(&dir);
     }

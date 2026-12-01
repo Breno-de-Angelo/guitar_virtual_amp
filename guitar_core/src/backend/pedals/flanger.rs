@@ -2,7 +2,7 @@ use std::f32::consts::PI;
 
 use crate::{
     backend::{pedals::pedal::Pedal, ring_buffer::RingBuffer},
-    shared::{config::GLOBAL_CONFIG, pedals::FlangerParams},
+    shared::{config::GLOBAL_CONFIG, pedals::{FlangerParams, PedalDescription}},
 };
 
 pub struct Flanger {
@@ -24,6 +24,13 @@ impl Flanger {
 }
 
 impl Pedal for Flanger {
+    fn update_in_place(&mut self, description: &PedalDescription) -> bool {
+        let PedalDescription::Flanger(p) = description else { return false };
+        self.params = *p;
+        self.omega = 2.0 * PI * p.delay_rate;
+        true
+    }
+
     fn apply_effect(&mut self, input: i16) -> i16 {
         self.buffer.push(input);
         let delay_samples = (self.params.delay_range * GLOBAL_CONFIG.sample_rate / 1000.0 / 2.0
