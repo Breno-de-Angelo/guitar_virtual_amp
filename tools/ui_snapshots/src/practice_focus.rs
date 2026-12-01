@@ -83,7 +83,7 @@ fn shot(dir: &Path, tab: &Path, name: &str, size: Vec2, theme: ThemePref) {
     let player = setup.song_player.clone();
     let rate = player.status().output_rate();
     let mut h = Harness::builder().with_size(size).build_eframe(move |_| {
-        let mut app = AudioApp::new(rx, setup, settings);
+        let mut app = AudioApp::new(rx, setup, AppSettings { onboarding_done: true, ..settings }); // a returning user: no first-run setup
         app.clear_device_error();
         app.set_page(Page::Tabs);
         app

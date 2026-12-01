@@ -250,6 +250,7 @@ pub struct SettingsOutput {
     /// The dry/processed analysis choice changed.
     pub analysis_changed: bool,
     pub start_latency_probe: bool,
+    pub open_onboarding: bool,
     pub cancel_latency_probe: bool,
     /// Practice mode's extra latency should become this (ms).
     pub use_extra_latency_ms: Option<f32>,
@@ -292,6 +293,12 @@ impl SettingsPage {
         let mut out = SettingsOutput::default();
         let mut save = false;
         let narrow = ui.ctx().screen_rect().width() < style::NARROW_WIDTH;
+        if ui.button(tr("Sound check…", "Passagem de som…"))
+            .on_hover_text(tr("Guided setup: devices, buffer, latency and a starter tone", "Configuração guiada: dispositivos, buffer, latência e um timbre inicial"))
+            .clicked()
+        {
+            out.open_onboarding = true;
+        }
         let mut jump_to = section_navigation(ui, &mut self.section_query).or(self.pending_jump.take());
         if jump_to.is_some_and(|s| s != Section::Recordings) { self.recordings.stop_preview(); }
         ui.add_space(style::space::XS);

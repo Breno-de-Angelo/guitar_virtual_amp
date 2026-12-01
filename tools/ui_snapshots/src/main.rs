@@ -9,6 +9,8 @@
 //! `OUT_DIR preset_board "Factory name"` for a single board at desktop
 //! and phone sizes in both themes.
 //! `midi` exercises MIDI learn on the Settings page in both languages, themes and sizes.
+//! the download page's screenshots instead (`site_shots`). `onboarding` or
+//! `onboarding_<substring>` opts into the setup wizard matrix instead.
 //!
 //! The app runs without audio devices (`AudioSetup::without_audio`), and
 //! `XDG_CONFIG_HOME`/`XDG_DATA_HOME` point at a scratch folder so it never
@@ -20,6 +22,7 @@ mod practice_focus;
 mod file_tone;
 mod tab_editor;
 mod looper;
+mod onboarding;
 
 use std::path::{Path, PathBuf};
 
@@ -53,7 +56,9 @@ fn language() -> LanguagePref {
     }
 }
 
-fn harness(settings: AppSettings, size: egui::Vec2, page: Option<Page>) -> (egui_kittest::Harness<'static, AudioApp>, crossbeam::channel::Sender<i16>) {
+type HarnessAndInput = (egui_kittest::Harness<'static, AudioApp>, crossbeam::channel::Sender<i16>);
+
+fn harness(settings: AppSettings, size: egui::Vec2, page: Option<Page>) -> HarnessAndInput {
     harness_with(settings, size, page, 1.0, false)
 }
 
@@ -69,6 +74,8 @@ fn harness_with(
     if settings.ui.language == LanguagePref::System {
         settings.ui.language = language();
     }
+    // Every non-wizard capture is a returning user's session: no first-run setup.
+    settings.onboarding_done = true;
     let (audio_tx, audio_rx) = crossbeam::channel::bounded(VISUALIZER_CHANNEL_SAMPLES);
     let tx = audio_tx.clone();
     let harness = egui_kittest::Harness::builder().with_size(size).with_pixels_per_point(ppp).build_eframe(move |_cc| {
@@ -79,6 +86,24 @@ fn harness_with(
         if let Some(page) = page {
             app.set_page(page);
         }
+        app
+    });
+    (harness, tx)
+}
+
+/// Configure a fresh app before build_eframe draws its first frame.
+fn offline_harness(
+    mut settings: AppSettings,
+    size: egui::Vec2,
+    ppp: f32,
+    configure: impl FnOnce(&mut AudioApp),
+) -> HarnessAndInput {
+    settings.ui.language = language();
+    let (audio_tx, audio_rx) = crossbeam::channel::bounded(VISUALIZER_CHANNEL_SAMPLES);
+    let tx = audio_tx.clone();
+    let harness = egui_kittest::Harness::builder().with_size(size).with_pixels_per_point(ppp).build_eframe(move |_cc| {
+        let mut app = AudioApp::new(audio_rx, AudioSetup::without_audio(audio_tx), settings);
+        configure(&mut app);
         app
     });
     (harness, tx)
@@ -247,10 +272,19 @@ mod midi_fixture {
                     if !name.contains(filter) && !lost.contains(filter) { continue; }
                     let (mut h, _tx) = harness(settings(lang, theme), size, Some(Page::Settings));
                     h.run_steps(3);
-                    h.get_by_role_and_label(Role::Button, tr("🎹 MIDI controller", "🎹 Controlador MIDI")).click();
-                    h.run_steps(3);
-                    let input = h.get_by_role_and_label(Role::ComboBox, tr("MIDI input", "Entrada MIDI")).rect();
-                    assert!((0.0..size.y).contains(&input.center().y), "section index did not scroll to MIDI");
+                    // One-click section buttons only appear while they fit: use the section search.
+                    h.get_by_role_and_label(Role::Button, tr("Find section…", "Buscar seção…")).click();
+                    h.run_steps(2);
+                    h.get_all_by_role_and_label(Role::Button, tr("🎹 MIDI controller", "🎹 Controlador MIDI")).last().unwrap().click_accesskit(); // may sit below the popup's scroll
+                    // The jump scrolls smoothly: give it the frames it needs.
+                    let in_view = |h: &egui_kittest::Harness<'_, AudioApp>| h
+                        .query_by_role_and_label(Role::ComboBox, tr("MIDI input", "Entrada MIDI"))
+                        .is_some_and(|n| (0.0..size.y).contains(&n.rect().center().y));
+                    for _ in 0..40 {
+                        if in_view(&h) { break; }
+                        h.step();
+                    }
+                    assert!(in_view(&h), "{name}: section index did not scroll to MIDI");
 
                     if lost.contains(filter) {
                         let mut decoder = guitar_core::shared::midi::wire::MidiDecoder::default();
@@ -375,7 +409,7 @@ fn stream_loss_shots(dir: &Path) {
                 let mut settings = AppSettings::default();
                 settings.ui.theme = theme;
                 settings.ui.language = language();
-                let mut app = AudioApp::new(rx, AudioSetup::without_audio_with_faults(tx, input, output), settings);
+                let mut app = AudioApp::new(rx, AudioSetup::without_audio_with_faults(tx, input, output), AppSettings { onboarding_done: true, ..settings }); // a returning user: no first-run setup
                 app.clear_device_error();
                 app.set_page(Page::Settings);
                 app
@@ -808,6 +842,13 @@ fn main() {
         std::env::set_var("XDG_DATA_HOME", scratch.join("data"));
     }
 
+    if let Some(needle) = onboarding::selection(&filter) {
+        if let Err(e) = onboarding::render(&dir, needle) {
+            eprintln!("{e}");
+            std::process::exit(1);
+        }
+        return;
+    }
     if filter == "looper" {
         looper::shots(&dir, &scratch);
         let _ = std::fs::remove_dir_all(&scratch);

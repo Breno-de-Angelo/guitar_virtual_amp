@@ -47,7 +47,8 @@
 //!
 //! ## Instrumentation
 //!
-//! Two pieces of data are now exposed on `AudioSetup` for a future UI overlay:
+//! The live [`OutputStream::telemetry`] snapshot uses the negotiated sample rate and actual
+//! delivered frames; a fresh stream starts a fresh set of counters. Older meters also use:
 //!
 //! - `AudioSetup::configured_latency_secs` — the nominal round-trip buffer latency in seconds
 //!   (`GLOBAL_CONFIG.buffer_size / GLOBAL_CONFIG.sample_rate`), computed once at stream setup.
@@ -58,6 +59,12 @@
 //!   the callback's expected period (`buffer_size / sample_rate`) to flag when processing is
 //!   eating into the realtime budget. It's cheap (one atomic store per callback, no
 //!   allocation) and safe to read from any thread.
+
+mod input_route;
+pub(crate) use input_route::{InputRoute, SURVEY_CHANNELS};
+mod output_probe;
+pub use output_probe::OutputTelemetrySnapshot;
+use output_probe::{OutputProbe, TestTone};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use crossbeam::channel::{bounded, Receiver, Sender};
@@ -186,7 +193,9 @@ impl OutputRenderer {
         input_rx: &Receiver<i16>,
         audio_tx: &Sender<i16>,
         mut write: impl FnMut(usize, i16, i16, i16),
-    ) {
+    ) -> usize {
+        // Input frames replaced with silence because none had arrived (buffer trials).
+        let mut missing = 0;
         if let Some(loader) = &mut self.live_updates {
             loader.apply_pending(&mut self.pedal_chain, pedal_rx);
         } else {
@@ -215,7 +224,10 @@ impl OutputRenderer {
             let block = &mut self.block[..len];
             let mut peak: i16 = 0;
             for sample in block.iter_mut() {
-                let raw = input_rx.try_recv().unwrap_or(0);
+                let raw = input_rx.try_recv().unwrap_or_else(|_| {
+                    missing += 1;
+                    0
+                });
                 *sample = if unity {
                     raw
                 } else {
@@ -227,7 +239,8 @@ impl OutputRenderer {
                 peak = peak.max(sample.saturating_abs()).max(raw_clip);
             }
             self.controls.record_input_peak(peak as f32 / i16::MAX as f32);
-            let dry_tap = self.controls.analysis_dry();
+            // The setup wizard's round-trip probe listens to the input before the pedals.
+            let dry_tap = self.controls.analysis_dry() || self.controls.probe_monitor();
             // The recorder's DI is independent of the tuner/visualizer selector.
             self.dry[..len].copy_from_slice(block);
             // Split DSP only at actual beat-one frames. The same clock creates
@@ -259,6 +272,7 @@ impl OutputRenderer {
             self.controls.count_analysis_samples(delivered);
             done += len;
         }
+        missing
     }
 }
 
@@ -294,7 +308,7 @@ impl<'a> OutputMix<'a> {
     }
 
     #[inline]
-    fn frame(&mut self, dry: i16, guitar: i16, click: i16, song: f32) -> f32 {
+    fn frame(&mut self, dry: i16, guitar: i16, click: i16, song: f32, speaker_tone: f32) -> f32 {
         let full = guitar as f32 / i16::MAX as f32 + click as f32 / i16::MAX as f32 + song;
         if let Some(block) = &self.recording {
             let processed = match block.source {
@@ -309,7 +323,8 @@ impl<'a> OutputMix<'a> {
                 self.recording = None;
             }
         }
-        (full * self.volume).clamp(-1.0, 1.0)
+        // The speaker-check tone has its own capped gain and is never recorded.
+        (full * self.volume + speaker_tone).clamp(-1.0, 1.0)
     }
 }
 
@@ -418,61 +433,57 @@ impl MetronomeClick {
     }
 }
 
-/// Mono capture for a sample type without a hand-written path: takes the
-/// first channel of each frame and converts it to `i16` through `f32`.
-fn build_typed_input_stream<T>(
+/// Convert and route the chosen hardware channel before the input gain, pedal
+/// chain and analysis taps. I16 is forwarded exactly, including full negative scale.
+fn build_typed_input_stream<T: Copy + cpal::SizedSample + Send + 'static>(
     device: &cpal::Device,
     config: cpal::StreamConfig,
     channels: u16,
     input_tx: Sender<i16>,
+    route: Arc<InputRoute>,
+    convert: impl Fn(T) -> i16 + Send + 'static,
     faults: FaultSink,
-) -> Result<cpal::Stream, cpal::Error>
-where
-    T: cpal::SizedSample + Send + 'static,
-    f32: cpal::FromSample<T>,
-{
+) -> Result<cpal::Stream, cpal::Error> {
     device.build_input_stream(
         config,
         move |data: &[T], _| {
-            for frame in data.chunks(channels.max(1) as usize) {
-                if let Some(&sample) = frame.first() {
-                    let value = <f32 as cpal::FromSample<T>>::from_sample_(sample);
-                    let sample_i16 = (value.clamp(-1.0, 1.0) * i16::MAX as f32) as i16;
-                    // Non-blocking, like the I16/F32 paths (see module docs).
-                    let _ = input_tx.try_send(sample_i16);
-                }
-            }
+            route.capture(data, channels, &convert, |sample| { let _ = input_tx.try_send(sample); });
         },
         move |err| faults.report(err),
         None,
     )
 }
 
-/// Builds a mono input stream for sample formats other than I16/F32 (which
-/// have their own paths), e.g. the 24-bit integer default of many ALSA
-/// hardware devices.
+fn sample_pcm<T>(sample: T) -> i16 where f32: cpal::FromSample<T> {
+    let value = <f32 as cpal::FromSample<T>>::from_sample_(sample);
+    (value.clamp(-1.0, 1.0) * i16::MAX as f32) as i16
+}
+
+/// All negotiated formats use the same channel selector and raw peak survey.
 fn build_converted_input_stream(
     device: &cpal::Device,
     config: cpal::StreamConfig,
     format: cpal::SampleFormat,
     channels: u16,
     input_tx: Sender<i16>,
+    route: Arc<InputRoute>,
     faults: FaultSink,
 ) -> Result<cpal::Stream, Box<dyn std::error::Error>> {
     use cpal::SampleFormat as F;
+    route.configure(channels);
     let stream = match format {
-        F::I8 => build_typed_input_stream::<i8>(device, config, channels, input_tx, faults)?,
-        F::I16 => build_typed_input_stream::<i16>(device, config, channels, input_tx, faults)?,
-        F::I24 => build_typed_input_stream::<cpal::I24>(device, config, channels, input_tx, faults)?,
-        F::I32 => build_typed_input_stream::<i32>(device, config, channels, input_tx, faults)?,
-        F::I64 => build_typed_input_stream::<i64>(device, config, channels, input_tx, faults)?,
-        F::U8 => build_typed_input_stream::<u8>(device, config, channels, input_tx, faults)?,
-        F::U16 => build_typed_input_stream::<u16>(device, config, channels, input_tx, faults)?,
-        F::U24 => build_typed_input_stream::<cpal::U24>(device, config, channels, input_tx, faults)?,
-        F::U32 => build_typed_input_stream::<u32>(device, config, channels, input_tx, faults)?,
-        F::U64 => build_typed_input_stream::<u64>(device, config, channels, input_tx, faults)?,
-        F::F32 => build_typed_input_stream::<f32>(device, config, channels, input_tx, faults)?,
-        F::F64 => build_typed_input_stream::<f64>(device, config, channels, input_tx, faults)?,
+        F::I8 => build_typed_input_stream::<i8>(device, config, channels, input_tx, route, sample_pcm, faults)?,
+        F::I16 => build_typed_input_stream::<i16>(device, config, channels, input_tx, route, std::convert::identity, faults)?,
+        F::I24 => build_typed_input_stream::<cpal::I24>(device, config, channels, input_tx, route, sample_pcm, faults)?,
+        F::I32 => build_typed_input_stream::<i32>(device, config, channels, input_tx, route, sample_pcm, faults)?,
+        F::I64 => build_typed_input_stream::<i64>(device, config, channels, input_tx, route, sample_pcm, faults)?,
+        F::U8 => build_typed_input_stream::<u8>(device, config, channels, input_tx, route, sample_pcm, faults)?,
+        F::U16 => build_typed_input_stream::<u16>(device, config, channels, input_tx, route, sample_pcm, faults)?,
+        F::U24 => build_typed_input_stream::<cpal::U24>(device, config, channels, input_tx, route, sample_pcm, faults)?,
+        F::U32 => build_typed_input_stream::<u32>(device, config, channels, input_tx, route, sample_pcm, faults)?,
+        F::U64 => build_typed_input_stream::<u64>(device, config, channels, input_tx, route, sample_pcm, faults)?,
+        F::F32 => build_typed_input_stream::<f32>(device, config, channels, input_tx, route, sample_pcm, faults)?,
+        F::F64 => build_typed_input_stream::<f64>(device, config, channels, input_tx, route, sample_pcm, faults)?,
         other => {
             return Err(crate::trf!("Unsupported input sample format: {other:?}", "Formato de amostra de entrada não suportado: {other:?}").into());
         }
@@ -513,10 +524,41 @@ fn extract_channels<T: Copy>(frame: &[T], channel_count: usize) -> Vec<T> {
     frame.iter().take(channel_count).copied().collect()
 }
 
+/// The actual CPAL output and its own speaker check / counters. Replacing
+/// the stream also replaces the request latch and all telemetry.
+pub struct OutputStream {
+    stream: cpal::Stream,
+    /// Negotiated (or requested, if unknown) output block at the actual rate.
+    pub(crate) nominal_period_secs: f32,
+    probe: Arc<OutputProbe>,
+}
+
+// Keep CPAL's usual stream operations (play, pause, etc.) available without
+// allowing replacement of just the device handle under an unrelated probe.
+impl std::ops::Deref for OutputStream {
+    type Target = cpal::Stream;
+    fn deref(&self) -> &Self::Target {
+        &self.stream
+    }
+}
+
+impl OutputStream {
+    /// Queue one quiet, finite speaker check (coalesces; never unmutes).
+    pub fn request_test_tone(&self) {
+        self.probe.request_test_tone();
+    }
+
+    /// Non-consuming. `None` when a callback was publishing; try next frame.
+    pub fn telemetry(&self) -> Option<OutputTelemetrySnapshot> {
+        self.probe.snapshot()
+    }
+}
+
 pub struct AudioSetup {
     /// `None` when the app runs without audio (see [`AudioSetup::without_audio`]).
+    pub(crate) input_route: Arc<InputRoute>,
     pub input_stream: Option<cpal::Stream>,
-    pub output_stream: Option<cpal::Stream>,
+    pub output_stream: Option<OutputStream>,
     pub(crate) input_faults: Option<Receiver<cpal::Error>>,
     pub(crate) output_faults: Option<Receiver<cpal::Error>>,
     pub input_tx: Sender<i16>,
@@ -559,6 +601,7 @@ impl AudioSetup {
         let (record_tx, record_rx) = record_channel();
         Self {
             input_stream: None,
+            input_route: Arc::default(),
             output_stream: None,
             input_faults: None,
             output_faults: None,
@@ -658,7 +701,9 @@ pub fn start_audio_processing_with_devices(
     // Canal para transferir áudio da captura (input) para a reprodução (output)
     let (input_tx, input_rx) = bounded::<i16>(4096);
 
-    let (stream, input_effective_frames) = build_mono_input(&input_device, input_config, buffer_frames, input_tx.clone())?;
+    let input_route = Arc::new(InputRoute::default());
+    let (stream, input_effective_frames, _) =
+        build_mono_input(&input_device, input_config, buffer_frames, input_tx.clone(), input_route.clone())?;
     let MonitoredStream { stream: input_stream, faults: input_faults } = stream;
 
     // Canal para passar atualizações de pedais para a thread de reprodução
@@ -697,6 +742,7 @@ pub fn start_audio_processing_with_devices(
 
     Ok(AudioSetup {
         input_stream: Some(input_stream),
+        input_route,
         output_stream: Some(output_stream),
         input_faults: Some(input_faults),
         output_faults: Some(output_faults),
@@ -726,12 +772,22 @@ fn build_output_stream(
     buffer_frames: u32,
     shared: OutputShared,
     initial_pedals: Vec<PedalInstance>,
-) -> Result<(MonitoredStream, Option<u32>), Box<dyn std::error::Error>> {
+) -> Result<(MonitoredStream<OutputStream>, Option<u32>), Box<dyn std::error::Error>> {
     let (faults, rx) = FaultSink::channel();
     let sample_format = config.sample_format();
     let (stream_config, effective_frames) = resolve_stream_config(&config, buffer_frames);
     let channels = stream_config.channels;
-    shared.song_player.set_output_rate(stream_config.sample_rate);
+    let rate = stream_config.sample_rate;
+    shared.song_player.set_output_rate(rate);
+    // Speaker check and callback telemetry (setup wizard), fresh for every stream.
+    let probe = Arc::new(OutputProbe::new(rate));
+    let callback_probe = probe.clone();
+    let error_probe = probe.clone();
+    let on_error = move |err: cpal::Error| {
+        error_probe.record_stream_error(matches!(err.kind(), cpal::ErrorKind::Xrun));
+        faults.report(err);
+    };
+    let mut tone = TestTone::new(rate);
     // Fixed scratch: even a host block larger than the requested buffer is
     // consumed in pieces without resizing on the device thread.
     let mut song_buffer = vec![0.0; OUTPUT_BLOCK_SAMPLES];
@@ -748,11 +804,14 @@ fn build_output_stream(
             move |data: &mut [$ty], _: &cpal::OutputCallbackInfo| {
                 let callback_start = Instant::now();
                 let frames = data.len() / channels_usize;
-                renderer.render_mixed(frames, &shared, &mut song_buffer, |i, out| {
+                let requested = callback_probe.take_test_tone_request();
+                let missing = renderer.render_mixed(frames, &shared, &mut song_buffer, &mut tone, requested, |i, out| {
                     let start = i * channels_usize;
                     data[start..start + channels_usize].fill($to_sample(out));
                 });
-                shared.last_output_callback_ns.store(callback_start.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                let work_ns = callback_start.elapsed().as_nanos() as u64;
+                shared.last_output_callback_ns.store(work_ns, Ordering::Relaxed);
+                callback_probe.finish_callback(frames, work_ns, missing);
             }
         };
     }
@@ -761,13 +820,13 @@ fn build_output_stream(
         cpal::SampleFormat::I16 => device.build_output_stream(
             stream_config,
             callback!(i16, |v: f32| (v * i16::MAX as f32) as i16),
-            move |err| faults.report(err),
+            on_error,
             None,
         )?,
         cpal::SampleFormat::F32 => device.build_output_stream(
             stream_config,
             callback!(f32, |v: f32| v),
-            move |err| faults.report(err),
+            on_error,
             None,
         )?,
         other => return Err(crate::trf!(
@@ -776,7 +835,8 @@ fn build_output_stream(
         ).into()),
     };
 
-    Ok((MonitoredStream { stream, faults: rx }, effective_frames))
+    let nominal_period_secs = effective_frames.unwrap_or(buffer_frames) as f32 / rate.max(1) as f32;
+    Ok((MonitoredStream { stream: OutputStream { stream, nominal_period_secs, probe }, faults: rx }, effective_frames))
 }
 
 /// The output stream's processing without a device, run on demand: for
@@ -788,6 +848,8 @@ fn build_output_stream(
 pub struct OfflineOutput {
     renderer: OutputRenderer,
     shared: OutputShared,
+    tone: TestTone,
+    tone_requested: bool,
     song_buffer: Vec<f32>,
     out: Vec<f32>,
 }
@@ -795,20 +857,27 @@ pub struct OfflineOutput {
 impl OfflineOutput {
     pub fn new(setup: &AudioSetup, initial_pedals: Vec<PedalInstance>) -> Self {
         let shared = setup.output_shared();
-        shared.song_player.set_output_rate(GLOBAL_CONFIG.sample_rate as u32);
+        let rate = GLOBAL_CONFIG.sample_rate as u32;
+        shared.song_player.set_output_rate(rate);
         let metronome_click =
             MetronomeClick::new(shared.metronome_running.clone(), shared.metronome_bpm.clone(), shared.controls.clone());
         let renderer =
             OutputRenderer::new(PedalChain::from_live_description(initial_pedals), metronome_click, shared.controls.clone());
-        Self { renderer, shared, song_buffer: vec![0.0; OUTPUT_BLOCK_SAMPLES], out: Vec::new() }
+        Self { renderer, shared, tone: TestTone::new(rate), tone_requested: false, song_buffer: vec![0.0; OUTPUT_BLOCK_SAMPLES], out: Vec::new() }
+    }
+
+    /// Exercise the same one-shot speaker check without opening a device.
+    pub fn request_test_tone(&mut self) {
+        self.tone_requested = true;
     }
 
     /// Renders `frames` mono samples of what the speakers get (-1..1), as
-    /// one output callback would.
+    /// one output callback would. Never publishes hardware telemetry.
     pub fn render(&mut self, frames: usize) -> &[f32] {
         self.out.resize(frames, 0.0);
         let out = &mut self.out;
-        self.renderer.render_mixed(frames, &self.shared, &mut self.song_buffer, |i, sample| out[i] = sample);
+        let requested = std::mem::take(&mut self.tone_requested);
+        self.renderer.render_mixed(frames, &self.shared, &mut self.song_buffer, &mut self.tone, requested, |i, sample| out[i] = sample);
         &self.out
     }
 }
@@ -817,11 +886,23 @@ impl OutputRenderer {
     /// Shared by CPAL and the offline fixture. Sample the recording gate once
     /// for the whole callback. Refill fixed-size song scratch only as needed;
     /// a guitar-only take never even attempts the tab engine's try_lock.
-    fn render_mixed(&mut self, frames: usize, shared: &OutputShared, song: &mut [f32], mut write: impl FnMut(usize, f32)) {
+    /// Returns the number of input frames that had to be replaced with silence.
+    fn render_mixed(
+        &mut self,
+        frames: usize,
+        shared: &OutputShared,
+        song: &mut [f32],
+        tone: &mut TestTone,
+        tone_requested: bool,
+        mut write: impl FnMut(usize, f32),
+    ) -> usize {
         let mut mix = OutputMix::new(&shared.controls, &shared.record_tx);
+        let probe_only = shared.controls.probe_monitor();
+        let volume = shared.controls.effective_volume();
+        tone.begin_callback(tone_requested && !probe_only, if probe_only { 0.0 } else { volume });
         let (mut start, mut end) = (0, 0);
         let mut peak = 0.0_f32;
-        self.render(frames, &shared.pedal_rx, &shared.input_rx, &shared.audio_tx, |i, dry, guitar, click| {
+        let missing = self.render(frames, &shared.pedal_rx, &shared.input_rx, &shared.audio_tx, |i, dry, guitar, click| {
             if i == end {
                 start = i;
                 end = frames.min(start + song.len());
@@ -832,11 +913,16 @@ impl OutputRenderer {
                     shared.song_player.try_render(samples);
                 }
             }
-            let sample = mix.frame(dry, guitar, click, song[i - start]);
+            let mixed = mix.frame(dry, guitar, click, song[i - start], tone.next_sample());
+            // Never feed a loopback cable/microphone back to the speakers while checking
+            // the round trip: only the (capped) latency pulse plays. The wizard stops the
+            // metronome before requesting pulses.
+            let sample = if probe_only { click as f32 / i16::MAX as f32 * 0.25 * volume.min(1.0) } else { mixed };
             peak = peak.max(sample.abs());
             write(i, sample);
         });
         shared.controls.record_output_peak(peak);
+        missing
     }
 }
 
@@ -851,14 +937,14 @@ fn default_device_named(default: Option<cpal::Device>, device_name: &str) -> Opt
 /// Finds the named output device, builds a fresh output stream for it (seeded with
 /// `initial_pedals` so the pedal chain doesn't reset to empty), requesting
 /// `buffer_frames` as the callback buffer size, and starts it playing. The new
-/// stream shares everything in `shared` with the one it replaces, including the
-/// callback timing the UI's CPU meter reads.
+/// stream shares the signal path in `shared`, but owns fresh telemetry and
+/// has no pending test-tone request.
 pub fn switch_output_device(
     device_name: &str,
     buffer_frames: u32,
     shared: OutputShared,
     initial_pedals: Vec<PedalInstance>,
-) -> Result<cpal::Stream, String> {
+) -> Result<OutputStream, String> {
     switch_output_monitored(device_name, buffer_frames, shared, initial_pedals).map(|s| s.stream)
 }
 
@@ -867,14 +953,13 @@ pub(crate) fn switch_output_monitored(
     buffer_frames: u32,
     shared: OutputShared,
     initial_pedals: Vec<PedalInstance>,
-) -> Result<MonitoredStream, String> {
+) -> Result<MonitoredStream<OutputStream>, String> {
     let host = cpal::default_host();
-    let devices = host.output_devices().map_err(|e| e.to_string())?;
-    let device = devices
-        .into_iter()
-        .find(|d| d.to_string() == device_name)
-        .or_else(|| default_device_named(host.default_output_device(), device_name))
-        .ok_or_else(|| crate::shared::i18n::tr("Output device not found", "Dispositivo de saída não encontrado").to_string())?;
+    let device = match default_device_named(host.default_output_device(), device_name) {
+        Some(default) => default,
+        None => host.output_devices().map_err(|e| e.to_string())?.into_iter().find(|d| d.to_string() == device_name)
+            .ok_or_else(|| crate::shared::i18n::tr("Output device not found", "Dispositivo de saída não encontrado").to_string())?,
+    };
 
     let target_sample_rate = GLOBAL_CONFIG.sample_rate as u32;
     let config = find_best_config(&device, target_sample_rate, false).map_err(|e| e.to_string())?;
@@ -897,25 +982,27 @@ pub fn switch_input_device(
     buffer_frames: u32,
     input_tx: Sender<i16>,
 ) -> Result<cpal::Stream, String> {
-    switch_input_monitored(device_name, buffer_frames, input_tx).map(|s| s.stream)
+    switch_input_monitored(device_name, buffer_frames, input_tx, Arc::default()).map(|(s, _)| s.stream)
 }
 
+/// Also returns the input side's buffer period: the two devices need not accept
+/// the same frame count or negotiate the same rate.
 pub(crate) fn switch_input_monitored(
     device_name: &str,
     buffer_frames: u32,
     input_tx: Sender<i16>,
-) -> Result<MonitoredStream, String> {
+    route: Arc<InputRoute>,
+) -> Result<(MonitoredStream, f32), String> {
     let host = cpal::default_host();
-    let devices = host.input_devices().map_err(|e| e.to_string())?;
-    let device = devices
-        .into_iter()
-        .find(|d| d.to_string() == device_name)
-        .or_else(|| default_device_named(host.default_input_device(), device_name))
-        .ok_or_else(|| crate::shared::i18n::tr("Input device not found", "Dispositivo de entrada não encontrado").to_string())?;
+    let device = match default_device_named(host.default_input_device(), device_name) {
+        Some(default) => default,
+        None => host.input_devices().map_err(|e| e.to_string())?.into_iter().find(|d| d.to_string() == device_name)
+            .ok_or_else(|| crate::shared::i18n::tr("Input device not found", "Dispositivo de entrada não encontrado").to_string())?,
+    };
 
     let target_sample_rate = GLOBAL_CONFIG.sample_rate as u32;
     let config = find_best_config(&device, target_sample_rate, true).map_err(|e| e.to_string())?;
-    build_mono_input(&device, config, buffer_frames, input_tx).map(|(s, _)| s)
+    build_mono_input(&device, config, buffer_frames, input_tx, route).map(|(s, _, period)| (s, period))
 }
 
 fn build_mono_input(
@@ -923,48 +1010,18 @@ fn build_mono_input(
     config: cpal::SupportedStreamConfig,
     buffer_frames: u32,
     input_tx: Sender<i16>,
-) -> Result<(MonitoredStream, Option<u32>), String> {
+    route: Arc<InputRoute>,
+) -> Result<(MonitoredStream, Option<u32>, f32), String> {
     let (faults, rx) = FaultSink::channel();
     let sample_format = config.sample_format();
     let (stream_config, effective_frames) = resolve_stream_config(&config, buffer_frames);
     let channels = stream_config.channels;
-
-    let stream = match sample_format {
-        cpal::SampleFormat::I16 => device
-            .build_input_stream(
-                stream_config,
-                move |data: &[i16], _| {
-                    for frame in data.chunks(channels as usize) {
-                        if let Some(&sample) = frame.first() {
-                            let _ = input_tx.try_send(sample);
-                        }
-                    }
-                },
-                move |err| faults.report(err),
-                None,
-            )
-            .map_err(|e| e.to_string())?,
-        cpal::SampleFormat::F32 => device
-            .build_input_stream(
-                stream_config,
-                move |data: &[f32], _| {
-                    for frame in data.chunks(channels as usize) {
-                        if let Some(&sample) = frame.first() {
-                            let sample_i16 = (sample.clamp(-1.0, 1.0) * i16::MAX as f32) as i16;
-                            let _ = input_tx.try_send(sample_i16);
-                        }
-                    }
-                },
-                move |err| faults.report(err),
-                None,
-            )
-            .map_err(|e| e.to_string())?,
-        other => build_converted_input_stream(device, stream_config, other, channels, input_tx, faults)
-            .map_err(|e| e.to_string())?,
-    };
-
+    let period = effective_frames.unwrap_or(buffer_frames) as f32 / stream_config.sample_rate.max(1) as f32;
+    // Every format goes through the same channel selector (multichannel interfaces).
+    let stream = build_converted_input_stream(device, stream_config, sample_format, channels, input_tx, route, faults)
+        .map_err(|e| e.to_string())?;
     stream.play().map_err(|e| e.to_string())?;
-    Ok((MonitoredStream { stream, faults: rx }, effective_frames))
+    Ok((MonitoredStream { stream, faults: rx }, effective_frames, period))
 }
 
 /// Selects a configuration at exactly `target_sample_rate` for the mono engine.
@@ -1342,15 +1399,16 @@ mod tests {
             controls.clone(),
         );
         let mut renderer = OutputRenderer::new(PedalChain::new(), metronome, controls.clone());
-        for s in [10, 20, 30] {
+        for s in [10, 0, 30] {
             input_tx.send(s).unwrap();
         }
         let mut out = [99i16; 5];
-        renderer.render(5, &pedal_rx, &input_rx, &audio_tx, |i, _, s, click| {
+        let missing = renderer.render(5, &pedal_rx, &input_rx, &audio_tx, |i, _, s, click| {
             assert_eq!(click, 0);
             out[i] = s;
         });
-        assert_eq!(out, [10, 20, 30, 0, 0]);
+        assert_eq!(out, [10, 0, 30, 0, 0]);
+        assert_eq!(missing, 2, "a received silent frame is not input starvation");
         assert!((controls.take_input_peak() - 30.0 / i16::MAX as f32).abs() < 1e-6);
     }
 
@@ -1590,12 +1648,12 @@ mod tests {
         let (tx, rx) = record_channel();
         controls.set_output_volume(0.5);
         controls.set_record_source(Some(RecordSource::Mix));
-        let out = OutputMix::new(&controls, &tx).frame(1, half, 0, 0.25);
+        let out = OutputMix::new(&controls, &tx).frame(1, half, 0, 0.25, 0.0);
         assert!((out - 0.375).abs() < 1e-3);
         assert_eq!(rx.pop().unwrap().processed, half + 8191);
         controls.set_record_source(Some(RecordSource::Guitar));
         controls.set_muted(true);
-        assert_eq!(OutputMix::new(&controls, &tx).frame(i16::MIN, half, half, 0.25), 0.0);
+        assert_eq!(OutputMix::new(&controls, &tx).frame(i16::MIN, half, half, 0.25, 0.0), 0.0);
         assert_eq!(rx.pop().unwrap(), RecordFrame { dry: i16::MIN, processed: half });
     }
 

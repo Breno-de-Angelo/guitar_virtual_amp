@@ -277,6 +277,59 @@ mod tests {
     }
 
     #[test]
+    fn onboarding_measures_the_real_mixer_through_a_delayed_offline_return() {
+        use crate::backend::capture::{AudioSetup, OfflineOutput};
+        const RATE: usize = 48_000;
+        const BLOCK: usize = 128;
+        const DELAY: usize = 1776; // 37.000 ms in the simulated cable
+        let (tx, rx) = crossbeam::channel::bounded(BLOCK);
+        let setup = AudioSetup::without_audio(tx);
+        let mut output = OfflineOutput::new(&setup, Vec::new());
+        setup.controls.set_analysis_dry(false);
+        setup.controls.set_output_volume(4.0);
+        setup.controls.set_probe_monitor(true);
+        let mut probe = LatencyProbe::new(RATE as f64);
+        probe.start(0);
+        let mut cable = VecDeque::from(vec![0i16; DELAY]);
+        let mut sounding_blocks = 0;
+        let mut peak = 0.0f32;
+        for _ in 0..(PULSES * RATE / BLOCK) {
+            for _ in 0..BLOCK { setup.input_tx.try_send(cable.pop_front().unwrap()).unwrap(); }
+            let speakers = output.render(BLOCK);
+            if speakers.iter().any(|v| *v != 0.0) { sounding_blocks += 1; }
+            for &v in speakers {
+                peak = peak.max(v.abs());
+                cable.push_back((v * 0.6 * i16::MAX as f32) as i16);
+            }
+            let input: Vec<_> = rx.try_iter().map(|s| f32::from(s) / f32::from(i16::MAX)).collect();
+            assert_eq!(input.len(), BLOCK);
+            // Fast-forward only the wall-clock wait between pulses. Emission,
+            // delivery indices, the 600 ms listen windows and detection are real.
+            if probe.next_pulse_at.is_some() { probe.next_pulse_at = Some(Instant::now()); }
+            probe.feed(&input, &setup.controls);
+            if !probe.running() { break; }
+        }
+        let ProbeState::Done { latency_secs, heard } = probe.state() else { panic!("{:?}", probe.state()); };
+        println!("offline return: actual 37.000 ms, measured {:.3} ms, {heard} pulses, speaker peak {peak:.5} FS", latency_secs * 1000.0);
+        assert_eq!(*heard, PULSES);
+        assert_eq!(sounding_blocks, PULSES, "returned pulses never feed back to the output");
+        assert!((latency_secs * RATE as f64 - DELAY as f64).abs() <= 3.0);
+        assert!((0.124..=0.1251).contains(&peak));
+    }
+
+    #[test]
+    fn onboarding_latency_stops_if_analysis_disappears_after_pulse_went_out() {
+        let controls = AudioControls::default();
+        let mut probe = LatencyProbe::new(48_000.0);
+        probe.start(0);
+        probe.pending = Some(0);
+        probe.requested_at = Instant::now() - Duration::from_secs(4);
+        probe.feed(&[], &controls);
+        assert!(matches!(probe.state(), ProbeState::Failed(_)));
+        assert!(!probe.running());
+    }
+
+    #[test]
     fn silence_fails_with_advice() {
         let controls = AudioControls::default();
         let mut probe = LatencyProbe::new(1000.0);

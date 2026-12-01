@@ -7,6 +7,8 @@
 
 mod midi_control;
 use midi_control::MidiRig;
+mod setup;
+use crate::frontend::ui::onboarding::Onboarding;
 
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -266,6 +268,7 @@ pub struct AudioApp {
     analyzer: AnalyzerPage,
     pedalboard: PedalboardPage,
     settings_page: SettingsPage,
+    onboarding: Onboarding,
     tab_panel: TabPlayerPanel,
     spotify_panel: SpotifyPanel,
     page: Page,
@@ -377,6 +380,7 @@ impl AudioApp {
             analyzer: AnalyzerPage::new(),
             pedalboard: PedalboardPage::default(),
             settings_page: SettingsPage::new(setup.song_player.clone()),
+            onboarding: Onboarding::new(&settings),
             tab_panel: TabPlayerPanel::new(setup.song_player.clone(), &settings),
             spotify_panel: SpotifyPanel::new(),
             page: settings
@@ -432,6 +436,13 @@ impl AudioApp {
     /// Saves the settings soon (debounced, for continuous controls).
     fn save_soon(&mut self) {
         self.save_due = Some(Instant::now() + Duration::from_millis(600));
+    }
+
+    fn flush_pending_settings(&mut self) {
+        if self.save_due.is_some_and(|due| Instant::now() >= due) {
+            self.save_due = None;
+            save_settings(&self.settings);
+        }
     }
 
     fn toast(&mut self, text: impl Into<String>, error: bool) {
@@ -1193,6 +1204,7 @@ impl AudioApp {
                     muted,
                     self.recorder.is_recording(),
                 );
+                if out.open_onboarding { self.open_sound_check(); }
                 if out.levels_changed {
                     self.apply_levels();
                 }
@@ -1225,8 +1237,8 @@ impl AudioApp {
     }
 }
 
-impl eframe::App for AudioApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+impl AudioApp {
+    fn draw_frame(&mut self, ctx: &egui::Context) {
         // Whatever changes the chain this frame (pages, presets, MIDI,
         // shortcuts) is found by comparing with this at the end.
         let frame_start_chain = self.pedal_chain.clone();
@@ -1254,6 +1266,7 @@ impl eframe::App for AudioApp {
                 Err(error) => self.toast(error, true),
             }
         }
+        self.poll_sound_check(&fresh);
 
         // Pages may turn the dry tap on through the settings (the guitar
         // calibration records the guitar before the pedals).
@@ -1293,6 +1306,12 @@ impl eframe::App for AudioApp {
             self.toggle_recording();
         }
 
+        if self.onboarding.open {
+            self.sound_check(ctx, &frame_start_chain);
+            self.flush_pending_settings();
+            ctx.request_repaint();
+            return;
+        }
         let mut chain_changed = self.poll_midi();
         if ctx.input(|i| i.viewport().close_requested()) && self.tab_panel.guard_editor_close() {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
@@ -1362,13 +1381,17 @@ impl eframe::App for AudioApp {
 
         if self.show_shortcuts {
             let mut open = true;
+            let mut setup = false;
             egui::Window::new(tr("Keyboard shortcuts", "Atalhos de teclado"))
                 .id(egui::Id::new("shortcuts_window")).open(&mut open).collapsible(false).resizable(false)
                 .default_width((ctx.screen_rect().width() - 48.0).clamp(160.0, 560.0))
                 .vscroll(true).max_height((ctx.screen_rect().height() - 120.0).max(100.0)).show(ctx, |ui| {
+                    setup = ui.button(tr("Sound check…", "Passagem de som…")).clicked();
+                    ui.separator();
                     shortcuts_grid(ui);
                 });
             self.show_shortcuts = open;
+            if setup { self.open_sound_check(); }
         }
 
         if let Some(toast) = &self.toast {
@@ -1415,12 +1438,16 @@ impl eframe::App for AudioApp {
 
         chain_changed |= crate::frontend::ui::pedals::take_file_reload(ctx);
         self.finish_frame(&frame_start_chain, chain_changed);
-        if self.save_due.is_some_and(|due| Instant::now() >= due) {
-            self.save_due = None;
-            save_settings(&self.settings);
-        }
+        self.flush_pending_settings();
 
         ctx.request_repaint();
+    }
+
+}
+
+impl eframe::App for AudioApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.update_with_setup_saves(ctx);
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {

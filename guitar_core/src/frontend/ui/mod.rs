@@ -21,3 +21,4 @@ pub mod tab_start;
 pub mod tab_view;
 pub mod widgets;
 pub mod midi_settings;
+pub(crate) mod onboarding;

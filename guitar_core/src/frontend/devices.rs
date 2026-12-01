@@ -8,7 +8,12 @@ use cpal::traits::HostTrait;
 use crossbeam::channel::{Receiver, Sender, TryRecvError, bounded};
 use eframe::egui::{self, RichText, Ui};
 
-use crate::backend::capture::{AudioSetup, INPUT_BACKLOG_SAMPLES, OutputShared, switch_input_monitored, switch_output_monitored};
+use std::sync::Arc;
+
+use crate::backend::capture::{
+    AudioSetup, INPUT_BACKLOG_SAMPLES, InputRoute, OutputShared, OutputStream, OutputTelemetrySnapshot, switch_input_monitored,
+    switch_output_monitored,
+};
 use crate::backend::stream_fault::MonitoredStream;
 use crate::frontend::style::{self, Palette};
 use crate::shared::i18n::tr;
@@ -17,13 +22,16 @@ use crate::shared::config::{BUFFER_SIZE_OPTIONS_FRAMES, GLOBAL_CONFIG};
 use crate::shared::pedals::PedalInstance;
 use crate::shared::settings::{AppSettings, save_settings};
 
-type StreamResult = Result<MonitoredStream, String>;
 
 /// Only one worker may replace streams, even when it replaces just one side.
+type InputResult = Result<(MonitoredStream, f32), String>;
+type OutputResult = Result<MonitoredStream<OutputStream>, String>;
+
 enum PendingSwitch {
-    Input(Receiver<StreamResult>),
-    Output(Receiver<StreamResult>),
-    Both(Receiver<(StreamResult, StreamResult)>),
+    Input(Receiver<InputResult>),
+    Output(Receiver<OutputResult>),
+    /// Also the requested frames, to remember the joined buffer estimate.
+    Both(Receiver<(InputResult, OutputResult)>, u32),
 }
 
 fn is_valid_device(name: &str, input: bool) -> bool {
@@ -186,7 +194,15 @@ pub struct DeviceManager {
     pub available_outputs: Vec<String>,
     pub selected_output: String,
     input_stream: Option<cpal::Stream>,
-    output_stream: Option<cpal::Stream>,
+    output_stream: Option<OutputStream>,
+    /// Which hardware channel of a multichannel interface carries the guitar.
+    pub(super) input_route: Arc<InputRoute>,
+    channel_preferences: std::collections::BTreeMap<String, u16>,
+    /// The configured periods from the most recently joined pair (also while
+    /// auditioning). Reuse this on Apply so calibration has the same baseline after restart.
+    joined_buffer_estimate: Option<(u32, f32)>,
+    /// Manual reconfiguration invalidates a wizard measurement, even on the same devices.
+    pub(super) manual_revision: u64,
     input_faults: Option<Receiver<cpal::Error>>,
     output_faults: Option<Receiver<cpal::Error>>,
     input_tx: Sender<i16>,
@@ -232,6 +248,10 @@ impl DeviceManager {
             selected_output,
             input_stream: setup.input_stream.take(),
             output_stream: setup.output_stream.take(),
+            input_route: setup.input_route.clone(),
+            channel_preferences: settings.input_channels.clone(),
+            joined_buffer_estimate: None,
+            manual_revision: 0,
             input_faults: setup.input_faults.take(),
             output_faults: setup.output_faults.take(),
             input_tx: setup.input_tx.clone(),
@@ -284,6 +304,20 @@ impl DeviceManager {
         self.input_stream.is_some() && self.output_stream.is_some()
     }
 
+    /// Queue one speaker check on the current output only. False when no
+    /// output is installed; no request is saved for a later device.
+    pub fn request_test_tone(&self) -> bool {
+        let Some(output) = self.output_stream.as_ref() else { return false };
+        output.request_test_tone();
+        true
+    }
+
+    /// Nonblocking cumulative stats for the installed output. `None` if
+    /// there is no output or publication raced this read; poll next frame.
+    pub fn output_telemetry(&self) -> Option<OutputTelemetrySnapshot> {
+        self.output_stream.as_ref()?.telemetry()
+    }
+
     /// What the streams are doing. The top bar shows `short_label()` in
     /// place of the latency and DSP load when it isn't `Running`.
     pub fn status(&self) -> AudioStatus {
@@ -306,11 +340,19 @@ impl DeviceManager {
 
     fn poll_switch(&mut self) {
         let Some(pending) = &self.switching else { return };
-        let result = match pending {
-            PendingSwitch::Input(rx) => rx.try_recv().map(|input| (Some(input), None)),
-            PendingSwitch::Output(rx) => rx.try_recv().map(|output| (None, Some(output))),
-            PendingSwitch::Both(rx) => rx.try_recv().map(|(input, output)| (Some(input), Some(output))),
+        let (result, joined) = match pending {
+            PendingSwitch::Input(rx) => (rx.try_recv().map(|input| (Some(input), None)), None),
+            PendingSwitch::Output(rx) => (rx.try_recv().map(|output| (None, Some(output))), None),
+            PendingSwitch::Both(rx, frames) => (rx.try_recv().map(|(input, output)| (Some(input), Some(output))), Some(*frames)),
         };
+        // Both opened: remember the configured round trip for this request.
+        if let (Some(frames), Ok((Some(Ok((_, input_period))), Some(Ok(out))))) = (joined, &result) {
+            let latency = input_period + out.stream.nominal_period_secs;
+            self.joined_buffer_estimate = Some((frames, latency));
+            if frames == self.buffer_frames {
+                self.configured_latency_secs = latency;
+            }
+        }
         match result {
             Err(TryRecvError::Empty) => return,
             Err(TryRecvError::Disconnected) => {
@@ -326,7 +368,7 @@ impl DeviceManager {
                 if keep_other_failure && let Some(previous) = self.error.take() { errors.push(previous); }
                 if let Some(input) = input {
                     match input {
-                        Ok(live) => {
+                        Ok((live, _)) => {
                             self.input_stream = Some(live.stream);
                             self.input_faults = Some(live.faults);
                         }
@@ -375,19 +417,16 @@ impl DeviceManager {
             *pending = None;
         }
         let mut reasons = Vec::new();
-        for (stream, faults, input) in [
-            (&mut self.input_stream, &mut self.input_faults, true),
-            (&mut self.output_stream, &mut self.output_faults, false),
-        ] {
-            if let Some(error) = faults.as_ref().and_then(|rx| rx.try_recv().ok()) {
-                *faults = None;
-                *stream = None; // Only the failed side. Never tear a stream down in its callback.
-                reasons.push(if input {
-                    trf!("Input device stopped: {error}", "O dispositivo de entrada parou: {error}")
-                } else {
-                    trf!("Output device stopped: {error}", "O dispositivo de saída parou: {error}")
-                });
-            }
+        // Only the failed side. Never tear a stream down in its callback.
+        if let Some(error) = self.input_faults.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            self.input_faults = None;
+            self.input_stream = None;
+            reasons.push(trf!("Input device stopped: {error}", "O dispositivo de entrada parou: {error}"));
+        }
+        if let Some(error) = self.output_faults.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            self.output_faults = None;
+            self.output_stream = None;
+            reasons.push(trf!("Output device stopped: {error}", "O dispositivo de saída parou: {error}"));
         }
         if reasons.is_empty() { return false; }
         reasons.push(tr("Check the device and press Retry.", "Confira o dispositivo e clique em Tentar de novo.").into());
@@ -399,23 +438,63 @@ impl DeviceManager {
         if !self.begin_switch() {
             return;
         }
+        self.manual_revision = self.manual_revision.wrapping_add(1);
         self.selected_input = name;
         settings.input_device = Some(self.selected_input.clone());
         save_settings(settings);
+        self.spawn_input();
+    }
+
+    fn spawn_input(&mut self) {
         self.input_stream = None;
         self.input_faults = None;
+        self.joined_buffer_estimate = None;
+        let route = self.fresh_input_route();
         let (tx, rx) = bounded(1);
         let (name, frames, input_tx) = (self.selected_input.clone(), self.buffer_frames, self.input_tx.clone());
         std::thread::spawn(move || {
-            let _ = tx.send(switch_input_monitored(&name, frames, input_tx));
+            let _ = tx.send(switch_input_monitored(&name, frames, input_tx, route));
         });
         self.switching = Some(PendingSwitch::Input(rx));
+    }
+
+    fn fresh_input_route(&mut self) -> Arc<InputRoute> {
+        self.input_route = Arc::default();
+        self.input_route.restore(self.channel_preferences.get(&self.selected_input).copied().unwrap_or(0));
+        self.input_route.clone()
+    }
+
+    /// Changes just the mono tap on the next input callback. No device negotiation,
+    /// pedal-chain rebuild or gain change. Don't apply one interface's jack to another.
+    pub(super) fn choose_input_channel(&mut self, index: u16, settings: &mut AppSettings) {
+        if self.busy() || self.selected_input.is_empty() || !self.input_route.select(index) { return; }
+        if index == 0 { self.channel_preferences.remove(&self.selected_input); }
+        else { self.channel_preferences.insert(self.selected_input.clone(), index); }
+        settings.input_channels.clone_from(&self.channel_preferences);
+        save_settings(settings);
+    }
+
+    /// Reconnect just the guitar input, without rebuilding an output that owns a loop.
+    pub(super) fn retry_input_only(&mut self) {
+        if !self.begin_switch() { return; }
+        self.manual_revision = self.manual_revision.wrapping_add(1);
+        self.spawn_input();
+    }
+
+    /// Called once, before the first frame, by launchers that start without
+    /// streams: open the saved/default devices on the worker.
+    pub(super) fn connect_after_discovery(&mut self, chain: &[PedalInstance]) {
+        if self.begin_switch() {
+            self.rebuild_both(self.buffer_frames, chain);
+        }
     }
 
     pub fn switch_output(&mut self, name: String, chain: &[PedalInstance], settings: &mut AppSettings) {
         if !self.begin_switch() {
             return;
         }
+        self.manual_revision = self.manual_revision.wrapping_add(1);
+        self.joined_buffer_estimate = None;
         self.selected_output = name;
         settings.output_device = Some(self.selected_output.clone());
         save_settings(settings);
@@ -435,12 +514,26 @@ impl DeviceManager {
         if !self.begin_switch() {
             return;
         }
+        self.manual_revision = self.manual_revision.wrapping_add(1);
+        self.remember_buffer(frames, frames as f64 / f64::from(GLOBAL_CONFIG.sample_rate), settings);
+        self.rebuild_both(frames, chain);
+    }
+
+    /// Prefer the joined streams' configured estimate, as at next startup.
+    /// If unavailable, use the measured output period as a symmetric estimate.
+    pub(super) fn remember_buffer(&mut self, frames: u32, output_period_secs: f64, settings: &mut AppSettings) {
         self.buffer_frames = frames;
-        // The background rebuild may clamp this to what the device supports.
-        self.configured_latency_secs = 2.0 * frames as f32 / GLOBAL_CONFIG.sample_rate;
+        self.configured_latency_secs = self.joined_buffer_estimate.filter(|(request, _)| *request == frames)
+            .map_or((2.0 * output_period_secs) as f32, |(_, latency)| latency);
         settings.buffer_frames = Some(frames);
         save_settings(settings);
-        self.rebuild_both(chain);
+    }
+
+    /// Reopen without changing the committed request, latency estimate or settings file.
+    pub(super) fn preview_buffer(&mut self, frames: u32, chain: &[PedalInstance]) {
+        if self.begin_switch() {
+            self.rebuild_both(frames, chain);
+        }
     }
 
     /// Reopens both streams (after an error, or a device was plugged in).
@@ -448,6 +541,7 @@ impl DeviceManager {
         if !self.begin_switch() {
             return;
         }
+        self.manual_revision = self.manual_revision.wrapping_add(1);
         self.available_inputs = list_devices(true);
         self.available_outputs = list_devices(false);
         if !self.available_inputs.contains(&self.selected_input) {
@@ -456,26 +550,30 @@ impl DeviceManager {
         if !self.available_outputs.contains(&self.selected_output) {
             self.selected_output = default_device(false).unwrap_or_default();
         }
-        self.rebuild_both(chain);
+        self.rebuild_both(self.buffer_frames, chain);
     }
 
-    fn rebuild_both(&mut self, chain: &[PedalInstance]) {
+    fn rebuild_both(&mut self, frames: u32, chain: &[PedalInstance]) {
         self.input_stream = None;
         self.input_faults = None;
         self.output_stream = None;
         self.output_faults = None;
+        let route = self.fresh_input_route();
         let (tx, rx) = bounded(1);
-        let (input, output, frames) = (self.selected_input.clone(), self.selected_output.clone(), self.buffer_frames);
+        let (input, output) = (self.selected_input.clone(), self.selected_output.clone());
         let (input_tx, shared, chain) = (self.input_tx.clone(), self.shared.clone(), chain.to_vec());
         std::thread::spawn(move || {
-            let input_res = switch_input_monitored(&input, frames, input_tx);
+            let input_res = switch_input_monitored(&input, frames, input_tx, route);
             let output_res = switch_output_monitored(&output, frames, shared, chain);
             let _ = tx.send((input_res, output_res));
         });
-        self.switching = Some(PendingSwitch::Both(rx));
+        self.switching = Some(PendingSwitch::Both(rx, frames));
     }
 
-    fn refresh(&mut self, input: bool) {
+    pub(super) fn refresh(&mut self, input: bool) {
+        if (if input { &self.refreshing_inputs } else { &self.refreshing_outputs }).is_some() {
+            return;
+        }
         let (tx, rx) = bounded(1);
         std::thread::spawn(move || {
             let _ = tx.send(list_devices(input));
@@ -607,7 +705,7 @@ impl DeviceManager {
             ui.end_row();
 
             ui.label("Buffer");
-            if matches!(self.switching, Some(PendingSwitch::Both(_))) {
+            if matches!(self.switching, Some(PendingSwitch::Both(..))) {
                 ui.horizontal(|ui| {
                     ui.spinner();
                     ui.label(tr("Applying...", "Aplicando..."));
@@ -640,6 +738,17 @@ impl DeviceManager {
             ui.label("");
             ui.end_row();
         });
+        // A multichannel interface: which input carries the guitar (no stream rebuild).
+        if matches!(self.status(), AudioStatus::Running | AudioStatus::NoOutput) {
+            let count = self.input_route.count();
+            if count > 1 {
+                let mut index = usize::from(self.input_route.selected());
+                if egui::ComboBox::new("settings_input_channel", tr("Input channel", "Canal de entrada")).width(95.0)
+                    .show_index(ui, &mut index, usize::from(count), |i| trf!("Input {}", "Entrada {}", i + 1)).changed() {
+                    self.choose_input_channel(index as u16, settings);
+                }
+            }
+        }
         // The live numbers only while both streams run; the problem box
         // above covers the rest, and the grid's spinners a switch.
         if self.status().is_running() {
@@ -668,6 +777,10 @@ mod tests {
             selected_output: "output".into(),
             input_stream: None,
             output_stream: None,
+            input_route: Arc::default(),
+            channel_preferences: Default::default(),
+            joined_buffer_estimate: None,
+            manual_revision: 0,
             input_faults: None,
             output_faults: None,
             input_tx: setup.input_tx.clone(),
@@ -715,7 +828,7 @@ mod tests {
         check(PendingSwitch::Input, Err("input failed".into()), &["input failed"]);
         check(PendingSwitch::Output, Err("output failed".into()), &["output failed"]);
         check(
-            PendingSwitch::Both,
+            |rx| PendingSwitch::Both(rx, 256),
             (Err("input failed".into()), Err("output failed".into())),
             &["input failed", "output failed"],
         );
@@ -800,7 +913,7 @@ mod tests {
         for switch in [
             PendingSwitch::Input(disconnected()),
             PendingSwitch::Output(disconnected()),
-            PendingSwitch::Both(disconnected()),
+            PendingSwitch::Both(disconnected(), 256),
         ] {
             let mut devices = offline_manager();
             devices.switching = Some(switch);
@@ -883,4 +996,31 @@ mod tests {
         assert!(startup_error(false, true).unwrap().contains("input"));
         assert!(startup_error(true, false).unwrap().contains("output"));
     }
+
+    #[test]
+    fn onboarding_input_jack_is_per_device_and_does_not_rebuild_the_stream() {
+        let (tx, _rx) = bounded(16);
+        let mut setup = AudioSetup::without_audio(tx);
+        let mut prefs = AppSettings::default();
+        let mut devices = DeviceManager::new(&mut setup, &prefs);
+        devices.selected_input = "Interface A".into();
+        let first = devices.fresh_input_route();
+        first.configure(4);
+        devices.choose_input_channel(2, &mut prefs);
+        assert!(Arc::ptr_eq(&first, &devices.input_route) && !devices.busy());
+        assert_eq!(first.selected(), 2);
+        let restored: AppSettings = serde_json::from_str(&serde_json::to_string(&prefs).unwrap()).unwrap();
+        assert_eq!(restored.input_channels["Interface A"], 2);
+        devices.selected_input = "Interface B".into();
+        let other = devices.fresh_input_route(); other.configure(2);
+        assert_eq!(other.selected(), 0);
+        devices.choose_input_channel(99, &mut prefs);
+        assert!(!prefs.input_channels.contains_key("Interface B"));
+        devices.selected_input = "Interface A".into();
+        let back = devices.fresh_input_route(); back.configure(4);
+        assert_eq!(back.selected(), 2);
+        devices.choose_input_channel(0, &mut prefs);
+        assert!(prefs.input_channels.is_empty());
+    }
+
 }

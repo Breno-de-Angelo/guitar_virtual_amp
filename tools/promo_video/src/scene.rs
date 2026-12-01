@@ -285,7 +285,7 @@ fn write_tab(ctx: &Ctx, scene: &Scene) -> Result<PathBuf, String> {
 
 pub fn app_scene(ctx: &Ctx, scene: &Scene) -> Result<(AppDriver, SceneAudio), String> {
     let board = ctx.board;
-    let mut settings = AppSettings::default();
+    let mut settings = AppSettings { onboarding_done: true, ..Default::default() };
     settings.ui.theme = match scene.theme {
         Theme::Dark => ThemePref::Dark,
         Theme::Light => ThemePref::Light,

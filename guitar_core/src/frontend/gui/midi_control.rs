@@ -106,6 +106,28 @@ impl AudioApp {
         changed
     }
 
+    /// During the sound check the pedalboard is hidden: route MIDI as usual (so holds and
+    /// state stay consistent) but apply only the player's safety controls, mute and volume.
+    pub(super) fn poll_midi_safety_only(&mut self) {
+        let now = Instant::now();
+        let events = self.midi.poll();
+        for (micros, event) in events {
+            let actions = self.midi_rig.router.route(self.settings.ui.midi.profile(), micros, event, None);
+            for command in actions {
+                let safe = matches!(
+                    command,
+                    Command::Fire(MidiAction::ToggleMute)
+                        | Command::Gate(MidiAction::ToggleMute, _)
+                        | Command::Value(MidiAction::OutputVolume, _, _)
+                );
+                if safe {
+                    self.apply_midi(command, now);
+                }
+            }
+        }
+        self.advance_midi_ramps(now);
+    }
+
     /// Clock/expression traffic can keep the continuous-control debounce active indefinitely.
     /// Commit deliberate profile edits immediately; a failed write must be visible on stage.
     fn save_midi_profile(&mut self) {

@@ -5,6 +5,8 @@
 //! specific to this app: last-used input/output device and the last-loaded
 //! preset, so a restart drops the user back roughly where they left off.
 
+pub(crate) mod setup_save;
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, Write};
@@ -220,6 +222,16 @@ pub struct AppSettings {
     /// The player's guitar, measured from a DI recording of it
     /// (`tone::calibrate`): tone estimates are fitted for it.
     pub tone_guitar: Option<crate::tone::GuitarCalibration>,
+    /// The user finished or dismissed setup; don't interrupt subsequent launches.
+    #[serde(default)]
+    pub onboarding_done: bool,
+    /// Last setup step (1–5), including when paused. Zero starts a fresh guide.
+    #[serde(default)]
+    pub onboarding_step: u8,
+    /// Non-first input jacks by host device name, stored zero-based. The default
+    /// empty map keeps the historical first-channel behavior for every device.
+    #[serde(default)]
+    pub input_channels: BTreeMap<String, u16>,
 }
 
 impl AppSettings {
@@ -363,7 +375,10 @@ pub fn load_settings() -> AppSettings {
 
 /// On failure the Settings page explains why changes are not being saved.
 pub fn save_settings(settings: &AppSettings) {
-    settings_file().save(settings);
+    // The setup wizard coalesces one frame's saves into a single ordered write on a worker.
+    if !setup_save::captured() {
+        settings_file().save(settings);
+    }
 }
 
 pub(crate) fn settings_warning() -> Option<SettingsWarning> {
@@ -453,6 +468,9 @@ mod tests {
             transcription_guitar_model: GuitarModel::Electric,
             transcription_fingering: Fingering::Viterbi,
             transcription_tone: true,
+            onboarding_done: true,
+            onboarding_step: 4,
+            input_channels: BTreeMap::from([("Mic".into(), 1)]),
             tone_guitar: Some(crate::tone::GuitarCalibration {
                 colour: crate::tone::GuitarColour { db: vec![1.5, -2.0], hz: vec![500.0, 2000.0] },
                 seconds: 62.0,
@@ -633,5 +651,26 @@ mod tests {
         assert_eq!(settings, AppSettings::default());
         file.save(&settings);
         assert!(matches!(file.warning, Some(SettingsWarning::NoConfigDir)));
+    }
+
+    #[test]
+    fn onboarding_migrates_without_losing_a_returning_players_devices_or_tone() {
+        let old = r#"{"input_device":"Interface","buffer_frames":128,"last_preset":{"Factory":"Blues Crunch"},"ui":{"input_gain_db":-3.5}}"#;
+        let settings: AppSettings = serde_json::from_str(old).unwrap();
+        assert!(!settings.onboarding_done);
+        assert_eq!(settings.onboarding_step, 0);
+        assert!(settings.input_channels.is_empty());
+        assert_eq!(settings.input_device.as_deref(), Some("Interface"));
+        assert_eq!(settings.buffer_frames, Some(128));
+        assert_eq!(settings.last_preset, Some(PresetRef::Factory("Blues Crunch".into())));
+        assert_eq!(settings.ui.input_gain_db, -3.5);
+    }
+
+    #[test]
+    fn missing_file_yields_default() {
+        // load_settings must never panic even if no settings file exists yet;
+        // exercised indirectly since we can't isolate `dirs::config_dir()`
+        // per-test, so just confirm the fallback path itself doesn't panic.
+        let _ = load_settings();
     }
 }

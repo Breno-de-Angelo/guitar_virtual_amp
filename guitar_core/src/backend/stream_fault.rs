@@ -4,8 +4,8 @@
 use crossbeam::channel::{Receiver, Sender, bounded};
 use cpal::{Error, ErrorKind, Stream};
 
-pub(crate) struct MonitoredStream {
-    pub(crate) stream: Stream,
+pub(crate) struct MonitoredStream<S = Stream> {
+    pub(crate) stream: S,
     pub(crate) faults: Receiver<Error>,
 }
 

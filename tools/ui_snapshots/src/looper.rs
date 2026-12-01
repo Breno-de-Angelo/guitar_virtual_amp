@@ -203,7 +203,7 @@ pub(super) fn shots(dir: &Path, scratch: &Path) {
                 .with_size(size)
                 .with_pixels_per_point(1.0)
                 .build_eframe(move |_| {
-                    let mut app = AudioApp::new(rx, setup, settings);
+                    let mut app = AudioApp::new(rx, setup, AppSettings { onboarding_done: true, ..settings }); // a returning user: no first-run setup
                     app.set_page(Page::Pedalboard);
                     app.clear_device_error();
                     app
@@ -270,6 +270,10 @@ pub(super) fn shots(dir: &Path, scratch: &Path) {
             h.get_by_label(tr("Bar 1/1 · Beat 3/4", "Compasso 1/1 · Tempo 3/4"));
             h.get_by_label(tr("Layers 2/4", "Camadas 2/4"));
             h.get_by_label(tr("Playing", "Tocando"));
+            // With the larger type scale the card's footer can sit just below the fold of
+            // the board; the board scrolls, so bring the button into view first.
+            h.get_by_label(tr("Export WAV", "Exportar WAV")).scroll_to_me();
+            h.run_steps(4);
             let export = h.get_by_label(tr("Export WAV", "Exportar WAV")).rect();
             assert!(
                 export.left() >= 0.0 && export.right() <= size.x && export.bottom() <= size.y,
@@ -317,11 +321,21 @@ pub(super) fn shots(dir: &Path, scratch: &Path) {
                 .set_modified(std::time::SystemTime::now())
                 .unwrap();
             h.run_steps(4);
-            h.get_all_by_label(tr("⏺ Recordings", "⏺ Gravações"))
-                .next()
-                .expect("Recordings index button")
-                .click();
-            for _ in 0..18 {
+            // Section jumps go through the section search (one-click buttons only while they fit).
+            h.get_by_role_and_label(egui::accesskit::Role::Button, tr("Find section…", "Buscar seção…")).click();
+            h.run_steps(2);
+            h.get_all_by_role_and_label(egui::accesskit::Role::Button, tr("⏺ Recordings", "⏺ Gravações"))
+                .last()
+                .expect("Recordings section button")
+                .click_accesskit();
+            h.run_steps(2);
+            h.key_press(egui::Key::Escape); // close the section search so the next click reaches the page
+            h.run_steps(2);
+            let in_view = |h: &egui_kittest::Harness<'_, AudioApp>| h
+                .query_by_label(tr("Re-amp", "Reamplificar"))
+                .is_some_and(|n| n.rect().bottom() <= size.y - 52.0 && n.rect().top() >= 0.0);
+            for _ in 0..60 {
+                if in_view(&h) { break; }
                 h.step();
                 std::thread::sleep(std::time::Duration::from_millis(16));
             }

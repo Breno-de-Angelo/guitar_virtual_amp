@@ -112,7 +112,7 @@ fn shot(dir: &Path, tab: &Path, name: &str, size: Vec2, theme: ThemePref) {
         f64::from(setup.configured_latency_secs) + f64::from(settings.practice.extra_latency_ms) / 1000.0,
     );
     let mut h = Harness::builder().with_size(size).with_step_dt(BLOCK as f32 / rate as f32).build_eframe(move |_| {
-        let mut app = AudioApp::new(rx, setup, settings);
+        let mut app = AudioApp::new(rx, setup, AppSettings { onboarding_done: true, ..settings }); // a returning user: no first-run setup
         app.clear_device_error();
         app.set_page(Page::Tabs);
         app
