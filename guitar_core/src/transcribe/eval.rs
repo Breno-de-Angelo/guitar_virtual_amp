@@ -51,8 +51,12 @@ fn eval_fingering_choice() -> super::fingering_net::Fingering {
 /// audio and the engine settings), so benchmarks of the later stages
 /// (beats, quantization, fingering) don't rerun the models.
 fn cache_file(audio: &super::Mono, engine: &super::Engine) -> Option<PathBuf> {
-    use std::hash::{Hash, Hasher};
     let dir = PathBuf::from(std::env::var("GVA_EVAL_CACHE").ok()?);
+    Some(dir.join(format!("{:016x}.notes", cache_key(audio, engine))))
+}
+
+fn cache_key(audio: &super::Mono, engine: &super::Engine) -> u64 {
+    use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     audio.rate.hash(&mut h);
     audio.samples.len().hash(&mut h);
@@ -60,7 +64,20 @@ fn cache_file(audio: &super::Mono, engine: &super::Engine) -> Option<PathBuf> {
         s.to_bits().hash(&mut h);
     }
     format!("{engine:?}").hash(&mut h);
-    Some(dir.join(format!("{:016x}.notes", h.finish())))
+    h.finish()
+}
+
+#[test]
+fn note_cache_keys_distinguish_separated_guitar_extraction() {
+    use super::guitar_crnn::{Decoder, ELECTRIC_ENGINE_NAME, ENGINE_NAME};
+    let audio = super::Mono { samples: vec![0.0], rate: 16_000 };
+    for name in [ENGINE_NAME, ELECTRIC_ENGINE_NAME] {
+        let key = |separated| {
+            let decoder = Decoder::for_guitar(name, separated);
+            cache_key(&audio, &super::Engine::GuitarCrnn("test.onnx".into(), decoder, name))
+        };
+        assert_ne!(key(true), key(false));
+    }
 }
 
 pub(super) fn cached_notes(
@@ -1395,7 +1412,7 @@ fn eval_guitar_split() {
         .collect();
     let work = std::env::temp_dir().join(format!("gva_eval_split_{}", std::process::id()));
     std::fs::create_dir_all(&work).unwrap();
-    let engine = super::guitar_engine(eval_guitar_model());
+    let engine = super::guitar_engine(eval_guitar_model(), false);
     let as_tab = |notes: &[super::NoteEstimate]| -> Vec<(f64, u8, u8, i16)> {
         notes.iter().map(|n| (n.start, n.pitch, 0, 0)).collect()
     };
@@ -1415,8 +1432,8 @@ fn eval_guitar_split() {
         }
         multi += 1;
         let pick = match half.as_deref() {
-            Some("even") => multi % 2 == 1,
-            Some("odd") => multi % 2 == 0,
+            Some("even") => !multi.is_multiple_of(2),
+            Some("odd") => multi.is_multiple_of(2),
             _ => true,
         };
         if !pick || rows.len() >= limit {
@@ -1818,8 +1835,8 @@ fn cached_crnn_posteriors(
         .map(|d| PathBuf::from(d).join(format!("{:016x}.crnn", h.finish())));
     if let Some(bytes) = file.as_ref().and_then(|f| std::fs::read(f).ok()) {
         let floats: Vec<f32> = bytes
-            .chunks_exact(4)
-            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .as_chunks::<4>().0.iter()
+            .map(|&bytes| f32::from_le_bytes(bytes))
             .collect();
         let n = floats.len() / (4 * P);
         let curve = |k: usize| -> Vec<[f32; P]> {

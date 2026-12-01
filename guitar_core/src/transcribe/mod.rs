@@ -32,6 +32,10 @@ pub mod beat_net;
 pub mod beats;
 #[cfg(test)]
 mod eval;
+#[cfg(test)]
+mod eval_cached_exports;
+#[cfg(test)]
+mod eval_saved_tabs;
 pub mod fingering_net;
 pub mod guitar_crnn;
 pub mod others;
@@ -304,7 +308,7 @@ pub fn installed_models() -> InstalledModels {
 /// Engine name of the guitar notes model for `choice`, as recorded in
 /// the tab's metadata.
 pub fn guitar_engine_name(choice: guitar_crnn::GuitarModel) -> &'static str {
-    guitar_engine(choice).name()
+    guitar_engine(choice, false).name()
 }
 
 /// Note transcription model for a stem.
@@ -312,7 +316,7 @@ pub fn guitar_engine_name(choice: guitar_crnn::GuitarModel) -> &'static str {
 enum Engine {
     BasicPitch(NoteParams),
     /// Guitar CRNN at this ONNX path, with its engine name.
-    GuitarCrnn(PathBuf, guitar_crnn::CrnnParams, &'static str),
+    GuitarCrnn(PathBuf, guitar_crnn::Decoder, &'static str),
 }
 
 impl Engine {
@@ -336,11 +340,12 @@ impl Engine {
 
 /// The guitar CRNN `choice` when installed (GAPS when the electric one
 /// isn't; unless `GVA_GUITAR_ENGINE=basic-pitch`), else Basic Pitch.
-fn guitar_engine(choice: guitar_crnn::GuitarModel) -> Engine {
+/// Relaxed extraction is calibrated for outputs of the lead/rhythm model.
+fn guitar_engine(choice: guitar_crnn::GuitarModel, split_stem: bool) -> Engine {
     let forced_basic = std::env::var("GVA_GUITAR_ENGINE").is_ok_and(|v| v == "basic-pitch");
     match guitar_crnn::find_model_for(choice) {
         Some((path, name)) if !forced_basic => {
-            Engine::GuitarCrnn(path, guitar_crnn::CrnnParams::guitar(), name)
+            Engine::GuitarCrnn(path, guitar_crnn::Decoder::for_guitar(name, split_stem), name)
         }
         _ => Engine::BasicPitch(NoteParams::guitar()),
     }
@@ -415,11 +420,11 @@ fn transcribe_stem_uncached(
             let notes = basic_pitch::extract_notes(&post, params);
             Ok((notes, Some(post)))
         }
-        Engine::GuitarCrnn(path, params, _) => {
+        Engine::GuitarCrnn(path, decoder, _) => {
             let samples = audio.at(guitar_crnn::SAMPLE_RATE);
             let post = guitar_crnn::posteriors(path, &samples, &mut report, cancel)?;
-            let notes = guitar_crnn::extract_notes(&post, params);
-            Ok((guitar_crnn::merge_unstruck_repeats(notes, &post, &samples), None))
+            let notes = decoder.extract(&post);
+            Ok((decoder.finish_repeats(notes, &post, &samples), None))
         }
     }
 }
@@ -440,7 +445,7 @@ pub fn guitar_notes(
     };
     let (base, share) = Stage::Guitar.span(false);
     let mut report = |p: Progress| progress(((p.overall - base) / share).clamp(0.0, 1.0));
-    let (notes, _) = transcribe_stem(&audio, &guitar_engine(choice), Stage::Guitar, false, &mut report, cancel)?;
+    let (notes, _) = transcribe_stem(&audio, &guitar_engine(choice, false), Stage::Guitar, false, &mut report, cancel)?;
     Ok(notes)
 }
 
@@ -710,7 +715,11 @@ fn transcribe_guitars(
     let rhythm = mid(&split.rhythm);
     let mut parts = {
         let mut sub = part_progress(progress, separating, 0, 2);
-        transcribe_pan_parts(&rhythm, None, engine, separating, &mut sub, cancel)?
+        let mut rhythm_engine = engine.clone();
+        if let Engine::GuitarCrnn(_, decoder, name) = &mut rhythm_engine {
+            *decoder = decoder.on_rhythm_stem(name);
+        }
+        transcribe_pan_parts(&rhythm, None, &rhythm_engine, separating, &mut sub, cancel)?
     };
     let lead_audio = mid(&split.lead);
     let power = |x: &[f32]| x.iter().map(|v| (*v as f64).powi(2)).sum::<f64>() / x.len().max(1) as f64;
@@ -1247,10 +1256,15 @@ pub fn run(
     check(cancel)?;
 
     report(progress, Stage::Beats, 0.0);
-    let rhythm = track_rhythm(&mix, drums_audio.as_ref(), cancel)?;
+    let get_rhythm = || track_rhythm(&mix, drums_audio.as_ref(), cancel);
+    #[cfg(test)]
+    let get_rhythm = || eval_cached_exports::rhythm(&sha256, &mix, &request.audio_path, get_rhythm);
+    let rhythm = get_rhythm()?;
     check(cancel)?;
 
-    let guitar_engine = guitar_engine(request.guitar_model);
+    // Both benchmarked parts passed through the second separator. Do not
+    // change an unsplit stem or pan fallback just because a separator exists.
+    let guitar_engine = guitar_engine(request.guitar_model, lead_split.is_some());
     let bass_engine = Engine::BasicPitch(NoteParams::bass());
     let guitar_parts = match guitar_audio {
         Some(audio) => transcribe_guitars(
@@ -1358,6 +1372,10 @@ pub fn run(
             continue;
         }
         let mut spec = arrange::guitar_spec(&part.notes);
+        #[cfg(test)]
+        if eval_cached_exports::stock_control() {
+            spec = arrange::percentile_guitar_spec(&part.notes);
+        }
         if let Some(name) = &names[k] {
             spec.name = name.clone();
         }
