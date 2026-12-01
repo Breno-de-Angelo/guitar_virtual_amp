@@ -2,6 +2,8 @@
 //! and UI scale, MIDI controller bindings (with MIDI learn), recordings,
 //! keyboard shortcuts and where the app keeps its files.
 
+use std::sync::LazyLock;
+
 use eframe::egui::{self, RichText, Ui};
 
 use crate::backend::midi::MidiInputManager;
@@ -12,7 +14,8 @@ use crate::frontend::style::{self, Palette};
 use crate::shared::midi::MidiAction;
 use crate::shared::pedals::PedalInstance;
 use crate::shared::i18n::{LanguagePref, tr};
-use crate::shared::settings::{AppSettings, SettingsWarning, ThemePref, settings_warning};
+use crate::shared::settings::{AppSettings, ThemePref};
+use crate::shared::tab::library::words;
 use crate::trf;
 
 /// `(keys, what they do in English, in Portuguese)`, shown here and in the
@@ -69,18 +72,110 @@ impl Section {
         Section::Files,
     ];
 
-    fn title(self) -> &'static str {
+    /// Both titles and the terms someone might look for inside the section.
+    fn entry(self) -> (&'static str, &'static str, &'static str) {
         match self {
-            Section::Audio => tr("🔊 Audio", "🔊 Áudio"),
-            Section::Latency => tr("⏱ Latency and analysis", "⏱ Latência e análise"),
-            Section::Levels => tr("🔉 Levels", "🔉 Níveis"),
-            Section::Appearance => tr("🎨 Appearance", "🎨 Aparência"),
-            Section::Midi => tr("🎹 MIDI controller", "🎹 Controlador MIDI"),
-            Section::Recordings => tr("⏺ Recordings", "⏺ Gravações"),
-            Section::Shortcuts => tr("⌨ Keyboard shortcuts", "⌨ Atalhos de teclado"),
-            Section::Files => tr("📁 Files", "📁 Arquivos"),
+            Self::Audio => (
+                "🔊 Audio", "🔊 Áudio",
+                "input output devices interface microphone buffer size frames DSP retry restart \
+                 dispositivos entrada saída microfone tamanho do buffer tentar de novo reiniciar",
+            ),
+            Self::Latency => (
+                "⏱ Latency and analysis", "⏱ Latência e análise",
+                "measure round trip practice mode extra dry signal tuner analyzer medir ida e volta modo prática sinal seco afinador analisador",
+            ),
+            Self::Levels => ("🔉 Levels", "🔉 Níveis", "input gain master output volume dB ganho de entrada volume geral saída"),
+            Self::Appearance => (
+                "🎨 Appearance", "🎨 Aparência",
+                "theme dark light system language English Portuguese UI scale zoom tema escuro claro sistema idioma inglês português escala da interface",
+            ),
+            Self::Midi => (
+                "🎹 MIDI controller", "🎹 Controlador MIDI",
+                "input port learn bindings mapping footswitch CC pedal porta de entrada aprender vincular desvincular mapeamento",
+            ),
+            Self::Recordings => ("⏺ Recordings", "⏺ Gravações", "record takes WAV open folder gravar abrir pasta de gravação"),
+            Self::Shortcuts => ("⌨ Keyboard shortcuts", "⌨ Atalhos de teclado", "keys hotkeys Ctrl F1 teclas comandos"),
+            Self::Files => ("📁 Files", "📁 Arquivos", "folders paths presets settings app data downloads models tabs pastas de presets caminhos ajustes dados modelos"),
         }
     }
+
+    fn title(self) -> &'static str {
+        let (en, pt, _) = self.entry();
+        tr(en, pt)
+    }
+
+    fn matching(query: &str) -> impl Iterator<Item = Self> {
+        // The vocabulary is static; don't fold it again on every keystroke or repaint.
+        static INDEX: LazyLock<[Vec<String>; Section::ALL.len()]> = LazyLock::new(|| {
+            Section::ALL.map(|section| {
+                let (en, pt, aliases) = section.entry();
+                words(&format!("{en} {pt} {aliases}"))
+            })
+        });
+        let terms = words(query);
+        Self::ALL.into_iter().zip(INDEX.iter()).filter_map(move |(section, indexed)| {
+            terms.iter().all(|term| indexed.iter().any(|word| word.starts_with(term))).then_some(section)
+        })
+    }
+}
+
+/// Filter jump destinations, never the cards: audio errors and Retry stay in the page.
+fn section_navigation(ui: &mut Ui, query: &mut String) -> Option<Section> {
+    let mut jump = None;
+    ui.horizontal(|ui| {
+        let popup_width = ui.available_width().min(260.0);
+        let find = ui.button(tr("Find section…", "Buscar seção…"));
+        egui::Popup::menu(&find)
+            .width(popup_width)
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .show(|ui| {
+                let label = ui.label(tr("Search by section or setting", "Buscar por seção ou ajuste"));
+                let field = ui.add(egui::TextEdit::singleline(query)
+                    .hint_text(tr("e.g. volume, theme", "Ex.: volume, tema"))
+                    .min_size(egui::vec2(0.0, ui.spacing().interact_size.y))
+                    .vertical_align(egui::Align::Center))
+                    .labelled_by(label.id);
+                // Don't summon the on-screen keyboard just to browse the list.
+                if find.clicked() && !ui.input(|i| i.has_touch_screen()) {
+                    field.request_focus();
+                }
+                let enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                if !query.is_empty() && ui.button(tr("Clear search", "Limpar busca")).clicked() {
+                    query.clear();
+                    field.request_focus();
+                }
+                let mut results = Section::matching(query).peekable();
+                if results.peek().is_none() {
+                    ui.label(tr("No matching sections.", "Nenhuma seção encontrada."));
+                    if enter {
+                        field.request_focus();
+                    }
+                } else {
+                    egui::ScrollArea::vertical().max_height(ui.spacing().combo_height).show(ui, |ui| {
+                        for (i, section) in results.enumerate() {
+                            if ui.button(section.title()).clicked() || (enter && i == 0) {
+                                jump = Some(section);
+                                ui.close();
+                            }
+                        }
+                    });
+                }
+            });
+
+        // Keep one-click jumps while they fit, accounting for the rail and translated labels.
+        for section in Section::ALL {
+            let title = section.title();
+            let text = egui::WidgetText::from(title)
+                .into_galley(ui, Some(egui::TextWrapMode::Extend), f32::INFINITY, egui::TextStyle::Button);
+            if text.size().x + 2.0 * ui.spacing().button_padding.x > ui.available_width() {
+                break;
+            }
+            if ui.button(title).clicked() {
+                jump = Some(section);
+            }
+        }
+    });
+    jump
 }
 
 /// One level slider row: label (fixed width, so the sliders line up),
@@ -140,8 +235,8 @@ pub struct SettingsPage {
     pub learning: Option<MidiAction>,
     ports: Option<Result<Vec<String>, String>>,
     recordings: Option<Vec<Recording>>,
-    /// The section the index was clicked for: scrolled to when it's drawn.
-    jump_to: Option<Section>,
+    /// Only filters the section picker for this session, not a saved setting.
+    section_query: String,
 }
 
 /// What the page changed.
@@ -180,38 +275,8 @@ impl SettingsPage {
         let mut out = SettingsOutput::default();
         let mut save = false;
         let narrow = ui.ctx().screen_rect().width() < style::NARROW_WIDTH;
-        match settings_warning() {
-            Some(SettingsWarning::NoConfigDir) => {
-                ui.colored_label(palette.warn, tr(
-                    "No settings folder is available. Changes won't be saved. Check that the app can access your configuration folder, then restart.",
-                    "A pasta de ajustes está indisponível. As alterações não serão salvas. Verifique se o app tem acesso à pasta de configuração e reinicie o app.",
-                ));
-            }
-            Some(SettingsWarning::Load(detail)) => {
-                ui.colored_label(palette.warn, trf!(
-                    "Could not load all settings. Saving is paused to protect the original file. Repair it or move it aside, then restart.\n{detail}",
-                    "Não foi possível carregar todos os ajustes. O salvamento está suspenso para proteger o arquivo original. Corrija ou mova o arquivo e reinicie o app.\n{detail}",
-                ));
-            }
-            Some(SettingsWarning::Save(detail)) => {
-                ui.colored_label(palette.warn, trf!(
-                    "Settings weren't saved. Check the folder permissions and free space, then retry. If a new settings file appeared, restart to load it.\n{detail}",
-                    "Os ajustes não foram salvos. Verifique as permissões da pasta e o espaço livre e tente de novo. Se apareceu um novo arquivo de ajustes, reinicie o app para carregá-lo.\n{detail}",
-                ));
-                save = ui.button(tr("Retry save", "Tentar salvar de novo")).clicked();
-            }
-            None => {}
-        }
-        // Section index, outside the scroll area so it stays put.
-        ui.horizontal_wrapped(|ui| {
-            for section in Section::ALL {
-                if ui.button(section.title()).clicked() {
-                    self.jump_to = Some(section);
-                }
-            }
-        });
+        let mut jump_to = section_navigation(ui, &mut self.section_query);
         ui.add_space(style::space::XS);
-        let mut jump_to = self.jump_to.take();
         egui::ScrollArea::vertical().id_salt("settings_scroll").auto_shrink([false, false]).show(ui, |ui| {
             let mut section = |ui: &mut Ui, which: Section, body: &mut dyn FnMut(&mut Ui)| {
                 if jump_to == Some(which) {
@@ -641,8 +706,31 @@ mod tests {
     use super::*;
 
     #[test]
-    fn every_section_has_its_own_title() {
-        let titles: std::collections::HashSet<_> = Section::ALL.iter().map(|s| s.title()).collect();
-        assert_eq!(titles.len(), Section::ALL.len());
+    fn both_titles_lead_to_the_same_section() {
+        for section in Section::ALL {
+            let (en, pt, _) = section.entry();
+            for title in [en, pt] {
+                assert!(Section::matching(title).eq([section]), "{title}");
+            }
+        }
+    }
+
+    #[test]
+    fn setting_terms_match_across_languages_and_accents() {
+        for (query, expected) in [
+            ("tamanho do buffer", Section::Audio), ("ROUND trip", Section::Latency),
+            ("ganho de entrada", Section::Levels), ("portugues", Section::Appearance),
+            ("learn", Section::Midi), ("gravacao", Section::Recordings),
+            ("teclas", Section::Shortcuts), ("downloads", Section::Files),
+        ] {
+            assert!(Section::matching(query).eq([expected]), "{query}");
+        }
+    }
+
+    #[test]
+    fn jumps_keep_page_order_and_clearing_restores_all() {
+        assert!(Section::matching("  ENTR  ").eq([Section::Audio, Section::Levels, Section::Midi]));
+        assert!(Section::matching("wav idioma").next().is_none());
+        assert!(Section::matching("").eq(Section::ALL));
     }
 }

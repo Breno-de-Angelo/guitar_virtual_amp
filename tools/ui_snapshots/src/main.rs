@@ -11,6 +11,8 @@
 //! `XDG_CONFIG_HOME`/`XDG_DATA_HOME` point at a scratch folder so it never
 //! reads or writes your real settings and presets.
 
+mod matrix;
+
 use std::path::{Path, PathBuf};
 
 use eframe::egui;
@@ -609,6 +611,15 @@ fn main() {
     }
     if filter == "site" {
         site_shots(&dir, &scratch);
+    if matches!(filter.as_str(), "matrix" | "batch-error" | "site") {
+        if filter == "batch-error" {
+            matrix::batch_error(&dir, &scratch);
+        } else if filter == "matrix" {
+            matrix::render(&dir, &scratch);
+        } else {
+            site_shots(&dir, &scratch);
+        }
+        let _ = std::fs::remove_dir_all(&scratch);
         return;
     }
     let shots = [

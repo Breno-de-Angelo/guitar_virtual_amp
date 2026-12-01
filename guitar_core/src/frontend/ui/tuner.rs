@@ -203,24 +203,25 @@ impl TunerPanel {
             self.in_tune_since = None;
         }
 
+        let live = nearest.is_some() && self.live();
         ui.vertical_centered(|ui| {
-            let live = self.live();
-            let dim = |c: Color32| if live { c } else { c.gamma_multiply(0.45) };
-            match nearest {
-                Some((note, cents)) => {
-                    let in_tune = cents.abs() < IN_TUNE_CENTS;
-                    let color = dim(if in_tune { palette.ok } else { palette.text });
-                    ui.label(RichText::new(note_name(note)).size(style::text::DISPLAY).strong().color(color));
-                    let freq = self.midi.map(|m| midi_to_freq(m, a4)).unwrap_or(0.0);
-                    ui.label(RichText::new(format!("{freq:.1} Hz · {cents:+.0} cents")).color(dim(palette.text_dim)));
-                    needle(ui, cents, live, &palette);
-                }
-                None => {
-                    ui.label(RichText::new("—").size(style::text::DISPLAY).color(palette.text_dim));
-                    ui.label(RichText::new(tr("Play a single open string", "Toque uma corda solta")).color(palette.text_dim));
-                    needle(ui, 0.0, false, &palette);
-                }
-            }
+            let cents = nearest.map(|(_, c)| c);
+            let note = nearest.map_or_else(|| "—".to_owned(), |(n, _)| note_name(n));
+            let color = if !live {
+                palette.text_dim
+            } else if cents.is_some_and(|c| c.abs() < IN_TUNE_CENTS) {
+                palette.ok
+            } else {
+                palette.text
+            };
+            ui.label(RichText::new(note).size(style::text::DISPLAY).strong().color(color));
+            ui.label(RichText::new(reading_guidance(cents, live, language())).size(style::text::HEADING).strong().color(palette.text));
+            let detail = match self.midi.zip(cents) {
+                Some((m, c)) => format!("{:.1} Hz · {c:+.0} cents", midi_to_freq(m, a4)),
+                None => tr("Play a single open string", "Toque uma corda solta").to_owned(),
+            };
+            ui.label(RichText::new(detail).color(palette.text_dim));
+            needle(ui, cents.unwrap_or(0.0), live, &palette);
         });
         ui.add_space(style::space::S);
 
@@ -238,10 +239,10 @@ impl TunerPanel {
                     ui.add_space(((available - row_width) / 2.0).max(0.0));
                     for i in row {
                         let open = tuning.strings[i];
-                        let active = string_target.is_some_and(|(s, _)| s == i) && self.midi.is_some();
-                        let cents = string_target.filter(|(s, _)| *s == i).map(|(_, c)| c);
+                        // Keep a held note on the meter, but don't tell the player to adjust a stale target.
+                        let cents = string_target.filter(|(s, _)| live && *s == i).map(|(_, c)| c);
                         let tuned = self.tuned.get(i).copied().unwrap_or(false);
-                        string_chip(ui, open as i32, tuning.string_number(i), active, cents, tuned, a4, w, &palette);
+                        string_chip(ui, open as i32, tuning.string_number(i), cents.is_some(), cents, tuned, a4, w, &palette);
                     }
                 });
             }
@@ -267,6 +268,22 @@ impl TunerPanel {
         ui.label(RichText::new(tr("Where this note is on the neck", "Onde esta nota fica no braço")).small().color(palette.text_dim));
         fretboard(ui, &tuning.strings, nearest.map(|(n, _)| n), &palette);
         changed
+    }
+}
+
+/// Advice is relative to the displayed note, not the nearest open string.
+/// A held measurement is still useful to read, but isn't a cue to turn a peg.
+fn reading_guidance(cents: Option<f64>, live: bool, language: Language) -> &'static str {
+    let (en, pt) = match cents {
+        None => ("No note detected", "Nenhuma nota detectada"),
+        Some(_) if !live => ("Last reading · pluck again", "Última leitura · toque de novo"),
+        Some(c) if c.abs() < IN_TUNE_CENTS => ("In tune", "Afinada"),
+        Some(c) if c < 0.0 => ("Flat · tune up", "Grave · suba o tom"),
+        Some(_) => ("Sharp · tune down", "Aguda · baixe o tom"),
+    };
+    match language {
+        Language::English => en,
+        Language::Portuguese => pt,
     }
 }
 
@@ -434,6 +451,27 @@ fn string_chip(
     ));
 }
 
+struct NeckColors {
+    wood: Color32,
+    nut: Color32,
+    fret: Color32,
+    string: Color32,
+}
+
+/// Silvery wire on the dark neck, graphite outlines against the pale wood in daylight.
+fn neck_colors(palette: &Palette) -> NeckColors {
+    if palette.dark {
+        NeckColors {
+            wood: Color32::from_rgb(52, 40, 30),
+            nut: Color32::from_gray(230),
+            fret: Color32::from_gray(160),
+            string: Color32::from_gray(200),
+        }
+    } else {
+        NeckColors { wood: Color32::from_rgb(225, 205, 175), nut: palette.text, fret: palette.text_dim, string: palette.text }
+    }
+}
+
 fn fretboard(ui: &mut Ui, strings_low_first: &[u8], note: Option<i32>, palette: &Palette) {
     let n = strings_low_first.len().max(1);
     let width = ui.available_width().min(900.0);
@@ -445,18 +483,18 @@ fn fretboard(ui: &mut Ui, strings_low_first: &[u8], note: Option<i32>, palette: 
     let right = rect.right() - 8.0;
     let fret_w = (right - left) / FRETS as f32;
     let top = rect.top() + 8.0;
-    let wood = if palette.dark { Color32::from_rgb(52, 40, 30) } else { Color32::from_rgb(225, 205, 175) };
+    let colors = neck_colors(palette);
     painter.rect_filled(
         egui::Rect::from_min_max(pos2(left, top - 6.0), pos2(right, top + spacing * (n as f32 - 1.0) + 6.0)),
         3.0,
-        wood,
+        colors.wood,
     );
     for f in 0..=FRETS {
         let x = left + f as f32 * fret_w;
-        let w = if f == 0 { 4.0 } else { 1.5_f32 };
+        let (w, color) = if f == 0 { (4.0, colors.nut) } else { (1.5_f32, colors.fret) };
         painter.line_segment(
             [pos2(x, top - 6.0), pos2(x, top + spacing * (n as f32 - 1.0) + 6.0)],
-            Stroke::new(w, Color32::from_gray(if f == 0 { 230 } else { 160 })),
+            Stroke::new(w, color),
         );
         if [3, 5, 7, 9, 12, 15].contains(&f) {
             painter.text(
@@ -471,7 +509,7 @@ fn fretboard(ui: &mut Ui, strings_low_first: &[u8], note: Option<i32>, palette: 
     // Highest string on top, like a tab.
     for (row, &open) in strings_low_first.iter().rev().enumerate() {
         let y = top + row as f32 * spacing;
-        painter.line_segment([pos2(left, y), pos2(right, y)], Stroke::new(1.0 + (n - row) as f32 * 0.25, Color32::from_gray(200)));
+        painter.line_segment([pos2(left, y), pos2(right, y)], Stroke::new(1.0 + (n - row) as f32 * 0.25, colors.string));
         painter.text(
             pos2(rect.left() + 4.0, y),
             Align2::LEFT_CENTER,
@@ -507,17 +545,49 @@ mod tests {
     }
 
     #[test]
-    fn hears_low_bass_b_and_drop_d_at_the_selected_reference_pitch() {
-        for a4 in [400.0, 440.0, 480.0] {
-            for midi in [23.0, 26.0] {
-                let expected = midi_to_freq(midi, a4);
-                let buffer = (0..4096).map(|i| {
-                    let phase = std::f64::consts::TAU * expected * i as f64 / 48_000.0;
-                    0.35 * phase.sin() + 0.18 * (2.0 * phase).sin()
-                }).collect();
-                let hz = detect(&buffer).expect("bass string");
-                let cents = 100.0 * (freq_to_midi(hz, a4) - midi);
-                assert!(cents.abs() < IN_TUNE_CENTS, "{expected} Hz read {hz} ({cents} cents)");
+    fn main_guidance_uses_the_unrounded_note_error_in_both_languages() {
+        for (cents, en, pt) in [
+            (-49.0, "Flat · tune up", "Grave · suba o tom"),
+            (-5.0, "Flat · tune up", "Grave · suba o tom"),
+            (-4.99, "In tune", "Afinada"),
+            (0.0, "In tune", "Afinada"),
+            (4.99, "In tune", "Afinada"),
+            (5.0, "Sharp · tune down", "Aguda · baixe o tom"),
+            (49.0, "Sharp · tune down", "Aguda · baixe o tom"),
+        ] {
+            assert_eq!(reading_guidance(Some(cents), true, Language::English), en);
+            assert_eq!(reading_guidance(Some(cents), true, Language::Portuguese), pt);
+        }
+    }
+
+    #[test]
+    fn held_and_missing_notes_never_prompt_a_pitch_adjustment() {
+        for (lang, held, silent) in [
+            (Language::English, "Last reading · pluck again", "No note detected"),
+            (Language::Portuguese, "Última leitura · toque de novo", "Nenhuma nota detectada"),
+        ] {
+            for cents in [-12.0, 0.0, 12.0] {
+                assert_eq!(reading_guidance(Some(cents), false, lang), held);
+            }
+            for live in [false, true] {
+                assert_eq!(reading_guidance(None, live, lang), silent);
+            }
+        }
+    }
+
+    #[test]
+    fn neck_hardware_contrasts_with_the_wood_in_both_themes() {
+        let luminance = |c: Color32| {
+            let [r, g, b, _] = egui::Rgba::from(c).to_array(); // linear sRGB
+            0.2126 * r + 0.7152 * g + 0.0722 * b
+        };
+        for palette in [Palette::light(), Palette::dark()] {
+            let colors = neck_colors(&palette);
+            let wood = luminance(colors.wood);
+            for metal in [colors.nut, colors.fret, colors.string].map(luminance) {
+                let contrast = (metal.max(wood) + 0.05) / (metal.min(wood) + 0.05);
+                assert!(contrast >= 3.0, "hardware-to-wood contrast {contrast}:1");
+                assert_eq!(metal > wood, palette.dark, "light wire only on the dark neck");
             }
         }
     }

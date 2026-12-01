@@ -11,6 +11,9 @@ audio. It uses `egui_kittest` with wgpu, so it needs a GPU driver (Vulkan or GL)
 cd tools/ui_snapshots
 cargo run                                # all shots into snapshots/
 cargo run -- /tmp/shots tuner            # only shots whose name contains "tuner"
+cargo run -- /tmp/matrix-en matrix       # every page + form, F1 and practice; dark/light, 390/720/1280 pt
+GVA_SNAPSHOT_LANG=pt cargo run -- /tmp/matrix-pt matrix   # identical local fixtures in Portuguese
+cargo run -- /tmp/matrix-en batch-error  # real batch failure panel; offline, both themes and all three widths
 GVA_SNAPSHOT_TAB=/path/song.gp5 cargo run -- snapshots tabs_loaded   # tab, notation and both views
 GVA_SNAPSHOT_LANG=pt cargo run -- /tmp/shots_pt          # in Portuguese (default English)
 cargo run -- /tmp/matrix_en matrix                       # 7 pages × 2 themes × 2 sizes

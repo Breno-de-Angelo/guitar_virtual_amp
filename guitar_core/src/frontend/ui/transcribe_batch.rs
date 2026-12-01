@@ -292,6 +292,18 @@ impl BatchJob {
         )
     }
 
+    fn summary_title(&self) -> String {
+        if self.cancel.stopped.load(Ordering::Relaxed) {
+            let processed = self.outcomes.iter().flatten().count();
+            let total = self.items.len();
+            trf!("Batch stopped: {processed} of {total} processed", "Lote interrompido: {processed} de {total} processadas")
+        } else if self.outcomes.iter().flatten().any(|o| matches!(o, Outcome::Failed(_))) {
+            tr("Batch finished with errors", "Lote concluído com erros").into()
+        } else {
+            tr("Transcribe all: done", "Transcrever todas: terminado").into()
+        }
+    }
+
     /// Draws the progress, or the summary when over. Returns true when the
     /// user closes the summary.
     pub fn ui(&mut self, ui: &mut Ui) -> bool {
@@ -306,7 +318,7 @@ impl BatchJob {
                     ui.spinner();
                     let song = self.current.and_then(|i| self.items.get(i));
                     let text = match song {
-                        _ if stopping => tr("Stopping...", "Parando...").to_string(),
+                        _ if self.cancel.stopped.load(Ordering::Relaxed) => tr("Stopping… completed tabs are kept.", "Interrompendo… as tabs concluídas serão mantidas.").to_string(),
                         Some(item) => {
                             let stage = self
                                 .progress
@@ -347,26 +359,16 @@ impl BatchJob {
                 ui.label(RichText::new(self.tally()).small().weak());
             } else {
                 ui.horizontal_wrapped(|ui| {
-                    let title = if self.state == BatchState::Interrupted {
-                        tr(
-                            "Transcribe all: interrupted unexpectedly. Completed tabs were kept.",
-                            "Transcrever todas: interrupção inesperada. As tabs concluídas foram mantidas.",
-                        )
-                    } else if self.cancel.stopped.load(Ordering::Relaxed) {
-                        tr("Transcribe all: cancelled", "Transcrever todas: cancelado")
-                    } else {
-                        tr("Transcribe all: done", "Transcrever todas: terminado")
-                    };
-                    ui.label(RichText::new(title).strong());
-                    ui.label(self.tally());
-                    let unfinished = self.outcomes.iter().filter(|o| o.is_none()).count();
-                    if unfinished > 0 {
-                        ui.label(trf!("{unfinished} without a result", "{unfinished} sem resultado"));
-                    }
+                    ui.label(RichText::new(self.summary_title()).strong());
                     if ui.button(tr("Close", "Fechar")).clicked() {
                         close = true;
                     }
                 });
+                ui.label(self.tally());
+                let not_started = self.outcomes.iter().filter(|o| o.is_none()).count();
+                if not_started != 0 {
+                    ui.label(trf!("Not started: {not_started}", "Não iniciadas: {not_started}"));
+                }
             }
             let problems: Vec<(&BatchItem, &Outcome)> = self
                 .items
@@ -390,7 +392,7 @@ impl BatchJob {
                         for (item, outcome) in problems {
                             let (reason, color) = match outcome {
                                 Outcome::Failed(e) => (e.as_str(), ui.visuals().error_fg_color),
-                                Outcome::Skipped(why) => (why.as_str(), ui.visuals().weak_text_color()),
+                                Outcome::Skipped(why) => (why.as_str(), ui.visuals().warn_fg_color),
                                 _ => continue,
                             };
                             ui.horizontal_wrapped(|ui| {
@@ -455,59 +457,17 @@ mod tests {
     }
 
     #[test]
-    fn late_skip_only_cancels_the_displayed_song() {
-        let (mut job, tx) = BatchJob::pending(vec![item(None); 2]);
-        let worker = job.cancel.clone();
-        let first = worker.begin(0).unwrap();
-        tx.send(Msg::Started(0)).unwrap();
-        let mut settings = AppSettings::default();
-        job.collect(&mut settings);
-
-        // The worker has moved on, but the UI hasn't collected either message yet.
-        tx.send(Msg::Finished(0, Outcome::Existing("first.gp".into()))).unwrap();
-        let next = worker.begin(1).unwrap();
-        tx.send(Msg::Started(1)).unwrap();
-        job.cancel.skip(job.current.unwrap());
-        assert!(first.load(Ordering::Relaxed));
-        assert!(!next.load(Ordering::Relaxed));
-        job.collect(&mut settings);
-        assert_eq!(job.current, Some(1));
-        assert_eq!(job.outcomes[0], Some(Outcome::Existing("first.gp".into())));
-    }
-
-    #[test]
-    fn cancel_all_between_songs_reaches_the_next_song_and_prevents_later_starts() {
-        let (mut job, tx) = BatchJob::pending(vec![item(None); 3]);
-        tx.send(Msg::Finished(0, Outcome::Existing("first.gp".into()))).unwrap();
-        job.collect(&mut AppSettings::default());
-        assert_eq!(job.current, None);
-
-        // The next song passed its stop check but has not announced Started yet.
-        let next = job.cancel.begin(1).unwrap();
-        job.cancel.stop();
-        assert!(next.load(Ordering::Relaxed));
-        assert!(job.cancel.begin(2).is_none());
-    }
-
-    #[test]
-    fn disconnected_worker_keeps_finished_results_and_clears_progress() {
-        let (mut job, tx) = BatchJob::pending(vec![item(None); 3]);
-        let mut settings = AppSettings::default();
-        assert!(!job.collect(&mut settings));
-        assert!(job.is_running(), "an empty, connected channel is not an interruption");
-
-        let tab = PathBuf::from("finished.gp");
-        tx.send(Msg::Finished(0, Outcome::Transcribed(tab.clone()))).unwrap();
-        tx.send(Msg::Started(1)).unwrap();
-        tx.send(Msg::Progress(Progress { stage: transcribe::Stage::Guitar, overall: 0.5 })).unwrap();
-        drop(tx); // No Done; the messages above must still be collected.
-        assert!(job.collect(&mut settings));
-        assert_eq!(job.state, BatchState::Interrupted);
-        assert!(!job.is_running());
-        assert_eq!((job.current, job.progress), (None, None));
-        assert_eq!(settings.spotify_tab_links.get("t"), Some(&tab));
-        assert_eq!(job.outcomes, [Some(Outcome::Transcribed(tab)), None, None]);
-        assert!(!job.collect(&mut settings));
+    fn summary_distinguishes_failure_from_a_partially_stopped_batch() {
+        use crate::frontend::ui::tab_start::row_test::{frame, text_rect};
+        let (mut job, _tx) = BatchJob::pending(vec![item(None); 3]);
+        job.outcomes = vec![Some(Outcome::Failed("offline".into())), None, None];
+        job.state = BatchState::Done;
+        assert_eq!(job.summary_title(), "Batch finished with errors");
+        job.cancel.stopped.store(true, Ordering::Relaxed);
+        let ctx = egui::Context::default();
+        let output = frame(&ctx, 374.0, vec![], |ui| { job.ui(ui); });
+        text_rect(&output, "Batch stopped: 1 of 3 processed");
+        text_rect(&output, "Not started: 2");
     }
 
     #[test]

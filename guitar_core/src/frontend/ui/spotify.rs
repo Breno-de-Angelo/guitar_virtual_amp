@@ -29,6 +29,7 @@ use std::time::{Duration, Instant};
 use crossbeam::channel::{Receiver, Sender, unbounded};
 use eframe::egui::{self, Color32, RichText, Ui, Vec2};
 
+use crate::frontend::style::{self, Palette};
 use crate::frontend::ui::tone3000::remote_image;
 use crate::frontend::ui::transcribe::repository_dir;
 use crate::frontend::ui::transcribe_batch::BatchItem;
@@ -159,8 +160,10 @@ fn link(ui: &mut Ui, text: impl Into<egui::WidgetText>, url: &str) {
     }
 }
 
-fn spotify_mark(ui: &mut Ui) {
-    ui.label(RichText::new("Spotify").strong().color(SPOTIFY_GREEN));
+/// The brand green reads on dark surfaces. Use neutral ink in daylight
+/// rather than recoloring the brand or setting tiny green text on white.
+fn spotify_ink(ui: &Ui) -> Color32 {
+    if ui.visuals().dark_mode { SPOTIFY_GREEN } else { Palette::light().text }
 }
 
 fn format_ms(ms: u64) -> String {
@@ -581,16 +584,11 @@ impl SpotifyPanel {
         self.process_jobs();
         let mut action = None;
 
-        ui.horizontal(|ui| {
-            spotify_mark(ui);
-            ui.add(egui::Label::new(RichText::new(tr(
-                "Play songs from your playlists and open their tabs.",
-                "Toque músicas das suas playlists e abra a tab correspondente.",
-            )).weak()).wrap());
-        });
+        ui.label(RichText::new("Spotify").size(style::text::HEADING + 2.0).strong().color(spotify_ink(ui)));
+        ui.label(tr("Play songs from your playlists and open their tabs.", "Toque músicas das suas playlists e abra a tab correspondente."));
         if let Some((text, is_error)) = &self.message {
             let color = if *is_error {
-                Color32::LIGHT_RED
+                ui.visuals().error_fg_color
             } else {
                 ui.visuals().weak_text_color()
             };
@@ -603,7 +601,12 @@ impl SpotifyPanel {
         };
         if !client.is_signed_in() {
             self.forget_account();
-            self.signed_out_ui(ui);
+            let p = Palette::of(ui.ctx());
+            ui.add_space(style::space::S);
+            style::card_frame(&p).show(ui, |ui| {
+                ui.set_width(ui.available_width().min(520.0));
+                self.signed_out_ui(ui);
+            });
             return None;
         }
         if !self.started {
@@ -626,36 +629,40 @@ impl SpotifyPanel {
         }
         ui.separator();
 
+        if let Some(a) = self.library_browser(ui, settings) { action = Some(a); }
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new(tr("Data, artwork and playback provided by", "Dados, capas e reprodução fornecidos pelo")).small().weak());
+            link(ui, RichText::new("Spotify").small().color(spotify_ink(ui)), "https://www.spotify.com");
+        });
+        action
+    }
+
+    fn library_browser(&mut self, ui: &mut Ui, settings: &mut AppSettings) -> Option<SpotifyAction> {
+        let mut action = None;
         let available = (ui.available_height() - 24.0).max(160.0);
-        ui.horizontal_top(|ui| {
-            let list_width = (ui.available_width() * 0.3).clamp(160.0, 320.0);
-            ui.allocate_ui(egui::vec2(list_width, available), |ui| {
-                ui.set_min_height(available);
+        if ui.available_width() < 820.0 {
+            let width = ui.available_width().min(320.0);
+            ui.menu_button(tr("Choose playlist or source", "Escolher playlist ou origem"), |ui| {
+                ui.set_width(width - 2.0 * style::space::M);
+                ui.set_max_height(available.min(360.0));
                 self.playlists_ui(ui);
             });
-            ui.separator();
-            ui.vertical(|ui| {
-                ui.set_min_height(available);
-                if let Some(a) = self.tracks_ui(ui, settings) {
-                    action = Some(a);
-                }
+            if let Some(a) = self.tracks_ui(ui, settings) { action = Some(a); }
+        } else {
+            ui.horizontal_top(|ui| {
+                let list_width = (ui.available_width() * 0.3).clamp(160.0, 320.0);
+                ui.allocate_ui_with_layout(egui::vec2(list_width, available), egui::Layout::top_down(egui::Align::Min), |ui| {
+                    ui.set_width(list_width);
+                    ui.set_min_height(available);
+                    self.playlists_ui(ui);
+                });
+                ui.separator();
+                ui.vertical(|ui| {
+                    ui.set_min_height(available);
+                    if let Some(a) = self.tracks_ui(ui, settings) { action = Some(a); }
+                });
             });
-        });
-        ui.horizontal(|ui| {
-            ui.label(
-                RichText::new(tr(
-                    "Data, artwork and playback provided by",
-                    "Dados, capas e reprodução fornecidos pelo",
-                ))
-                    .small()
-                    .weak(),
-            );
-            link(
-                ui,
-                RichText::new("Spotify").small().color(SPOTIFY_GREEN),
-                "https://www.spotify.com",
-            );
-        });
+        }
         action
     }
 
@@ -703,25 +710,24 @@ impl SpotifyPanel {
     }
 
     fn signed_out_ui(&mut self, ui: &mut Ui) {
-        ui.add_space(8.0);
+        let p = Palette::of(ui.ctx());
         if self.signing_in_ui(ui) {
             return;
         }
-        if ui
-            .button(RichText::new(tr("Connect to Spotify", "Conectar com o Spotify")).strong())
-            .clicked()
-        {
-            self.start_sign_in();
-        }
-        ui.add_space(6.0);
+        style::section_title(ui, tr("Connect your account", "Conecte sua conta"));
+        ui.label(tr(
+            "Playback stays on your Spotify device. To play music, open Spotify on a phone, computer or speaker with a Premium account.",
+            "A reprodução fica no seu dispositivo Spotify. Para tocar música, abra o Spotify em um celular, computador ou caixa de som com uma conta Premium.",
+        ));
+        ui.add_space(style::space::XS);
         ui.label(RichText::new(tr(
-            "Opens the browser so you can authorize the app. Permissions requested: read your playlists, \
-             see/control what's playing and see what you played recently. Playing requires Spotify Premium and the Spotify app open \
-             on some device (phone, computer, speaker).",
-            "Abre o navegador para você autorizar o app. Permissões pedidas: ler suas playlists, \
-             ver/controlar o que está tocando e ver o que você ouviu recentemente. Tocar exige Spotify Premium e o app do Spotify aberto \
-             em algum aparelho (celular, computador, caixa de som).",
-        )).weak());
+            "Your browser will ask for permission to read playlists and listening history, and to see and control playback.",
+            "O navegador pedirá permissão para ler suas playlists e seu histórico, ver o que está tocando e controlar a reprodução.",
+        )).color(p.text_dim));
+        ui.add_space(style::space::S);
+        let connect = ui.add(style::primary_button(tr("Connect to Spotify", "Conectar com o Spotify"), &p));
+        style::focus_ring(ui, &connect, p.on_accent);
+        if connect.clicked() { self.start_sign_in(); }
     }
 
     fn account_row(&mut self, ui: &mut Ui, client: &SpotifyClient) {
@@ -1181,12 +1187,14 @@ impl SpotifyPanel {
                         if let Some(url) = pick_image(&track.album.images, 40) {
                             remote_image(ui, url, Vec2::splat(32.0));
                         }
-                        let is_playing = playing_id.is_some() && playing_id == track.id;
-                        let title = RichText::new(&track.name);
-                        let title = if is_playing {
-                            title.strong().color(SPOTIFY_GREEN)
+                        let current = playing_id.is_some() && playing_id == track.id;
+                        let title = if current {
+                            let state = if self.playback.as_ref().is_some_and(|s| s.is_playing) {
+                                tr("Now playing", "Tocando agora")
+                            } else { tr("Paused", "Em pausa") };
+                            RichText::new(format!("{state} · {}", track.name)).strong().color(spotify_ink(ui))
                         } else {
-                            title.strong()
+                            RichText::new(&track.name).strong()
                         };
                         let mut details = format!("{} · {}", track.artists_label(), format_ms(track.duration_ms));
                         if let Some(source) = entry.context.as_ref().and_then(|uri| sources.get(uri)) {
@@ -1332,7 +1340,49 @@ fn not_configured_ui(ui: &mut Ui) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn source_browser_stacks_destinations_or_gives_tracks_the_phone_width() {
+        use crate::frontend::ui::tab_start::row_test::{frame, text_rect};
+        let mut page = SpotifyPanel::new();
+        let mut settings = AppSettings::default();
+        // Draw the actual browser with no account, network, artwork or tracks.
+        for width in [374.0, 600.0, 1160.0] {
+            let ctx = egui::Context::default();
+            let out = frame(&ctx, width, vec![], |ui| { page.library_browser(ui, &mut settings); });
+            let tracks = text_rect(&out, "Choose a playlist.");
+            if width < 820.0 {
+                let chooser = text_rect(&out, "Choose playlist or source");
+                assert!(chooser.bottom() < tracks.top());
+                assert!(tracks.left() < 32.0, "track pane must start at the page edge");
+            } else {
+                let queue = text_rect(&out, "▶ Up next");
+                let recent = text_rect(&out, "🕘 Recently played");
+                assert!(recent.top() > queue.bottom());
+                assert!(text_rect(&out, "Playlists").top() > recent.bottom());
+                assert!(tracks.left() > recent.right());
+            }
+        }
+    }
     use crate::spotify::types::Artist;
+
+    #[test]
+    fn daylight_track_rows_name_the_current_song_without_color() {
+        use crate::frontend::ui::tab_start::row_test::{frame, text_rect};
+        let ctx = egui::Context::default();
+        ctx.set_visuals(egui::Visuals::light());
+        let mut page = SpotifyPanel::new();
+        page.client = None;
+        let current = entry("A", &["Demo"], None);
+        page.view = Some(View::Queue);
+        page.tracks = Some((View::Queue, vec![current.clone(), entry("B", &["Demo"], None)]));
+        for (playing, expected) in [(true, "Now playing · Song A"), (false, "Paused · Song A")] {
+            page.playback = Some(PlaybackState { is_playing: playing, item: Some(current.track.clone()), ..Default::default() });
+            let out = frame(&ctx, 1160.0, vec![], |ui| { page.tracks_ui(ui, &mut AppSettings::default()); });
+            text_rect(&out, expected);
+            text_rect(&out, "Song B");
+        }
+    }
 
     fn render(panel: &mut SpotifyPanel, settings: &mut AppSettings) {
         let ctx = egui::Context::default();

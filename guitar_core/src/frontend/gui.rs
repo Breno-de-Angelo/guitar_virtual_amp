@@ -162,8 +162,9 @@ fn nav_item(ui: &mut egui::Ui, page: Page, selected: bool, size: egui::Vec2, bot
             egui::FontId::proportional(label_size),
             color,
         );
+        style::focus_ring(ui, &response, if selected && !bottom { palette.on_accent } else { palette.accent });
     }
-    response
+    response.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(page.label())
 }
 
 /// Prepares file-backed pedals before publishing a UI chain, including a
@@ -747,22 +748,19 @@ impl AudioApp {
     fn top_bar(&mut self, ui: &mut egui::Ui, narrow: bool) {
         let palette = Palette::of(ui.ctx());
         ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 6.0;
+            let touch = ui.ctx().screen_rect().width() < style::NARROW_WIDTH;
+            ui.spacing_mut().item_spacing.x = if touch { 2.0 } else { 6.0 };
             self.preset_switcher(ui, narrow, &palette);
-            ui.separator();
+            if !touch { ui.separator(); }
 
-            // Meters. IN/OUT in both languages, like the jacks on real gear.
-            if narrow {
-                // Stacked, to leave room on a phone's single row.
-                ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = 3.0;
-                    level_meter(ui, &self.in_meter, vec2(64.0, 10.0), "IN");
-                    level_meter(ui, &self.out_meter, vec2(64.0, 10.0), "OUT");
-                });
-            } else {
-                level_meter(ui, &self.in_meter, vec2(90.0, 12.0), "IN");
-                level_meter(ui, &self.out_meter, vec2(90.0, 12.0), "OUT");
-            }
+            // Meters share a scale and a label gutter. Stacking also leaves
+            // room for transport controls without a second row at rail widths.
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 1.0;
+                let width = if narrow { 70.0 } else { 126.0 };
+                level_meter(ui, &self.in_meter, vec2(width, 15.0), "IN");
+                level_meter(ui, &self.out_meter, vec2(width, 15.0), "OUT");
+            });
 
             self.mute_button(ui, &palette);
             if narrow {
@@ -800,7 +798,7 @@ impl AudioApp {
 
     /// ◀ preset ▶ (and 💾 when a user preset was edited).
     fn preset_switcher(&mut self, ui: &mut egui::Ui, narrow: bool, palette: &Palette) {
-        if ui.button("◀").on_hover_text(tr("Previous preset (PageUp)", "Preset anterior (PageUp)")).clicked() {
+        if style::icon_button(ui, egui::Button::new("◀"), tr("Previous preset (PageUp)", "Preset anterior (PageUp)")).clicked() {
             self.step_preset(-1);
         }
         let dirty = self.preset_dirty();
@@ -820,7 +818,10 @@ impl AudioApp {
         if self.current_preset.is_some() {
             hover = format!("{name}\n{hover}");
         }
-        let width = if narrow { 110.0 } else { 160.0 };
+        let width = if ui.ctx().screen_rect().width() < style::NARROW_WIDTH {
+            // Four 48 pt icon targets, the stacked meter, and five 2 pt gaps.
+            (ui.max_rect().width() - 4.0 * style::TOUCH_TARGET - 70.0 - 10.0).clamp(62.0, 160.0)
+        } else { 160.0 };
         let size = vec2(width, ui.spacing().interact_size.y);
         if ui.add_sized(size, egui::Button::new(label).truncate()).on_hover_text(hover).clicked() {
             self.page = Page::Presets;
@@ -828,7 +829,7 @@ impl AudioApp {
         if !narrow {
             kind_badge(ui, kind);
         }
-        if ui.button("▶").on_hover_text(tr("Next preset (PageDown)", "Próximo preset (PageDown)")).clicked() {
+        if style::icon_button(ui, egui::Button::new("▶"), tr("Next preset (PageDown)", "Próximo preset (PageDown)")).clicked() {
             self.step_preset(1);
         }
         let save_hover = if kind == PresetKind::Own {
@@ -836,7 +837,7 @@ impl AudioApp {
         } else {
             tr("Save the edited chain as a new preset of yours (Ctrl+S)", "Salvar a cadeia alterada como um novo preset seu (Ctrl+S)")
         };
-        if dirty && ui.button("💾").on_hover_text(save_hover).clicked() {
+        if dirty && style::icon_button(ui, egui::Button::new("💾"), save_hover).clicked() {
             self.save_current_preset();
         }
     }
@@ -845,7 +846,7 @@ impl AudioApp {
         let muted = self.controls.muted();
         let mute_text = if muted { RichText::new("🔇").color(palette.danger) } else { RichText::new("🔊") };
         let hover = if muted { tr("Muted: click to unmute (M)", "Mudo: clique para reativar (M)") } else { tr("Mute (M)", "Silenciar (M)") };
-        if ui.add(egui::Button::new(mute_text).selected(muted)).on_hover_text(hover).clicked() {
+        if style::icon_button(ui, egui::Button::new(mute_text).selected(muted), hover).clicked() {
             self.set_muted(!self.user_muted);
         }
     }
@@ -933,7 +934,11 @@ impl AudioApp {
 
     /// Phones: the "…" menu with what doesn't fit the top bar.
     fn top_bar_menu(&mut self, ui: &mut egui::Ui, palette: &Palette) {
-        ui.menu_button(RichText::new("…").strong(), |ui| {
+        let mut button = egui::Button::new(RichText::new("…").strong());
+        if ui.ctx().screen_rect().width() < style::NARROW_WIDTH {
+            button = button.min_size(egui::Vec2::splat(style::TOUCH_TARGET));
+        }
+        let (more, _) = egui::containers::menu::MenuButton::from_button(button).ui(ui, |ui| {
             ui.set_min_width(240.0);
             let rec = if self.recorder.is_recording() { tr("⏹ Stop recording", "⏹ Parar a gravação") } else { tr("⏺ Record", "⏺ Gravar") };
             if ui.button(rec).clicked() {
@@ -956,7 +961,14 @@ impl AudioApp {
             self.volume_slider(ui, palette);
             ui.separator();
             self.audio_status_label(ui, palette);
+            if ui.button(tr("Keyboard shortcuts (F1)", "Atalhos de teclado (F1)")).clicked() {
+                self.show_shortcuts = true;
+                ui.close();
+            }
         });
+        let label = tr("Master controls", "Controles gerais");
+        more.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, more.enabled(), label));
+        more.on_hover_text(label);
     }
 
     fn nav_rail(&mut self, ui: &mut egui::Ui) {
@@ -1240,9 +1252,10 @@ impl eframe::App for AudioApp {
         chain_changed |= self.handle_dropped_files(ctx);
 
         egui::TopBottomPanel::top("top_bar")
-            .frame(egui::Frame::new().fill(palette.panel).inner_margin(egui::Margin::symmetric(10, 6)))
+            .frame(egui::Frame::new().fill(palette.panel).inner_margin(egui::Margin::symmetric(if narrow { 4 } else { 10 }, 6)))
             .show(ctx, |ui| {
-                self.top_bar(ui, narrow);
+                // The rail starts at 720, but the full master strip needs more room.
+                self.top_bar(ui, ui.available_width() < 980.0);
             });
         // The Settings page shows the error itself, next to the devices.
         if let Some(error) = self.devices.error.clone().filter(|_| self.page != Page::Settings) {
@@ -1254,8 +1267,9 @@ impl eframe::App for AudioApp {
                 )
                 .show(ctx, |ui| {
                     ui.horizontal_wrapped(|ui| {
-                        if narrow {
-                            // One line on phones; the Settings page has the full message.
+                        let compact = ui.available_width() < 980.0;
+                        if compact {
+                            // Keep Retry on the same line at the rail breakpoint too.
                             let short = self.devices.status().short_label().unwrap_or(tr("audio problem", "problema no áudio"));
                             ui.colored_label(palette.danger, format!("⚠ {short}"));
                         } else {
@@ -1264,7 +1278,7 @@ impl eframe::App for AudioApp {
                         if ui.button(tr("Retry", "Tentar de novo")).clicked() {
                             self.devices.retry(&self.pedal_chain);
                         }
-                        let settings = if narrow { tr("Settings", "Ajustes") } else { tr("Audio settings", "Ajustes de áudio") };
+                        let settings = if compact { tr("Settings", "Ajustes") } else { tr("Audio settings", "Ajustes de áudio") };
                         if ui.button(settings).clicked() {
                             self.page = Page::Settings;
                         }
@@ -1299,9 +1313,11 @@ impl eframe::App for AudioApp {
         if self.show_shortcuts {
             let mut open = true;
             egui::Window::new(tr("Keyboard shortcuts", "Atalhos de teclado"))
-                .id(egui::Id::new("shortcuts_window")).open(&mut open).collapsible(false).resizable(false).show(ctx, |ui| {
-                shortcuts_grid(ui);
-            });
+                .id(egui::Id::new("shortcuts_window")).open(&mut open).collapsible(false).resizable(false)
+                .default_width((ctx.screen_rect().width() - 48.0).clamp(160.0, 560.0))
+                .vscroll(true).max_height((ctx.screen_rect().height() - 120.0).max(100.0)).show(ctx, |ui| {
+                    shortcuts_grid(ui);
+                });
             self.show_shortcuts = open;
         }
 
@@ -1320,6 +1336,7 @@ impl eframe::App for AudioApp {
                             .corner_radius(egui::CornerRadius::same(6))
                             .inner_margin(egui::Margin::symmetric(12, 8))
                             .show(ui, |ui| {
+                                ui.set_max_width((ctx.screen_rect().width() - 64.0).clamp(100.0, 460.0));
                                 ui.label(RichText::new(&toast.text).color(if toast.error { palette.danger } else { palette.text }));
                             });
                     });

@@ -4,6 +4,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+# Expose isolated panel fixtures only to the standalone offscreen renderer.
+ui-snapshots = []
+
 [dependencies]
 crossbeam = "0.8.4"
 eframe = { version = "0.32.1", default-features = false, features = ["glow", "default_fonts", "persistence"] }

@@ -26,7 +26,7 @@
   --on-accent: #1e160a;
   --ok: #5ad26e;
   --warn: #f0c846;
-  --danger: #ff5f5f;
+  --danger: #ff8581;
   --led-on: #ff4632;
   --led-off: #462828;
   --background: #161619;
@@ -34,17 +34,19 @@
   --card: #28282d;
   --card-stroke: #3c3c44;
   --text: #e1e1e6;
-  --text-dim: #9696a0;
+  --text-dim: #ababb4;
   --control: #3a3a40;
+  --control-stroke: #868691;
+  --selected: #47351f;
   /* Palette::category (dark) */
-  --dynamics: #5aaae6;
-  --drive: #eb5f3c;
+  --dynamics: #69b4f0;
+  --drive: #ff8262;
   --amp: #f0a032;
-  --filter: #be78e6;
+  --filter: #cb91ef;
   --modulation: #50c8aa;
-  --pitch: #e66eaa;
-  --time: #6e8cf0;
-  --utility: #9696a0;
+  --pitch: #f084bc;
+  --time: #8ca2ff;
+  --utility: #ababb4;
 
   /* Derived, like the app's text_field_fill / strong text. */
   --field: #0c0c0e;
@@ -60,7 +62,7 @@
   --xxl: 48px;
   --card-radius: 8px;
   --widget-radius: 5px;
-  --touch: 44px;
+  --touch: 48px;
   --content: 1160px;
 
   --font: "Ubuntu", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
@@ -70,11 +72,11 @@
 @media (prefers-color-scheme: light) {
   :root {
     /* Palette::light */
-    --accent: #a85a00;
+    --accent: #814400;
     --on-accent: #ffffff;
-    --ok: #148c32;
-    --warn: #aa7800;
-    --danger: #c81e1e;
+    --ok: #156332;
+    --warn: #785500;
+    --danger: #ac2528;
     --led-on: #e6281e;
     --led-off: #c8b4b4;
     --background: #f4f3f0;
@@ -82,17 +84,19 @@
     --card: #fcfcfa;
     --card-stroke: #cdcac4;
     --text: #1e1e22;
-    --text-dim: #696973;
+    --text-dim: #54545d;
     --control: #d7d4ce;
-    /* Palette::category (light: 80% brightness) */
-    --dynamics: #4888b8;
-    --drive: #bc4c30;
-    --amp: #c08028;
-    --filter: #9860b8;
-    --modulation: #40a088;
-    --pitch: #b85888;
-    --time: #5870c0;
-    --utility: #787880;
+    --control-stroke: #78736b;
+    --selected: #f6e5ce;
+    /* Palette::category (daylight inks) */
+    --dynamics: #285780;
+    --drive: #993d23;
+    --amp: #7e4f02;
+    --filter: #744092;
+    --modulation: #166754;
+    --pitch: #933a68;
+    --time: #46539b;
+    --utility: #54545d;
 
     --field: #e8e6e2;
     --text-strong: #000000;

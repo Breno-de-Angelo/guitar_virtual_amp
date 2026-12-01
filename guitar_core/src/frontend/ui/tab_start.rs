@@ -199,9 +199,16 @@ fn tab_link(ui: &mut Ui, title: &str, detail: &str, hover: &Path) -> bool {
         .response
         .on_hover_cursor(egui::CursorIcon::PointingHand)
         .on_hover_text(hover.display().to_string());
+    response.widget_info(|| {
+        let name = if detail.is_empty() { title.to_owned() } else { format!("{title} · {detail}") };
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, response.enabled(), name)
+    });
+    let rect = response.rect.expand2(egui::vec2(style::space::XS, 2.0));
     if response.hovered() {
-        let rect = response.rect.expand2(egui::vec2(style::space::XS, 2.0));
         ui.painter().set(background, egui::Shape::rect_filled(rect, 4.0, palette.accent.gamma_multiply(0.15)));
+    }
+    if response.has_focus() {
+        ui.painter().rect_stroke(rect, 4.0, (2.0, palette.accent), egui::StrokeKind::Inside);
     }
     response.clicked()
 }
@@ -553,6 +560,67 @@ pub fn drop_zone(ui: &mut Ui) {
                 );
             });
         });
+}
+
+/// Headless input and bounds checks shared by the Tabs and Presets row tests.
+#[cfg(test)]
+pub(super) mod row_test {
+    use super::*;
+
+    pub fn frame(ctx: &egui::Context, width: f32, events: Vec<egui::Event>, mut draw: impl FnMut(&mut Ui)) -> egui::FullOutput {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 500.0))),
+            events,
+            ..Default::default()
+        };
+        ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                if width < style::NARROW_WIDTH {
+                    ui.spacing_mut().interact_size.y = style::TOUCH_TARGET;
+                }
+                let right = ui.max_rect().right();
+                draw(ui);
+                assert!(ui.min_rect().right() <= right + 0.5, "row exceeds {right}: {:?}", ui.min_rect());
+            });
+        })
+    }
+
+    pub fn text_rect(output: &egui::FullOutput, label: &str) -> egui::Rect {
+        output.shapes.iter().find_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.text() == label => Some(t.visual_bounding_rect()),
+            _ => None,
+        }).unwrap_or_else(|| panic!("no visible label {label:?}"))
+    }
+
+    pub fn click(pos: egui::Pos2) -> Vec<egui::Event> {
+        let button = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+        vec![egui::Event::PointerMoved(pos), button(true), button(false)]
+    }
+
+    pub fn key(key: egui::Key) -> egui::Event {
+        egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }
+    }
+
+    pub fn assert_focused_button(ctx: &egui::Context, output: &egui::FullOutput, name: &str) {
+        assert!(output.platform_output.events.iter().any(|e| {
+            let info = e.widget_info();
+            info.typ == egui::WidgetType::Button && info.label.as_deref() == Some(name)
+        }), "missing button name {name:?}");
+        let id = ctx.memory(|m| m.focused()).expect("keyboard focus");
+        let rect = ctx.read_response(id).unwrap().rect;
+        let accent = Palette::of(ctx).accent;
+        assert!(output.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r)
+            if r.stroke.color == accent && r.stroke.width >= 2.0 && r.rect.contains_rect(rect))), "no focus ring");
+    }
+
+    #[test]
+    fn tab_row_announces_title_and_detail_and_opens_from_the_keyboard() {
+        let ctx = egui::Context::default();
+        let row = |ui: &mut Ui| tab_link(ui, "Song", "Artist", Path::new("song.gp5"));
+        let focused = frame(&ctx, 320.0, vec![key(egui::Key::Tab)], |ui| assert!(!row(ui)));
+        assert_focused_button(&ctx, &focused, "Song · Artist");
+        frame(&ctx, 320.0, vec![key(egui::Key::Enter)], |ui| assert!(row(ui)));
+    }
 }
 
 #[cfg(test)]

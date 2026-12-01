@@ -1178,10 +1178,15 @@ impl TabPlayerPanel {
             .auto_shrink([false, true])
             .show(ui, |ui| {
                 self.file_row(ui, settings);
+                // On compact layouts several rows of tone/tuning suggestions
+                // used to push the transport below the fold. Keep errors first.
+                let transport_first = ui.available_width() < style::NARROW_WIDTH
+                    && !self.message.as_ref().is_some_and(|(_, error, _)| *error);
+                if transport_first { self.transport_row(ui, settings); }
                 tone = self.info_row(ui);
                 self.transcriber_ui(ui, settings);
                 ui.add_space(style::space::XS);
-                self.transport_row(ui, settings);
+                if !transport_first { self.transport_row(ui, settings); }
                 if settings.ui.staff_view != self.staff_view {
                     settings.ui.staff_view = self.staff_view;
                     save_settings(settings);
@@ -1363,9 +1368,15 @@ impl TabPlayerPanel {
         let palette = Palette::of(ui.ctx());
         let narrow = ui.ctx().screen_rect().width() < style::NARROW_WIDTH;
         ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new(tr("Or:", "Ou:")).small().color(palette.text_dim));
+            if !narrow { ui.label(RichText::new(tr("Or:", "Ou:")).small().color(palette.text_dim)); }
             #[cfg(not(target_os = "android"))]
-            if chip(ui, tr("📂 Open a Guitar Pro file...", "📂 Abrir arquivo Guitar Pro...")).clicked()
+            let open_file = if narrow {
+                ui.button(tr("📂 Open Guitar Pro…", "📂 Abrir Guitar Pro…"))
+            } else {
+                ui.small_button(tr("📂 Open a Guitar Pro file...", "📂 Abrir arquivo Guitar Pro..."))
+            };
+            #[cfg(not(target_os = "android"))]
+            if open_file.clicked()
                 && let Some(path) = rfd::FileDialog::new()
                     .add_filter("Guitar Pro", SUPPORTED_EXTENSIONS)
                     .pick_file()
@@ -1375,13 +1386,17 @@ impl TabPlayerPanel {
             #[cfg(target_os = "android")]
             {
                 ui.text_edit_singleline(&mut self.path_input);
-                if ui.small_button(tr("Open tab", "Abrir tab")).clicked() {
+                if ui.button(tr("Open tab", "Abrir tab")).clicked() {
                     self.load_tab(PathBuf::from(self.path_input.trim()));
                 }
             }
-            let transcribe = egui::Button::new(tr("⚡ Transcribe an audio file...", "⚡ Transcrever arquivo de áudio..."));
+            let transcribe = if narrow {
+                egui::Button::new(tr("⚡ Transcribe audio…", "⚡ Transcrever áudio…"))
+            } else {
+                egui::Button::new(tr("⚡ Transcribe an audio file...", "⚡ Transcrever arquivo de áudio...")).small()
+            };
             if ui
-                .add_enabled(!self.transcriber.is_running(), if narrow { transcribe } else { transcribe.small() })
+                .add_enabled(!self.transcriber.is_running(), transcribe)
                 .on_hover_text(tr(
                     "Makes a tab from a recording you have (mp3, flac, wav...)",
                     "Gera uma tab a partir de uma gravação que você tem (mp3, flac, wav...)",
@@ -1417,9 +1432,14 @@ impl TabPlayerPanel {
             if self.loading_tab.is_some() {
                 ui.spinner();
             }
-            if let Some(tab) = self.tab.as_ref().filter(|_| !narrow) {
+            if let Some(tab) = self.tab.as_ref() {
                 let s = &tab.score;
                 let title = if s.title.is_empty() { tr("(untitled)", "(sem título)") } else { &s.title };
+                if narrow {
+                    // Give the song the rest of the Back row, not a row below it.
+                    ui.add(egui::Label::new(RichText::new(title).size(style::text::HEADING).strong()).truncate()).on_hover_text(title);
+                    return;
+                }
                 // Whole labels move to the next row instead of breaking
                 // mid-text; only a title longer than the page is cut.
                 let row = ui.max_rect().width();
@@ -1439,11 +1459,9 @@ impl TabPlayerPanel {
                 );
             }
         });
-        // Phones: the title gets its own line, with the close button.
+        // Phones: only the artist/tempo line sits below Back and the title.
         if let Some(tab) = self.tab.as_ref().filter(|_| narrow) {
             let s = &tab.score;
-            let title = if s.title.is_empty() { tr("(untitled)", "(sem título)") } else { &s.title };
-            ui.add(egui::Label::new(RichText::new(title).size(style::text::HEADING).strong().color(palette.text)).truncate());
             let mut details = trf!("{:.0} bpm · {} bars", "{:.0} bpm · {} compassos", s.initial_tempo, s.bars.len());
             if !s.artist.is_empty() {
                 details = format!("{} · {details}", s.artist);
@@ -1467,7 +1485,9 @@ impl TabPlayerPanel {
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().slider_width = 90.0;
             let play_label = if playing { tr("⏸ Pause", "⏸ Pausar") } else { tr("▶ Play", "▶ Tocar") };
-            if ui.button(play_label).on_hover_text(tr("Space", "Espaço")).clicked() {
+            let play = ui.add(style::primary_button(play_label, &palette)).on_hover_text(tr("Space", "Espaço"));
+            style::focus_ring(ui, &play, palette.on_accent);
+            if play.clicked() {
                 self.toggle_play();
             }
             if ui.button("⏹").on_hover_text(tr("Stop and go back to the start", "Parar e voltar ao início")).clicked() {

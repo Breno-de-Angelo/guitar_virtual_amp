@@ -11,7 +11,7 @@ publish = false
 [workspace]
 
 [dependencies]
-guitar_core = { path = "../../guitar_core" }
+guitar_core = { path = "../../guitar_core", features = ["ui-snapshots"] }
 eframe = "0.32.1"
 egui_kittest = { version = "0.32.1", features = ["wgpu", "snapshot", "eframe"] }
 cpal = "=0.18.2"

@@ -206,6 +206,43 @@ fn format_secs(secs: f64) -> String {
     format!("{}:{:02}", s / 60, s % 60)
 }
 
+/// Song and artist labels stay attached to their inputs when the card is too
+/// narrow for both pairs. Avoid egui's generic wrap between a label and field.
+fn recording_fields(ui: &mut Ui, artist: &mut String, song: &mut String) {
+    let fields = [(tr("Artist:", "Artista:"), artist, 180.0), (tr("Song:", "Música:"), song, 220.0)];
+    if ui.available_width() < 540.0 {
+        let field_width = (ui.available_width() - 72.0).clamp(68.0, 320.0);
+        egui::Grid::new("transcribe_recording_fields").num_columns(2).show(ui, |ui| {
+            for (caption, value, _) in fields {
+                let label = ui.label(caption);
+                let field = egui::TextEdit::singleline(value).desired_width(field_width)
+                    .min_size(egui::vec2(0.0, ui.spacing().interact_size.y)).vertical_align(egui::Align::Center);
+                ui.add(field).labelled_by(label.id);
+                ui.end_row();
+            }
+        });
+    } else {
+        ui.horizontal(|ui| {
+            for (caption, value, width) in fields {
+                let label = ui.label(caption);
+                ui.add(egui::TextEdit::singleline(value).desired_width(width)).labelled_by(label.id);
+            }
+        });
+    }
+}
+
+/// Keep the timestamp readable and give the rail what remains of the row.
+fn preview_seek(ui: &mut Ui, pos: &mut f64, duration: f64) -> egui::Response {
+    ui.horizontal(|ui| {
+        if ui.available_width() >= style::NARROW_WIDTH {
+            ui.add_space(86.0);
+        }
+        ui.label(RichText::new(format!("{} / {}", format_secs(*pos), format_secs(duration))).small().monospace());
+        ui.spacing_mut().slider_width = ui.available_width().min(320.0);
+        ui.add(egui::Slider::new(pos, 0.0..=duration).show_value(false))
+    }).inner
+}
+
 /// A view count the way YouTube writes it in the UI language.
 fn format_views(views: u64) -> String {
     views_text(views, i18n::language())
@@ -420,19 +457,12 @@ impl TranscribePanel {
             self.ytdlp = youtube::find_ytdlp();
             self.ytdlp_checked = true;
         }
-        let narrow = ui.ctx().screen_rect().width() < style::NARROW_WIDTH;
-        // Phones: an icon button, so the field gets the width.
-        let button = if narrow { "🔎" } else { tr("🔎 Search YouTube", "🔎 Buscar no YouTube") };
-        let reserve = if narrow { 120.0 } else { 240.0 };
-        let width = (ui.available_width() - reserve).max(140.0);
-        let hint = if narrow {
-            if self.ytdlp.is_some() { tr("Song or YouTube link", "Música ou link do YouTube") } else { tr("Search your tabs", "Buscar nas suas tabs") }
-        } else if self.ytdlp.is_some() {
-            tr("Find a song: artist and name, or a YouTube link", "Buscar música: artista e nome, ou link do YouTube")
-        } else {
-            tr("Search your tabs by song or artist", "Busque nas suas tabs por música ou artista")
-        };
-        self.query_row(ui, width, hint, button);
+        if self.query_row(ui, tr("Filter your tabs or paste a YouTube link", "Filtre suas tabs ou cole um link do YouTube")) {
+            if !self.open {
+                self.open_for_search();
+            }
+            self.start_search(false);
+        }
     }
 
     /// Opens the form for a search typed on the page: YouTube, nothing
@@ -884,8 +914,7 @@ impl TranscribePanel {
         }
         let narrow = ui.ctx().screen_rect().width() < style::NARROW_WIDTH;
         ui.group(|ui| {
-            if narrow { ui.set_width(ui.available_width()); }
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new(tr("⚡ Transcribe audio", "⚡ Transcrever áudio")).strong());
                 ui.add(egui::Label::new(RichText::new(tr(
                     "makes the tab from a recording, all on this computer",
@@ -901,17 +930,7 @@ impl TranscribePanel {
                 Source::File => self.file_source_ui(ui),
                 Source::YouTube => self.youtube_source_ui(ui),
             }
-            let fields = [(tr("Artist:", "Artista:"), &mut self.artist, 180.0), (tr("Song:", "Música:"), &mut self.title, 220.0)];
-            ui.horizontal_wrapped(|ui| {
-                for (i, (label, value, desired)) in fields.into_iter().enumerate() {
-                    if narrow && i != 0 { ui.end_row(); }
-                    let label = ui.label(label);
-                    // Leave the edit's horizontal margins inside the remaining row.
-                    let width = if narrow { (ui.available_size_before_wrap().x - 12.0).max(40.0) } else { desired };
-                    ui.add(egui::TextEdit::singleline(value).desired_width(width)
-                        .min_size(egui::vec2(0.0, ui.spacing().interact_size.y))).labelled_by(label.id);
-                }
-            });
+            recording_fields(ui, &mut self.artist, &mut self.title);
             // Collapsed, the header says what will be made and with what.
             let (summary, missing) = self.options_summary(settings);
             let mut header = egui::text::LayoutJob::default();
@@ -922,9 +941,15 @@ impl TranscribePanel {
                 egui::TextFormat::simple(body_font, ui.visuals().text_color()),
             );
             let summary_color = if missing { ui.visuals().warn_fg_color } else { ui.visuals().weak_text_color() };
-            if !narrow {
-                header.append(&summary, 8.0, egui::TextFormat::simple(egui::FontId::proportional(style::text::SMALL), summary_color));
-            }
+            header.append(
+                &summary,
+                8.0,
+                egui::TextFormat::simple(egui::FontId::proportional(style::text::SMALL), summary_color),
+            );
+            // CollapsingHeader otherwise lays out its caption without wrapping,
+            // widening the whole form beyond the query and preview on phones.
+            header.wrap.max_width = (ui.available_width() - ui.spacing().indent - ui.spacing().button_padding.x).max(1.0);
+            let header = ui.fonts(|fonts| fonts.layout_job(header));
             let options = egui::CollapsingHeader::new(header)
                 .id_salt("transcribe_options")
                 .default_open(false)
@@ -1152,10 +1177,18 @@ impl TranscribePanel {
         }
     }
 
-    /// The YouTube search field and its button, on the form or (with no tab
-    /// open) at the top of the Tabs page. `width` is the field's.
-    fn query_row(&mut self, ui: &mut Ui, width: f32, hint: &str, button: &str) {
-        ui.horizontal(|ui| {
+    /// The shared search control. Typing filters the page locally; return true
+    /// only for an explicit YouTube search or a pasted video link.
+    fn query_row(&mut self, ui: &mut Ui, hint: &str) -> bool {
+        let available = ui.available_width();
+        let width = if available < style::NARROW_WIDTH {
+            available // Put the actions together on the next line.
+        } else if self.query_on_page {
+            available - 240.0
+        } else {
+            320.0
+        };
+        ui.horizontal_wrapped(|ui| {
             let field = ui.add(
                 egui::TextEdit::singleline(&mut self.query)
                     .hint_text(hint)
@@ -1169,21 +1202,18 @@ impl TranscribePanel {
             let enter = field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
             // A pasted link needs no extra click.
             let pasted_link = field.changed() && youtube::parse_video_id(&self.query).is_some();
-            if field.changed() && self.query.is_empty() {
-                // While editing, abandon the old search without closing the form.
-                self.discard_search();
-            } else if !self.query.is_empty() && ui.small_button("✖").on_hover_text(tr("Clear", "Limpar")).clicked() {
+            if !self.query.is_empty() && ui.button(tr("Clear", "Limpar")).clicked() {
                 self.clear_search();
             }
             let new_search = self.searching.as_ref().is_some_and(|s| !s.append);
             if new_search {
                 ui.spinner();
                 ui.label(RichText::new(tr("searching YouTube...", "buscando no YouTube...")).weak());
-                return;
+                return false;
             }
             let can = self.ytdlp.is_some() && !self.query.trim().is_empty();
             let clicked = ui
-                .add_enabled(can, egui::Button::new(button))
+                .add_enabled(can, egui::Button::new(tr("Search YouTube", "Buscar no YouTube")))
                 .on_hover_text(tr("Search YouTube for recordings to transcribe", "Buscar no YouTube gravações para transcrever"))
                 .on_disabled_hover_text(if self.ytdlp.is_none() {
                     tr(
@@ -1194,13 +1224,8 @@ impl TranscribePanel {
                     tr("Type an artist and song", "Digite artista e música")
                 })
                 .clicked();
-            if can && (clicked || enter || pasted_link) {
-                if !self.open {
-                    self.open_for_search();
-                }
-                self.start_search(false);
-            }
-        });
+            can && (clicked || enter || pasted_link)
+        }).inner
     }
 
     fn file_source_ui(&mut self, ui: &mut Ui) {
@@ -1247,14 +1272,10 @@ impl TranscribePanel {
             );
             return;
         }
-        if !self.query_on_page {
-            let width = (ui.available_width() - 145.0).clamp(80.0, 320.0);
-            self.query_row(
-                ui,
-                width,
-                tr("artist and song, or paste a YouTube link", "artista e música, ou cole um link do YouTube"),
-                tr("🔎 Search", "🔎 Buscar"),
-            );
+        if !self.query_on_page
+            && self.query_row(ui, tr("artist and song, or paste a YouTube link", "artista e música, ou cole um link do YouTube"))
+        {
+            self.start_search(false);
         }
         let mut action = None;
         egui::ScrollArea::vertical()
@@ -1313,7 +1334,7 @@ impl TranscribePanel {
         let loaded = self.preview.as_ref().filter(|p| p.id == video.id);
         let mut action = None;
         let row = ui.scope_builder(egui::UiBuilder::new().sense(egui::Sense::click()), |ui| {
-            ui.horizontal(|ui| {
+            let (_, preview_clicked) = egui::containers::Sides::new().shrink_left().show(ui, |ui| {
                 remote_image(ui, &video.thumbnail_url(), Vec2::new(80.0, 45.0));
                 let info_width = (ui.available_width() - 72.0).max(40.0);
                 ui.vertical(|ui| {
@@ -1365,40 +1386,32 @@ impl TranscribePanel {
                         }
                     });
                 });
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if let Some(load) = loading {
-                        ui.label(RichText::new(format!("{:.0}%", load.progress * 100.0)).small().weak());
-                        ui.spinner();
+            }, |ui| {
+                // Reserve the play/progress control before laying out a long title.
+                if let Some(load) = loading {
+                    ui.label(RichText::new(format!("{:.0}%", load.progress * 100.0)).small().weak());
+                    ui.spinner();
+                    false
+                } else {
+                    let playing = loaded.is_some() && self.player.status().previewing();
+                    let (icon, tip) = if playing {
+                        ("⏸", tr("Pause", "Pausar"))
+                    } else if loaded.is_some() {
+                        ("▶", tr("Resume", "Continuar"))
                     } else {
-                        let playing = loaded.is_some() && self.player.status().previewing();
-                        let (icon, tip) = if playing {
-                            ("⏸", tr("Pause", "Pausar"))
-                        } else if loaded.is_some() {
-                            ("▶", tr("Resume", "Continuar"))
-                        } else {
-                            ("▶", tr("Listen here (downloads the audio, ~3 s)", "Ouvir aqui (baixa o áudio, ~3 s)"))
-                        };
-                        if ui.button(RichText::new(icon).size(16.0)).on_hover_text(tip).clicked() {
-                            action = Some(RowAction::Preview(i));
-                        }
-                    }
-                });
+                        ("▶", tr("Listen here (downloads the audio, ~3 s)", "Ouvir aqui (baixa o áudio, ~3 s)"))
+                    };
+                    ui.button(RichText::new(icon).size(16.0)).on_hover_text(tip).clicked()
+                }
             });
+            if preview_clicked {
+                action = Some(RowAction::Preview(i));
+            }
             if let Some(loaded) = loaded {
-                ui.horizontal(|ui| {
-                    if ui.available_width() > 520.0 { ui.add_space(86.0); }
-                    let mut pos = self.player.status().preview_secs().min(loaded.duration);
-                    ui.spacing_mut().slider_width = (ui.available_width() - 110.0).clamp(44.0, 320.0);
-                    let slider = ui.add(egui::Slider::new(&mut pos, 0.0..=loaded.duration).show_value(false));
-                    if slider.changed() {
-                        action = Some(RowAction::Seek(pos));
-                    }
-                    ui.label(
-                        RichText::new(format!("{} / {}", format_secs(pos), format_secs(loaded.duration)))
-                            .small()
-                            .monospace(),
-                    );
-                });
+                let mut pos = self.player.status().preview_secs().min(loaded.duration);
+                if preview_seek(ui, &mut pos, loaded.duration).changed() {
+                    action = Some(RowAction::Seek(pos));
+                }
             }
         });
         if selected {
@@ -1426,6 +1439,82 @@ mod tests {
 
     fn new_panel() -> TranscribePanel {
         TranscribePanel::new(SongPlayer::new())
+    }
+
+    #[test]
+    fn compact_recording_fields_keep_each_label_with_its_value() {
+        use crate::frontend::ui::tab_start::row_test::{frame, text_rect};
+        let ctx = egui::Context::default();
+        let (mut artist, mut song) = (String::from("A band"), String::from("A tune"));
+        let mut draw = || frame(&ctx, 320.0, vec![], |ui| recording_fields(ui, &mut artist, &mut song));
+        draw(); // egui Grid measures its columns on the first pass.
+        let out = draw();
+        let artist = text_rect(&out, "Artist:");
+        let song = text_rect(&out, "Song:");
+        assert!(song.top() > artist.bottom());
+        for (label, value) in [(artist, "A band"), (song, "A tune")] {
+            let value = text_rect(&out, value);
+            assert!((value.center().y - label.center().y).abs() < 2.0);
+            assert!(value.left() > label.right());
+        }
+    }
+
+    #[test]
+    fn phone_query_names_the_remote_action_and_preserves_enter_and_clear() {
+        use crate::frontend::ui::tab_start::row_test::{click, frame, key, text_rect};
+        let ctx = egui::Context::default();
+        let mut panel = new_panel();
+        panel.ytdlp = Some(PathBuf::from("unused")); // Exercise submission intent, not a worker.
+        panel.focus_query = true;
+        panel.ytdlp_checked = true;
+        panel.set_query_on_page(true);
+        let page = frame(&ctx, 320.0, vec![], |ui| panel.search_bar(ui));
+        text_rect(&page, "Search YouTube");
+        let draw = |panel: &mut TranscribePanel, events| {
+            let mut submit = false;
+            let output = frame(&ctx, 320.0, events, |ui| submit |= panel.query_row(ui, "Song"));
+            (submit, output)
+        };
+        let (submit, typed) = draw(&mut panel, vec![egui::Event::Text("One".into())]);
+        assert_eq!(panel.query(), "One");
+        assert!(!submit, "typing only changes the local filter");
+        let field = ctx.read_response(ctx.memory(|m| m.focused()).unwrap()).unwrap().rect;
+        let search = text_rect(&typed, "Search YouTube");
+        let clear = text_rect(&typed, "Clear");
+        assert!(search.top() > field.bottom() && clear.top() > field.bottom());
+        assert!(draw(&mut panel, vec![key(Key::Enter)]).0);
+        assert!(draw(&mut panel, click(search.center())).0);
+        assert!(!draw(&mut panel, click(clear.center())).0);
+        assert!(panel.query().is_empty());
+
+        panel.set_query_on_page(false);
+        panel.source = Source::YouTube;
+        panel.open = true;
+        let form = frame(&ctx, 320.0, vec![], |ui| {
+            assert!(panel.ui(ui, &mut AppSettings::default()).is_none());
+        });
+        text_rect(&form, "Search YouTube");
+    }
+
+    #[test]
+    fn preview_rail_fits_after_the_clock_and_accepts_keyboard_seek() {
+        use crate::frontend::ui::tab_start::row_test::{frame, key};
+        let ctx = egui::Context::default();
+        let mut pos = 0.0;
+        frame(&ctx, 280.0, vec![], |ui| {
+            let right = ui.max_rect().right();
+            let rail = preview_seek(ui, &mut pos, 3600.0);
+            assert!((rail.rect.right() - right).abs() < 1.0);
+            assert!(rail.rect.width() > style::TOUCH_TARGET);
+            rail.request_focus();
+        });
+        frame(&ctx, 280.0, vec![key(Key::ArrowRight)], |ui| {
+            assert!(preview_seek(ui, &mut pos, 3600.0).changed());
+        });
+        assert!(pos > 0.0);
+        frame(&ctx, 1000.0, vec![], |ui| {
+            assert!((preview_seek(ui, &mut pos, 3600.0).rect.width() - 320.0).abs() < 1.0);
+        });
     }
 
     #[test]

@@ -4,7 +4,7 @@
 
 use std::collections::VecDeque;
 
-use eframe::egui::{RichText, Ui};
+use eframe::egui::{ComboBox, RichText, Ui};
 use egui_plot::{GridMark, Line, Plot, PlotPoints, log_grid_spacer};
 
 use crate::frontend::lib::fft::SpectrumAnalyzer;
@@ -52,23 +52,56 @@ impl AnalyzerPage {
         }
     }
 
-    /// Draws the page. `dry` picks the guitar before (true) or after the
-    /// pedals; returns `true` when the user changed it.
-    pub fn ui(&mut self, ui: &mut Ui, buffer: &VecDeque<f64>, dry: &mut bool) -> bool {
-        let palette = Palette::of(ui.ctx());
-        let rate = GLOBAL_CONFIG.sample_rate as f64;
+    fn controls(
+        &mut self,
+        ui: &mut Ui,
+        buffer: &VecDeque<f64>,
+        dry: &mut bool,
+        tr: impl Fn(&'static str, &'static str) -> &'static str,
+    ) -> bool {
+        // Budget whole groups, including their leading separator, rather than
+        // letting a label or the last time-base choice wrap on its own.
+        const TIME_CHOICES_WIDTH: f32 = 340.0;
+        const TIME_MENU_WIDTH: f32 = 160.0;
+        const HOLD_GROUP_WIDTH: f32 = 320.0;
         let mut source_changed = false;
         let narrow = ui.available_width() < crate::frontend::style::NARROW_WIDTH;
         ui.horizontal_wrapped(|ui| {
-            ui.label(tr("Signal:", "Sinal:"));
-            source_changed |= ui.selectable_value(dry, false, tr("after the pedals", "depois dos pedais")).changed();
-            source_changed |= ui.selectable_value(dry, true, tr("dry guitar", "guitarra sem pedais")).changed();
-            if narrow { ui.end_row(); } else { ui.separator(); }
-            ui.label(tr("Time base:", "Base de tempo:"));
-            for ms in TIME_BASES_MS {
-                ui.selectable_value(&mut self.time_base_ms, ms, format!("{ms:.0} ms"));
+            ui.horizontal(|ui| {
+                ui.label(tr("Signal:", "Sinal:"));
+                source_changed |= ui.selectable_value(dry, false, tr("After pedals", "Após pedais")).changed();
+                source_changed |= ui.selectable_value(dry, true, tr("Dry", "Direto"))
+                    .on_hover_text(tr("Guitar before the pedals", "Guitarra antes dos pedais")).changed();
+            });
+            let room = ui.available_size_before_wrap().x;
+            if room < TIME_MENU_WIDTH {
+                ui.end_row();
+            } else {
+                ui.separator();
             }
-            if narrow { ui.end_row(); } else { ui.separator(); }
+            ui.horizontal(|ui| {
+                if room >= TIME_CHOICES_WIDTH {
+                    ui.label(tr("Time base (ms):", "Base de tempo (ms):"));
+                    for ms in TIME_BASES_MS {
+                        ui.selectable_value(&mut self.time_base_ms, ms, format!("{ms:.0}"));
+                    }
+                } else {
+                    let label = ui.label(tr("Window:", "Janela:"));
+                    ComboBox::from_id_salt("analyzer_time_base").width(80.0)
+                        .selected_text(format!("{:.0} ms", self.time_base_ms))
+                        .show_ui(ui, |ui| {
+                            for ms in TIME_BASES_MS {
+                                ui.selectable_value(&mut self.time_base_ms, ms, format!("{ms:.0} ms"));
+                            }
+                        })
+                        .response.labelled_by(label.id);
+                }
+            });
+            if ui.available_size_before_wrap().x < HOLD_GROUP_WIDTH {
+                ui.end_row();
+            } else {
+                ui.separator();
+            }
             let mut frozen = self.frozen.is_some();
             if ui.toggle_value(&mut frozen, tr("❄ Freeze", "❄ Congelar")).on_hover_text(tr("Hold the current picture", "Manter a imagem atual")).changed() {
                 self.frozen = None;
@@ -82,6 +115,15 @@ impl AnalyzerPage {
                 self.peak_hold.clear();
             }
         });
+        source_changed
+    }
+
+    /// Draws the page. `dry` picks the guitar before (true) or after the
+    /// pedals; returns `true` when the user changed it.
+    pub fn ui(&mut self, ui: &mut Ui, buffer: &VecDeque<f64>, dry: &mut bool) -> bool {
+        let palette = Palette::of(ui.ctx());
+        let rate = GLOBAL_CONFIG.sample_rate as f64;
+        let source_changed = self.controls(ui, buffer, dry, tr);
 
         let (wave, spectrum) = match &self.frozen {
             Some((w, s)) => (w.clone(), s.clone()),
@@ -178,6 +220,61 @@ mod tests {
         assert!(samples[i - 1] < 0.0 && samples[i] >= 0.0);
         // Too little data for a full window: start at 0.
         assert_eq!(trigger_index(&[0.1, 0.2], 10), 0);
+    }
+
+    #[test]
+    fn toolbar_fits_its_page_and_keeps_related_controls_on_one_row() {
+        use crate::frontend::style;
+        use crate::shared::i18n::Language;
+
+        for lang in [Language::English, Language::Portuguese] {
+            let tr = |en: &'static str, pt: &'static str| if lang == Language::English { en } else { pt };
+            for (width, menu, rows) in [(374.0, true, 2), (600.0, false, 2), (1000.0, false, 1)] {
+                let ctx = egui::Context::default();
+                style::apply(&ctx, &Default::default(), width < style::NARROW_WIDTH, &mut None);
+                let mut page = AnalyzerPage::new();
+                page.time_base_ms = 80.0;
+                let out = ctx.run(Default::default(), |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let toolbar = ui.scope(|ui| {
+                            // Constrain a fresh child: the central panel already occupies the viewport.
+                            ui.set_width(width);
+                            assert!((ui.available_width() - width).abs() < 0.5);
+                            page.controls(ui, &VecDeque::new(), &mut true, tr)
+                        });
+                        assert!(!toolbar.inner, "layout alone must not change the signal source");
+                        let rect = toolbar.response.rect;
+                        let max_height = rows as f32 * ui.spacing().interact_size.y + (rows - 1) as f32 * ui.spacing().item_spacing.y;
+                        assert!(rect.width() <= width + 1.0 && rect.height() <= max_height + 1.0, "{lang:?}, {width} pt: {rect:?}");
+                    });
+                });
+
+                // Check the actual label positions, not just a breakpoint function.
+                let y = |label: &str| out.shapes.iter().find_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if t.galley.text() == label => Some(t.pos.y + t.galley.size().y / 2.0),
+                    _ => None,
+                }).unwrap_or_else(|| panic!("{lang:?}, {width} pt: missing {label}"));
+                let same_row = |a: f32, b: f32| (a - b).abs() < style::space::XS;
+                let signal = y(tr("Signal:", "Sinal:"));
+                for label in [tr("After pedals", "Após pedais"), tr("Dry", "Direto")] {
+                    assert!(same_row(signal, y(label)));
+                }
+                if menu {
+                    for label in [tr("Window:", "Janela:"), "80 ms"] {
+                        assert!(same_row(signal, y(label)));
+                    }
+                } else {
+                    for label in [tr("Time base (ms):", "Base de tempo (ms):"), "5", "10", "20", "40", "80"] {
+                        assert!(same_row(signal, y(label)));
+                    }
+                }
+                let hold = y(tr("❄ Freeze", "❄ Congelar"));
+                assert_eq!(same_row(signal, hold), rows == 1);
+                for label in [tr("Peak hold", "Segurar picos"), tr("Reset peaks", "Zerar picos")] {
+                    assert!(same_row(hold, y(label)));
+                }
+            }
+        }
     }
 
     #[test]
