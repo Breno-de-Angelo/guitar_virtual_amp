@@ -24,18 +24,26 @@ const MAX_FILES: usize = 50_000;
 /// Recursively lists the Guitar Pro files under `dir`, sorted. Hidden
 /// folders and symlinked folders are skipped.
 pub fn scan_library(dir: &Path) -> Vec<PathBuf> {
+    scan_library_checked(dir).unwrap_or_default()
+}
+
+/// A chosen library that is offline or unreadable isn't an empty library.
+/// Unreadable subfolders are still skipped without hiding accessible tabs.
+pub(crate) fn scan_library_checked(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
     let mut found = Vec::new();
     let mut stack = vec![(dir.to_path_buf(), 0usize)];
     let mut visited = 0usize;
     while let Some((folder, depth)) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&folder) else {
-            continue;
+        let entries = match std::fs::read_dir(&folder) {
+            Ok(entries) => entries,
+            Err(e) if depth == 0 => return Err(e),
+            Err(_) => continue,
         };
         for entry in entries.flatten() {
             visited += 1;
             if visited > MAX_FILES {
                 found.sort();
-                return found;
+                return Ok(found);
             }
             let path = entry.path();
             let Ok(kind) = entry.file_type() else {
@@ -46,13 +54,13 @@ pub fn scan_library(dir: &Path) -> Vec<PathBuf> {
                 if !hidden && depth + 1 < MAX_DEPTH {
                     stack.push((path, depth + 1));
                 }
-            } else if !hidden && is_tab_file(&path) {
+            } else if !hidden && is_tab_file(&path) && (kind.is_file() || (kind.is_symlink() && path.is_file())) {
                 found.push(path);
             }
         }
     }
     found.sort();
-    found
+    Ok(found)
 }
 
 fn is_tab_file(path: &Path) -> bool {
@@ -385,10 +393,25 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn library_links_must_resolve_to_a_tab_file_not_a_folder() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let library = dir.path().join("tabs");
+        std::fs::create_dir(&library).unwrap();
+        let real = dir.path().join("real.gp5");
+        std::fs::write(&real, b"fixture").unwrap();
+        symlink(&real, library.join("playable.gp5")).unwrap();
+        symlink(dir.path().join("missing"), library.join("moved.gp5")).unwrap();
+        symlink(dir.path(), library.join("not-a-file.gp5")).unwrap();
+        assert_eq!(scan_library_checked(&library).unwrap(), [library.join("playable.gp5")]);
+    }
+
     #[test]
     fn scan_finds_tab_files_recursively_and_skips_hidden() {
-        let root = std::env::temp_dir().join(format!("gva_tab_library_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
+        let scratch = tempfile::tempdir().unwrap();
+        let root = scratch.path();
         std::fs::create_dir_all(root.join("rock/ac dc")).unwrap();
         std::fs::create_dir_all(root.join(".cache")).unwrap();
         for file in [
@@ -399,7 +422,7 @@ mod tests {
         ] {
             std::fs::write(root.join(file), b"").unwrap();
         }
-        let found = scan_library(&root);
+        let found = scan_library(root);
         let names: Vec<String> = found
             .iter()
             .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
@@ -407,6 +430,5 @@ mod tests {
         assert_eq!(names.len(), 2, "{names:?}");
         assert!(names.contains(&"Back In Black.GP5".to_string()));
         assert!(names.contains(&"One.gp".to_string()));
-        let _ = std::fs::remove_dir_all(&root);
     }
 }

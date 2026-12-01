@@ -12,6 +12,7 @@
 //! results are cached; the cache refreshes when the page is opened again,
 //! when the tab folder changes, or on ⟳.
 
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use eframe::egui::{self, RichText, Ui};
@@ -22,7 +23,7 @@ use crate::frontend::ui::transcribe::repository_dir;
 use crate::shared::i18n::tr;
 use crate::shared::settings::{save_settings, AppSettings};
 use crate::shared::tab::import::SUPPORTED_EXTENSIONS;
-use crate::shared::tab::library::{scan_library, words};
+use crate::shared::tab::library::{scan_library_checked, words};
 use crate::shared::tab::repository::{self, TabMetadata};
 use crate::trf;
 
@@ -60,14 +61,17 @@ struct TabEntry {
 }
 
 impl TabEntry {
-    /// Title and artist from the sidecar when there is one, else guessed
-    /// from an "Artist - Title" file name.
+    /// Reads the sidecar on the listing worker, including for recent files.
+    fn from_file(path: PathBuf, folder: String) -> Self {
+        let meta = repository::load_metadata(&path);
+        Self::new(path, meta.as_ref(), folder)
+    }
+
+    /// Prefer each nonblank sidecar field to the "Artist - Title" filename guess.
     fn new(path: PathBuf, meta: Option<&TabMetadata>, folder: String) -> Self {
         let (guessed_artist, guessed_title) = crate::transcribe::guess_artist_title(&path);
-        let (title, artist) = match meta.filter(|m| !m.title.trim().is_empty()) {
-            Some(m) => (m.title.trim().to_string(), m.artist.trim().to_string()),
-            None => (guessed_title, guessed_artist),
-        };
+        let title = meta.map(|m| m.title.trim()).filter(|s| !s.is_empty()).map(str::to_owned).unwrap_or(guessed_title);
+        let artist = meta.map(|m| m.artist.trim()).filter(|s| !s.is_empty()).map(str::to_owned).unwrap_or(guessed_artist);
         let transcribed = meta.is_some_and(|m| m.origin == "transcription");
         let file = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let folded = words(&format!("{title} {artist} {file}")).join(" ");
@@ -113,15 +117,7 @@ struct LocalListing {
 }
 
 fn list_local(recent: Vec<PathBuf>, repo: Option<PathBuf>) -> Result<LocalListing, String> {
-    let recent = recent
-        .into_iter()
-        .filter(|p| p.is_file())
-        .map(|p| {
-            let meta = repository::load_metadata(&p);
-            TabEntry::new(p, meta.as_ref(), String::new())
-        })
-        .collect();
-    let transcribed = repo
+    let transcribed: Vec<_> = repo
         .map(|dir| repository::list_tabs(&dir))
         .unwrap_or_default()
         .into_iter()
@@ -132,11 +128,32 @@ fn list_local(recent: Vec<PathBuf>, repo: Option<PathBuf>) -> Result<LocalListin
             entry
         })
         .collect();
+    // Reuse the repository listing for recents: keep its metadata without rereading the sidecar.
+    let by_path: HashMap<_, _> = transcribed.iter().map(|e| (e.path.as_path(), e)).collect();
+    let mut seen = HashSet::new();
+    let recent = recent
+        .iter()
+        .filter(|&p| seen.insert(p.as_path()) && p.is_file())
+        .map(|p| {
+            by_path.get(p.as_path()).copied().cloned()
+                .unwrap_or_else(|| TabEntry::from_file(p.clone(), String::new()))
+        })
+        .collect();
     Ok(LocalListing { recent, transcribed })
 }
 
 fn list_library(dir: PathBuf) -> Result<(PathBuf, Vec<TabEntry>), String> {
-    let entries = scan_library(&dir)
+    let entries = scan_library_checked(&dir).map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => trf!(
+            "Library folder not found: {}. Reconnect it or choose another folder.",
+            "Pasta de tabs não encontrada: {}. Reconecte-a ou escolha outra.", dir.display()
+        ),
+        std::io::ErrorKind::PermissionDenied => trf!(
+            "Can't read {}. Check the folder permissions or choose another folder.",
+            "Não foi possível ler {}. Confira as permissões da pasta ou escolha outra.", dir.display()
+        ),
+        _ => trf!("Can't scan {}: {e}", "Não foi possível ler {}: {e}", dir.display()),
+    })?
         .into_iter()
         .map(|path| {
             let folder = path
@@ -144,7 +161,7 @@ fn list_library(dir: PathBuf) -> Result<(PathBuf, Vec<TabEntry>), String> {
                 .and_then(|p| p.strip_prefix(&dir).ok())
                 .map(|p| p.display().to_string())
                 .unwrap_or_default();
-            TabEntry::new(path, None, folder)
+            TabEntry::from_file(path, folder)
         })
         .collect();
     Ok((dir, entries))
@@ -152,9 +169,10 @@ fn list_library(dir: PathBuf) -> Result<(PathBuf, Vec<TabEntry>), String> {
 
 /// Every entry once (by path), recent first, then transcribed, then library.
 fn merge_entries(lists: [&[TabEntry]; 3]) -> Vec<TabEntry> {
-    let mut all: Vec<TabEntry> = Vec::new();
+    let mut seen = HashSet::new();
+    let mut all = Vec::new();
     for entry in lists.into_iter().flatten() {
-        if !all.iter().any(|e| e.path == entry.path) {
+        if seen.insert(entry.path.as_path()) {
             all.push(entry.clone());
         }
     }
@@ -206,6 +224,7 @@ pub struct TabStartPage {
     /// Folder the cached library listing is for.
     library_dir: Option<PathBuf>,
     library: Vec<TabEntry>,
+    library_error: Option<String>,
     loading_library: Pending<(PathBuf, Vec<TabEntry>)>,
     /// `recent`, `transcribed` and `library` merged, for searching.
     all: Vec<TabEntry>,
@@ -220,19 +239,14 @@ impl TabStartPage {
     fn refresh(&mut self, settings: &AppSettings) {
         let (recent, repo) = (settings.recent_tabs.clone(), repository_dir(settings));
         self.loading_local = Some(spawn(move || list_local(recent, repo)));
-        self.refresh_library(settings);
-    }
-
-    fn refresh_library(&mut self, settings: &AppSettings) {
-        self.library_dir = settings.tab_library_dir.clone();
-        match self.library_dir.clone() {
-            Some(dir) => self.loading_library = Some(spawn(move || list_library(dir))),
-            None => {
-                self.library.clear();
-                self.loading_library = None;
-                self.merge();
-            }
+        if self.library_dir != settings.tab_library_dir {
+            // Never offer the previous folder's cached rows while a new scan runs.
+            self.library.clear();
+            self.merge();
         }
+        self.library_dir.clone_from(&settings.tab_library_dir);
+        self.library_error = None;
+        self.loading_library = self.library_dir.clone().map(|dir| spawn(move || list_library(dir)));
     }
 
     fn merge(&mut self) {
@@ -245,20 +259,29 @@ impl TabStartPage {
         let frame = ctx.cumulative_frame_nr();
         let reopened = self.last_frame.is_none_or(|last| frame > last + 1);
         self.last_frame = Some(frame);
-        if reopened {
+        if reopened || settings.tab_library_dir != self.library_dir {
             self.refresh(settings);
-        } else if settings.tab_library_dir != self.library_dir {
-            self.refresh_library(settings);
         }
+        let mut changed = false;
         if let Some(Ok(listing)) = poll(&mut self.loading_local) {
             self.recent = listing.recent;
             self.transcribed = listing.transcribed;
-            self.merge();
+            changed = true;
         }
-        if let Some(Ok((dir, entries))) = poll(&mut self.loading_library)
-            && Some(&dir) == self.library_dir.as_ref()
-        {
-            self.library = entries;
+        match poll(&mut self.loading_library) {
+            Some(Ok((dir, entries))) if Some(&dir) == self.library_dir.as_ref() => {
+                self.library = entries;
+                self.library_error = None;
+                changed = true;
+            }
+            Some(Err(e)) => {
+                self.library_error = Some(e);
+                self.library.clear();
+                changed = true;
+            }
+            _ => {}
+        }
+        if changed {
             self.merge();
         }
         if self.loading_local.is_some() || self.loading_library.is_some() {
@@ -295,6 +318,10 @@ impl TabStartPage {
                     ui.label(RichText::new(total.to_string()).color(palette.text_dim));
                 }
             });
+            if let Some(error) = &self.library_error {
+                ui.colored_label(ui.visuals().error_fg_color, error);
+                empty_note(ui, tr("Clear the search to rescan or change the folder.", "Limpe a busca para reler ou trocar a pasta."));
+            }
             if total == 0 && !self.loading() {
                 empty_note(
                     ui,
@@ -377,8 +404,8 @@ impl TabStartPage {
             empty_note(
                 ui,
                 tr(
-                    "Search a song above and pick a recording: the app makes the tab and keeps it here.",
-                    "Busque uma música acima e escolha uma gravação: o app gera a tab e a guarda aqui.",
+                    "Open an audio file to make a tab. The app keeps your transcriptions here.",
+                    "Abra um arquivo de áudio para gerar uma tab. Suas transcrições ficam aqui.",
                 ),
             );
         }
@@ -411,6 +438,9 @@ impl TabStartPage {
             style::section_title(ui, tr("Library folder", "Pasta de tabs"));
             if self.loading_library.is_some() {
                 ui.spinner();
+            } else if self.library_error.is_some() {
+                // The count is unknown, not zero. Name the recovery action on touch screens too.
+                rescan = ui.button(tr("Rescan folder", "Reler pasta")).clicked();
             } else if self.library_dir.is_some() {
                 ui.label(RichText::new(trf!("{} tabs", "{} tabs", self.library.len())).color(palette.text_dim));
                 rescan = ui.small_button("⟳").on_hover_text(tr("Scan the folder again", "Ler a pasta de novo")).clicked();
@@ -434,14 +464,23 @@ impl TabStartPage {
         ui.horizontal(|ui| {
             #[cfg(not(target_os = "android"))]
             {
-                choose = ui.small_button("📂").on_hover_text(tr("Choose another folder", "Escolher outra pasta")).clicked();
+                choose = if self.library_error.is_some() {
+                    ui.button(tr("Choose another folder...", "Escolher outra pasta...")).clicked()
+                } else {
+                    ui.small_button("📂").on_hover_text(tr("Choose another folder", "Escolher outra pasta")).clicked()
+                };
             }
             ui.add(egui::Label::new(RichText::new(dir.display().to_string()).small().color(palette.text_dim)).truncate());
         });
         if rescan {
-            self.refresh_library(settings);
+            // A recent entry for the same file takes precedence in search: refresh its sidecar too.
+            self.refresh(settings);
         }
         self.choose_folder(choose, settings);
+        if let Some(error) = &self.library_error {
+            ui.colored_label(ui.visuals().error_fg_color, error);
+            return None;
+        }
         if self.library.is_empty() {
             if self.loading_library.is_none() {
                 empty_note(ui, tr("No Guitar Pro files in this folder.", "Nenhum arquivo Guitar Pro nesta pasta."));
@@ -474,7 +513,7 @@ impl TabStartPage {
         if choose && let Some(dir) = rfd::FileDialog::new().pick_folder() {
             settings.tab_library_dir = Some(dir);
             save_settings(settings);
-            self.refresh_library(settings);
+            self.refresh(settings);
         }
         #[cfg(target_os = "android")]
         let _ = (choose, settings);
@@ -567,6 +606,9 @@ mod tests {
         assert_eq!(entry.detail(), "Metallica · transcribed by the app");
         let plain = TabEntry::new(PathBuf::from("/lib/rock/Song.gp"), None, "rock".into());
         assert_eq!(plain.detail(), "rock");
+        let partial = TabMetadata { title: " ".into(), artist: "Artist from sidecar".into(), ..Default::default() };
+        let entry = TabEntry::new("Guess - Title.gp".into(), Some(&partial), String::new());
+        assert_eq!((entry.title.as_str(), entry.artist.as_str()), ("Title", "Artist from sidecar"));
     }
 
     #[test]
@@ -582,15 +624,54 @@ mod tests {
     }
 
     #[test]
-    fn local_listing_skips_missing_recent_files() {
-        let dir = std::env::temp_dir().join(format!("gva_tab_start_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+    fn disconnected_library_is_not_an_empty_folder_and_rescan_recovers() {
+        let scratch = tempfile::tempdir().unwrap();
+        let selected = scratch.path().join("offline library");
+        let settings = AppSettings {
+            tab_library_dir: Some(selected.clone()), tab_repository_dir: Some(scratch.path().join("repo")), ..Default::default()
+        };
+        let ctx = egui::Context::default();
+        let mut page = TabStartPage { library_dir: Some(scratch.path().join("old")),
+            library: vec![TabEntry::new("old.gp5".into(), None, String::new())],
+            last_frame: Some(ctx.cumulative_frame_nr()), ..Default::default() };
+        page.merge();
+        let wait = |page: &mut TabStartPage| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+            while page.loading() && std::time::Instant::now() < deadline {
+                page.poll(&ctx, &settings);
+                std::thread::yield_now();
+            }
+            assert!(!page.loading());
+        };
+        page.refresh(&settings);
+        assert!(page.library.is_empty() && page.all.is_empty(), "old results are no longer actionable");
+        wait(&mut page);
+        assert!(page.library_error.as_ref().is_some_and(|e| e.contains("offline library")));
+        std::fs::create_dir(&selected).unwrap();
+        page.refresh(&settings);
+        wait(&mut page);
+        assert!(page.library_error.is_none() && page.library.is_empty(), "an accessible empty directory is not an error");
+    }
+
+    #[test]
+    fn listing_workers_keep_sidecar_names_for_library_and_duplicate_recents() {
+        let scratch = tempfile::tempdir().unwrap();
+        let dir = scratch.path().to_owned();
         let there = dir.join("there.gp5");
         std::fs::write(&there, b"x").unwrap();
-        let listing = list_local(vec![dir.join("gone.gp5"), there.clone()], Some(dir.join("repo"))).unwrap();
-        assert_eq!(listing.recent.iter().map(|e| e.path.clone()).collect::<Vec<_>>(), vec![there]);
-        assert!(listing.transcribed.is_empty());
-        let _ = std::fs::remove_dir_all(&dir);
+        let meta = TabMetadata { title: "Tempo Perdido".into(), artist: "Legião Urbana".into(), ..Default::default() };
+        std::fs::write(repository::sidecar_path(&there), serde_json::to_vec(&meta).unwrap()).unwrap();
+        let (_, library) = list_library(dir.clone()).unwrap();
+        assert_eq!((library[0].title.as_str(), library[0].artist.as_str()), ("Tempo Perdido", "Legião Urbana"));
+        for repo in [None, Some(dir.clone())] {
+            let in_repo = repo.is_some();
+            let listing = list_local(vec![dir.join("gone.gp5"), there.clone(), there.clone()], repo).unwrap();
+            assert_eq!(listing.recent.len(), 1);
+            assert_eq!(listing.recent[0].transcribed, in_repo, "recent keeps repository provenance");
+            let all = merge_entries([&listing.recent, &listing.transcribed, &library]);
+            assert_eq!(all.len(), 1);
+            assert_eq!(all[0].path, there);
+            assert_eq!(filter_by_name(&[&all[0].folded], "legiao perdido", 1), (vec![0], 1));
+        }
     }
 }

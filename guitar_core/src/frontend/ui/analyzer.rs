@@ -58,16 +58,17 @@ impl AnalyzerPage {
         let palette = Palette::of(ui.ctx());
         let rate = GLOBAL_CONFIG.sample_rate as f64;
         let mut source_changed = false;
+        let narrow = ui.available_width() < crate::frontend::style::NARROW_WIDTH;
         ui.horizontal_wrapped(|ui| {
             ui.label(tr("Signal:", "Sinal:"));
             source_changed |= ui.selectable_value(dry, false, tr("after the pedals", "depois dos pedais")).changed();
             source_changed |= ui.selectable_value(dry, true, tr("dry guitar", "guitarra sem pedais")).changed();
-            ui.separator();
+            if narrow { ui.end_row(); } else { ui.separator(); }
             ui.label(tr("Time base:", "Base de tempo:"));
             for ms in TIME_BASES_MS {
                 ui.selectable_value(&mut self.time_base_ms, ms, format!("{ms:.0} ms"));
             }
-            ui.separator();
+            if narrow { ui.end_row(); } else { ui.separator(); }
             let mut frozen = self.frozen.is_some();
             if ui.toggle_value(&mut frozen, tr("❄ Freeze", "❄ Congelar")).on_hover_text(tr("Hold the current picture", "Manter a imagem atual")).changed() {
                 self.frozen = None;

@@ -1166,19 +1166,17 @@ fn download_job(
     model: &Model,
 ) -> Result<DownloadOutcome, Tone3000Error> {
     let path = client.download_model(tone, model)?;
-    let path_str = path.display().to_string();
+    let path_str = path.to_str().ok_or_else(|| Tone3000Error::Other(
+        tr("The downloaded file path is not valid UTF-8", "O caminho do arquivo baixado não é UTF-8 válido").into(),
+    ))?;
     let warning = match target {
-        ToneTarget::Nam => {
-            nam::invalidate(&path_str);
-            let info = nam::preload(&path_str).map_err(Tone3000Error::Other)?;
-            nam_warning(&info)
-        }
+        ToneTarget::Nam => nam_warning(&nam::reload(path_str).map_err(Tone3000Error::Other)?),
         ToneTarget::Ir => ir_warning(&path)?,
     };
     Ok(DownloadOutcome {
         pedal_index,
         target,
-        path: path_str,
+        path: path_str.to_owned(),
         source: source_for(tone, model),
         warning,
     })

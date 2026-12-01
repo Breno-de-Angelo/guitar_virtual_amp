@@ -17,7 +17,7 @@ use crate::{
         capture::AudioSetup,
         controls::{AudioControls, RecordSource, db_to_gain, gain_to_db},
         midi::MidiInputManager,
-        pedals::nam,
+        pedals::{cabinet, nam},
         recorder::{Recorder, recordings_dir},
     },
     frontend::{
@@ -166,28 +166,39 @@ fn nav_item(ui: &mut egui::Ui, page: Page, selected: bool, size: egui::Vec2, bot
     response
 }
 
-/// Parses every NAM model the chain uses into the model cache, on the UI
-/// thread, so the audio thread doesn't read files when it rebuilds the chain
-/// (see `backend::pedals::nam`). Cache hits are a map lookup, so this is
-/// cheap to call on every chain update.
-fn preload_nam_models(chain: &[PedalInstance]) {
-    let paths: Vec<&str> = chain
-        .iter()
-        .filter_map(|pedal| match &pedal.description {
-            PedalDescription::Nam(params) => params.model_path.as_deref(),
-            _ => None,
-        })
-        .collect();
-    for path in &paths {
+/// Prepares file-backed pedals before publishing a UI chain, including a
+/// restored preset. Unchanged paths (including invalid ones) are cache hits.
+fn preload_pedal_files(chain: &[PedalInstance]) -> Option<String> {
+    let mut models = Vec::new();
+    let mut irs = Vec::new();
+    for pedal in chain {
+        match &pedal.description {
+            PedalDescription::Nam(params) => models.extend(params.model_path.as_deref()),
+            PedalDescription::Cabinet(params) => irs.extend(params.ir_path.as_deref()),
+            _ => {}
+        }
+    }
+    for path in &models {
         let _ = nam::preload(path);
     }
-    nam::retain_only(&paths);
+    nam::retain_only(&models);
+    cabinet::preload(&irs)
 }
 
 /// Puts a tone downloaded from TONE3000 into the pedal that asked for it.
 /// If that pedal was deleted or replaced meanwhile, appends a new pedal
 /// instead so the download isn't lost.
-fn apply_loaded_tone(chain: &mut Vec<PedalInstance>, loaded: LoadedTone) {
+fn apply_loaded_tone(chain: &mut Vec<PedalInstance>, loaded: LoadedTone) -> Result<(), String> {
+    match loaded.target {
+        // The download worker already reloaded this path; normally a cache hit.
+        ToneTarget::Nam => {
+            nam::preload(&loaded.path)?;
+        }
+        ToneTarget::Ir => {
+            let path = std::path::Path::new(&loaded.path);
+            cabinet::select_ir(path).map_err(|e| e.message(path))?;
+        }
+    }
     let target_pedal = chain.get_mut(loaded.pedal_index).map(|p| &mut p.description);
     match (target_pedal, loaded.target) {
         (Some(PedalDescription::Nam(params)), ToneTarget::Nam) => {
@@ -209,6 +220,7 @@ fn apply_loaded_tone(chain: &mut Vec<PedalInstance>, loaded: LoadedTone) {
             ..Default::default()
         }))),
     }
+    Ok(())
 }
 
 /// The preset the chain was last loaded from, to show its name and whether
@@ -226,9 +238,17 @@ struct Toast {
     until: Instant,
 }
 
+impl Toast {
+    fn new(text: String, error: bool) -> Self {
+        Self { text, error, until: Instant::now() + Duration::from_secs(3) }
+    }
+}
+
 pub struct AudioApp {
     pub audio_rx: Receiver<i16>,
     pub pedal_tx: Sender<Vec<PedalInstance>>,
+    /// When samples last reached the live tuner/analyzer window.
+    last_samples: Option<Instant>,
     buffer: VecDeque<f64>,
     pedal_chain: Vec<PedalInstance>,
     devices: DeviceManager,
@@ -270,6 +290,32 @@ pub struct AudioApp {
 }
 
 impl AudioApp {
+    /// Both app entry points restore the same devices and buffer. Keep the host's
+    /// diagnostic in the UI, not only in a terminal the player may never see.
+    pub fn start(settings: AppSettings) -> Self {
+        Self::start_with(settings, crate::backend::capture::start_audio_processing_with_devices)
+    }
+
+    fn start_with(
+        settings: AppSettings,
+        open: impl FnOnce(Sender<i16>, Option<&str>, Option<&str>, u32) -> Result<AudioSetup, Box<dyn std::error::Error>>,
+    ) -> Self {
+        i18n::set_language(settings.ui.language.resolve());
+        let (tx, rx) = crossbeam::channel::bounded(VISUALIZER_CHANNEL_SAMPLES);
+        let frames = settings.audio_buffer_frames();
+        match open(tx.clone(), settings.input_device.as_deref(), settings.output_device.as_deref(), frames) {
+            Ok(setup) => Self::new(rx, setup, settings),
+            Err(reason) => {
+                let mut app = Self::new(rx, AudioSetup::without_audio(tx), settings);
+                app.devices.error = Some(trf!(
+                    "Couldn't start audio: {reason}. Check the devices in Audio settings and press Retry.",
+                    "Não foi possível iniciar o áudio: {reason}. Confira os dispositivos nos ajustes de áudio e clique em Tentar de novo."
+                ));
+                app
+            }
+        }
+    }
+
     pub fn new(audio_rx: Receiver<i16>, mut setup: AudioSetup, settings: AppSettings) -> Self {
         i18n::set_language(settings.ui.language.resolve());
         let devices = DeviceManager::new(&mut setup, &settings);
@@ -289,10 +335,13 @@ impl AudioApp {
             })
         });
         let initial_pedal_chain = current_preset.as_ref().map(|c| c.pedals.clone()).unwrap_or_default();
-        if !initial_pedal_chain.is_empty() {
-            preload_nam_models(&initial_pedal_chain);
+        let ir_warning = if !initial_pedal_chain.is_empty() {
+            let warning = preload_pedal_files(&initial_pedal_chain);
             devices.send_chain(&setup.pedal_tx, &initial_pedal_chain);
-        }
+            warning
+        } else {
+            None
+        };
 
         let mut metronome_panel =
             MetronomePanel::new(setup.metronome_running.clone(), setup.metronome_bpm.clone(), controls.clone());
@@ -335,10 +384,11 @@ impl AudioApp {
             user_muted: false,
             in_meter: MeterState::default(),
             out_meter: MeterState::default(),
-            toast: None,
+            toast: ir_warning.map(|warning| Toast::new(warning, true)),
             show_shortcuts: false,
             applied_style: None,
             applied_language: settings.ui.language,
+            last_samples: None,
             received_total: 0,
             latency_probe: LatencyProbe::new(crate::shared::config::GLOBAL_CONFIG.sample_rate as f64),
             warned_clipping: false,
@@ -374,7 +424,7 @@ impl AudioApp {
     }
 
     fn toast(&mut self, text: impl Into<String>, error: bool) {
-        self.toast = Some(Toast { text: text.into(), error, until: Instant::now() + Duration::from_secs(3) });
+        self.toast = Some(Toast::new(text.into(), error));
     }
 
     /// Replaces the chain with a preset, as an undoable edit.
@@ -477,6 +527,16 @@ impl AudioApp {
         self.controls.set_output_volume(db_to_gain(self.settings.ui.output_volume_db));
     }
 
+    /// True if an interrupted take has a recovery notice to show on this frame.
+    fn poll_devices(&mut self) -> bool {
+        if self.devices.poll() && let Some(Err(error)) = self.recorder.interrupt_device() {
+            self.toast(error, true);
+            self.settings_page.invalidate_recordings();
+            return true;
+        }
+        false
+    }
+
     fn toggle_recording(&mut self) {
         if self.recorder.is_recording() {
             match self.recorder.stop() {
@@ -527,19 +587,25 @@ impl AudioApp {
                     Err(e) => self.toast(trf!("Not a preset: {e}", "Não é um preset: {e}"), true),
                 },
                 "nam" => {
-                    self.pedal_chain.push(PedalInstance::new(PedalDescription::Nam(NamParams {
-                        model_path: Some(path.display().to_string()),
-                        ..Default::default()
-                    })));
-                    self.toast(tr("Added a NAM Model pedal", "Pedal NAM Model adicionado"), false);
+                    let mut params = NamParams::default();
+                    match nam::replace_model(&mut params, &path) {
+                        Ok(()) => {
+                            self.pedal_chain.push(PedalInstance::new(PedalDescription::Nam(params)));
+                            self.toast(tr("Added a NAM Model pedal", "Pedal NAM Model adicionado"), false);
+                        }
+                        Err(error) => self.toast(error, true),
+                    }
                 }
-                "wav" => {
-                    self.pedal_chain.push(PedalInstance::new(PedalDescription::Cabinet(CabinetParams {
-                        ir_path: Some(path.display().to_string()),
-                        ..Default::default()
-                    })));
-                    self.toast(tr("Added a Cabinet pedal with this IR", "Pedal Cabinet adicionado com este IR"), false);
-                }
+                "wav" => match cabinet::select_ir(&path) {
+                    Ok(file) => {
+                        self.pedal_chain.push(PedalInstance::new(PedalDescription::Cabinet(CabinetParams {
+                            ir_path: Some(file.to_owned()),
+                            ..Default::default()
+                        })));
+                        self.toast(tr("Added a Cabinet pedal with this IR", "Pedal Cabinet adicionado com esta IR"), false);
+                    }
+                    Err(error) => self.toast(error.message(&path), true),
+                },
                 _ => self.toast(
                     tr(
                         "Drop a preset (.json), a NAM capture (.nam) or an IR (.wav) here; tabs go on the Tabs page",
@@ -573,7 +639,7 @@ impl AudioApp {
     }
 
     /// Runs one controller/shortcut action. Returns whether the chain changed.
-    fn perform(&mut self, action: MidiAction, value: u8) -> bool {
+    fn perform(&mut self, action: MidiAction, value: u8, received_at: Instant) -> bool {
         match action {
             MidiAction::TogglePedal(i) => return self.toggle_pedal(i),
             MidiAction::NextPreset => self.step_preset(1),
@@ -585,7 +651,7 @@ impl AudioApp {
                 }
             }
             MidiAction::ToggleMute => self.set_muted(!self.user_muted),
-            MidiAction::TapTempo => self.metronome_panel.tap(&mut self.settings.ui),
+            MidiAction::TapTempo => self.metronome_panel.tap_at(&mut self.settings.ui, received_at),
             MidiAction::ToggleMetronome => self.metronome_panel.toggle(),
             MidiAction::OutputVolume => {
                 // Squared taper: an expression pedal feels even across its travel.
@@ -598,7 +664,7 @@ impl AudioApp {
         false
     }
 
-    fn handle_midi(&mut self, trigger: MidiTrigger, value: u8) -> bool {
+    fn handle_midi(&mut self, trigger: MidiTrigger, value: u8, received_at: Instant) -> bool {
         if let Some(action) = self.settings_page.learning.take() {
             self.settings.ui.midi.bind(trigger, action);
             save_settings(&self.settings);
@@ -607,7 +673,15 @@ impl AudioApp {
         }
         let mut changed = false;
         for action in self.settings.ui.midi.actions_for(trigger, value) {
-            changed |= self.perform(action, value);
+            changed |= self.perform(action, value, received_at);
+        }
+        changed
+    }
+
+    fn poll_midi(&mut self) -> bool {
+        let mut changed = false;
+        for (trigger, value, received_at) in self.midi.poll_timed() {
+            changed |= self.handle_midi(trigger, value, received_at);
         }
         changed
     }
@@ -926,13 +1000,37 @@ impl AudioApp {
     fn finish_frame(&mut self, frame_start_chain: &[PedalInstance], chain_changed: bool) {
         self.pedalboard.end_frame(frame_start_chain, &self.pedal_chain);
         if chain_changed || self.pedal_chain != frame_start_chain {
-            preload_nam_models(&self.pedal_chain);
+            if let Some(error) = preload_pedal_files(&self.pedal_chain) {
+                self.toast(error, true);
+            }
             self.devices.send_chain(&self.pedal_tx, &self.pedal_chain);
         }
     }
 
+    /// Drain the live display window independently of whether a page is visible.
+    /// Two maximum-size callback periods without input mean the trace is stale.
+    fn drain_analysis(&mut self, now: Instant) -> Vec<f32> {
+        if self.last_samples.is_some_and(|last| now.duration_since(last) >= Duration::from_millis(200)) {
+            self.buffer.clear();
+            self.last_samples = None;
+        }
+        let mut fresh = Vec::with_capacity(self.audio_rx.len());
+        while let Ok(sample) = self.audio_rx.try_recv() {
+            if self.buffer.len() >= SAMPLE_WINDOW {
+                self.buffer.pop_front();
+            }
+            let normalized = sample as f64 / i16::MAX as f64;
+            self.buffer.push_back(normalized);
+            fresh.push(normalized as f32);
+        }
+        if !fresh.is_empty() {
+            self.last_samples = Some(now);
+        }
+        fresh
+    }
+
     /// Draws the current page. Returns whether the chain changed.
-    fn central(&mut self, ui: &mut egui::Ui) -> bool {
+    fn central(&mut self, ui: &mut egui::Ui, fresh: bool) -> bool {
         let mut chain_changed = false;
         if self.page != Page::Tabs && self.page != Page::Spotify {
             self.page_title(ui);
@@ -969,7 +1067,11 @@ impl AudioApp {
                     let mut tuner_card = |ui: &mut egui::Ui, app: &mut Self| {
                         style::card_frame(&palette).show(ui, |ui| {
                             ui.set_width(ui.available_width());
-                            save |= app.tuner.ui(ui, &app.buffer, &mut app.settings.ui, tab_tuning.clone());
+                            // The tuner holds its own reading. A repaint without any
+                            // samples is not another pitched block or time spent in tune.
+                            let empty = VecDeque::new();
+                            let buffer = if fresh { &app.buffer } else { &empty };
+                            save |= app.tuner.ui(ui, buffer, &mut app.settings.ui, tab_tuning.clone());
                         });
                     };
                     let metronome_card = |ui: &mut egui::Ui, app: &mut Self| {
@@ -1087,21 +1189,13 @@ impl eframe::App for AudioApp {
         // shortcuts) is found by comparing with this at the end.
         let frame_start_chain = self.pedal_chain.clone();
         // Guitar samples since the last frame.
-        let mut fresh: Vec<f32> = Vec::with_capacity(self.audio_rx.len());
-        while let Ok(sample) = self.audio_rx.try_recv() {
-            if self.buffer.len() >= SAMPLE_WINDOW {
-                self.buffer.pop_front();
-            }
-            let normalized = sample as f64 / i16::MAX as f64;
-            self.buffer.push_back(normalized);
-            fresh.push(normalized as f32);
-        }
+        let fresh = self.drain_analysis(Instant::now());
         // Tab practice mode needs every sample, not just the display window.
         self.tab_panel.feed_input(&fresh, self.devices.configured_latency_secs);
         self.tab_panel.poll_batch_transcription(&mut self.settings);
         self.received_total += fresh.len() as u64;
         self.latency_probe.feed(&fresh, &self.controls);
-        self.devices.poll();
+        self.poll_devices();
 
         // Pages may turn the dry tap on through the settings (the guitar
         // calibration records the guitar before the pedals).
@@ -1136,10 +1230,12 @@ impl eframe::App for AudioApp {
             );
         }
 
-        let mut chain_changed = false;
-        for (trigger, value) in self.midi.poll() {
-            chain_changed |= self.handle_midi(trigger, value);
+        // Don't leave a red recording indicator running after a writer failure.
+        if self.recorder.worker_finished() {
+            self.toggle_recording();
         }
+
+        let mut chain_changed = self.poll_midi();
         chain_changed |= self.handle_shortcuts(ctx);
         chain_changed |= self.handle_dropped_files(ctx);
 
@@ -1190,11 +1286,14 @@ impl eframe::App for AudioApp {
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(palette.background).inner_margin(egui::Margin::same(if narrow { 8 } else { 14 })))
             .show(ctx, |ui| {
-                chain_changed |= self.central(ui);
+                chain_changed |= self.central(ui, !fresh.is_empty());
             });
 
         if let Some(loaded) = self.tone3000_panel.show(ctx) {
-            apply_loaded_tone(&mut self.pedal_chain, loaded);
+            match apply_loaded_tone(&mut self.pedal_chain, loaded) {
+                Ok(()) => chain_changed = true,
+                Err(error) => self.toast(error, true),
+            }
         }
 
         if self.show_shortcuts {
@@ -1247,6 +1346,7 @@ impl eframe::App for AudioApp {
         let tuning_mute = self.page == Page::Tuner && self.settings.ui.mute_while_tuning;
         self.controls.set_muted(self.user_muted || tuning_mute);
 
+        chain_changed |= crate::frontend::ui::pedals::take_file_reload(ctx);
         self.finish_frame(&frame_start_chain, chain_changed);
         if self.save_due.is_some_and(|due| Instant::now() >= due) {
             self.save_due = None;
@@ -1257,7 +1357,14 @@ impl eframe::App for AudioApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        let _ = self.recorder.stop();
+        if self.poll_devices() && let Some(toast) = &self.toast {
+            // This window will close before a recording-recovery toast can be seen.
+            eprintln!("{}", toast.text);
+        }
+        if let Some(Err(error)) = self.recorder.stop() {
+            // The window is closing, so a toast would never be seen.
+            eprintln!("{}", trf!("Recording failed: {error}", "Falha na gravação: {error}"));
+        }
         save_settings(&self.settings);
     }
 }
@@ -1280,7 +1387,7 @@ mod tests {
             app.page = page;
             let _ = ctx.run(egui::RawInput::default(), |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
-                    app.central(ui);
+                    app.central(ui, false);
                     app.top_bar(ui, false);
                     app.nav_rail(ui);
                     app.bottom_bar(ui);
@@ -1296,6 +1403,70 @@ mod tests {
         for _ in 0..100 {
             app.devices.send_chain(&app.pedal_tx, &[PedalInstance::new(PedalDescription::Reverb(Default::default()))]);
         }
+    }
+
+    #[test]
+    fn a_terminal_callback_finishes_the_active_take_before_the_next_render() {
+        use crate::backend::{capture::OfflineOutput, stream_fault::FaultSink};
+        let dir = tempfile::tempdir().unwrap();
+        let (tx, rx) = crossbeam::channel::bounded(256);
+        let mut setup = AudioSetup::without_audio(tx);
+        let input = setup.input_tx.clone();
+        let mut render = OfflineOutput::new(&setup, vec![]);
+        let (sink, faults) = FaultSink::channel();
+        setup.input_faults = Some(faults);
+        let mut app = AudioApp::new(rx, setup, AppSettings::default());
+        app.clear_device_error();
+        for kind in [cpal::ErrorKind::Xrun, cpal::ErrorKind::RealtimeDenied, cpal::ErrorKind::DeviceChanged] {
+            sink.report(kind.into());
+            app.poll_devices();
+            assert!(app.devices.error.is_none());
+        }
+        let intended = app.recorder.start(dir.path(), RecordSource::Guitar, 48_000).unwrap();
+        for _ in 0..64 { input.send(12_000).unwrap(); }
+        render.render(64);
+        sink.report(cpal::Error::with_message(cpal::ErrorKind::DeviceNotAvailable, "fixture disconnected"));
+        app.poll_devices(); // This is the same per-frame path as in the live app.
+        render.render(64); // Output still runs, supplying silence without its input.
+        assert!(!app.recorder.is_recording());
+        assert!(app.devices.error.as_ref().is_some_and(|e| e.contains("fixture disconnected")));
+        assert!(!intended.exists());
+        let partial = intended.with_extension("wav.partial");
+        let pcm = hound::WavReader::open(&partial).unwrap().into_samples::<i16>().collect::<Result<Vec<_>, _>>().unwrap();
+        assert_eq!(pcm, vec![12_000; 64]);
+        assert!(app.toast.as_ref().is_some_and(|t| t.error && t.text.contains(partial.to_str().unwrap())));
+        assert!(!app.devices.poll(), "do not interrupt the next take for the same callback");
+    }
+
+    #[test]
+    fn startup_passes_saved_devices_and_surfaces_the_driver_failure() {
+        let settings = AppSettings {
+            input_device: Some("Selected input".into()), output_device: Some("Selected output".into()),
+            buffer_frames: Some(256), ..Default::default()
+        };
+        let app = AudioApp::start_with(settings, |_tx, input, output, frames| {
+            assert_eq!((input, output, frames), (Some("Selected input"), Some("Selected output"), 256));
+            Err("fixture driver rejected the format".into())
+        });
+        let msg = app.devices.error.as_deref().unwrap();
+        assert!(msg.contains("fixture driver rejected the format") && msg.contains("Retry"));
+        assert_eq!(app.devices.status(), crate::frontend::devices::AudioStatus::Stopped);
+    }
+
+    #[test]
+    fn empty_polls_do_not_turn_a_stopped_stream_into_fresh_audio() {
+        let (tx, rx) = crossbeam::channel::bounded(64);
+        let mut app = AudioApp::new(rx, AudioSetup::without_audio(tx.clone()), AppSettings::default());
+        for i in 0..32 { tx.send(i).unwrap(); }
+        let start = Instant::now();
+        assert_eq!(app.drain_analysis(start).len(), 32);
+        assert!(app.drain_analysis(start + Duration::from_millis(50)).is_empty());
+        assert_eq!(app.buffer.len(), 32, "keep the scope between normal callbacks");
+        assert!(app.drain_analysis(start + Duration::from_millis(201)).is_empty());
+        assert!(app.buffer.is_empty(), "a stopped input must not appear live forever");
+        tx.send(123).unwrap();
+        assert_eq!(app.drain_analysis(start + Duration::from_secs(1)).len(), 1);
+        assert_eq!(app.buffer.len(), 1, "do not splice audio from an old stream into a new one");
     }
 
     #[test]
@@ -1345,19 +1516,36 @@ mod tests {
     }
 
     #[test]
+    fn queued_midi_taps_use_the_callback_clock_not_the_frame_clock() {
+        let mut app = app();
+        let switch = MidiTrigger::ControlChange { channel: 0, controller: 80 };
+        app.settings.ui.midi.bind(switch, MidiAction::TapTempo);
+        let start = Instant::now() - Duration::from_secs(16);
+        for (i, (interval_ms, expected)) in [(500, 120.0), (1000, 60.0), (2000, 30.0)].into_iter().enumerate() {
+            let first = start + Duration::from_secs(i as u64 * 5);
+            app.midi.inject_at(switch, 127, first);
+            app.midi.inject_at(switch, 0, first + Duration::from_millis(80)); // release, not a tap
+            app.midi.inject_at(switch, 127, first + Duration::from_millis(interval_ms));
+            app.poll_midi(); // all three messages in a single frame
+            assert_eq!(app.settings.ui.metronome_bpm, expected);
+            assert!(app.midi.poll().is_empty());
+        }
+    }
+
+    #[test]
     fn midi_learn_binds_and_then_dispatches() {
         let mut app = app();
         app.pedal_chain = vec![PedalInstance::new(PedalDescription::Reverb(Default::default()))];
         app.settings_page.learning = Some(MidiAction::TogglePedal(0));
         let switch = MidiTrigger::ControlChange { channel: 0, controller: 80 };
-        assert!(!app.handle_midi(switch, 127), "learning doesn't act");
+        assert!(!app.handle_midi(switch, 127, Instant::now()), "learning doesn't act");
         assert!(app.pedal_chain[0].enabled);
-        assert!(app.handle_midi(switch, 127));
+        assert!(app.handle_midi(switch, 127, Instant::now()));
         assert!(!app.pedal_chain[0].enabled);
-        assert!(!app.handle_midi(switch, 0), "release is ignored");
+        assert!(!app.handle_midi(switch, 0, Instant::now()), "release is ignored");
         let expression = MidiTrigger::ControlChange { channel: 0, controller: 7 };
         app.settings.ui.midi.bind(expression, MidiAction::OutputVolume);
-        app.handle_midi(expression, 0);
+        app.handle_midi(expression, 0, Instant::now());
         assert_eq!(app.settings.ui.output_volume_db, -60.0);
         assert!(app.controls.output_volume() < 0.01);
     }

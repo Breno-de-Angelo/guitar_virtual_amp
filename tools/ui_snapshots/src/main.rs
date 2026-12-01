@@ -152,6 +152,50 @@ fn tab_shot(dir: &Path, tab: PathBuf, name: &str, size: egui::Vec2, view: StaffV
     save(&mut harness, dir, name);
 }
 
+/// Replay a terminal input callback while an app is already open, without
+/// opening a device or reading user configuration. The real update loop polls it.
+fn stream_loss_shots(dir: &Path) {
+    for (theme, color) in [(ThemePref::Dark, "dark"), (ThemePref::Light, "light")] {
+        for (size, layout) in [(WIDE, "desktop"), (PHONE, "phone")] {
+            let (tx, rx) = crossbeam::channel::bounded(VISUALIZER_CHANNEL_SAMPLES);
+            let (event, input) = crossbeam::channel::bounded(1);
+            let (_output, output) = crossbeam::channel::bounded(1);
+            let mut harness = egui_kittest::Harness::builder().with_size(size).build_eframe(move |_cc| {
+                let mut settings = AppSettings::default();
+                settings.ui.theme = theme;
+                settings.ui.language = language();
+                let mut app = AudioApp::new(rx, AudioSetup::without_audio_with_faults(tx, input, output), settings);
+                app.clear_device_error();
+                app.set_page(Page::Settings);
+                app
+            });
+            harness.run_steps(3);
+            event.send(cpal::Error::with_message(cpal::ErrorKind::DeviceNotAvailable, "USB interface")).unwrap();
+            harness.run_steps(3);
+            harness.get_by_label_contains(tr("Input device stopped:", "O dispositivo de entrada parou:"));
+            harness.get_by_label(tr("Retry", "Tentar de novo"));
+            save(&mut harness, dir, &format!("stream_loss_{color}_{layout}"));
+        }
+    }
+}
+
+/// The form's options in the same four layouts/themes as each main page.
+fn form_shots(dir: &Path) {
+    for (theme, color) in [(ThemePref::Dark, "dark"), (ThemePref::Light, "light")] {
+        for (size, layout) in [(WIDE, "desktop"), (PHONE, "phone")] {
+            let mut settings = AppSettings::default();
+            settings.ui.theme = theme;
+            let (mut harness, _tx) = harness(settings, size, Some(Page::Tabs));
+            harness.run_steps(3);
+            harness.state_mut().show_transcription_form("", "");
+            harness.run_steps(3);
+            harness.get_by_label_contains(tr("⚙ Options", "⚙ Opções")).click();
+            harness.run_steps(4);
+            save(&mut harness, dir, &format!("transcribe_form_{color}_{layout}"));
+        }
+    }
+}
+
 /// The Transcribe form's "My guitar" row: closed, opened, then recording
 /// (no audio here, so it warns that there is no signal).
 fn calibration_shots(dir: &Path) {
@@ -284,11 +328,21 @@ fn library_shots(dir: &Path, scratch: &Path, filter: &str) {
     let estimated = guitar_core::shared::preset::user_preset_dir()
         .expect("preset folder")
         .join(format!("{}.json", guitar_core::shared::preset::sanitize_file_stem("Comfortably Numb_Guitarra solo (IA)_timbre estimado")));
-    for (name, size, page) in [("tabs_library", WIDE, Page::Tabs), ("tabs_library_phone", PHONE, Page::Tabs), ("presets_library", WIDE, Page::Presets)] {
+    for (name, size, page) in [
+        ("tabs_library", WIDE, Page::Tabs), ("tabs_library_phone", PHONE, Page::Tabs), ("presets_library", WIDE, Page::Presets),
+        ("tabs_unavailable_dark", WIDE, Page::Tabs), ("tabs_unavailable_light", WIDE, Page::Tabs),
+        ("tabs_unavailable_dark_phone", PHONE, Page::Tabs), ("tabs_unavailable_light_phone", PHONE, Page::Tabs),
+    ] {
         if !name.contains(filter) {
             continue;
         }
         let mut settings = settings.clone();
+        if name.starts_with("tabs_unavailable") {
+            settings.recent_tabs.clear();
+            settings.tab_repository_dir = Some(scratch.join("empty repository"));
+            settings.tab_library_dir = Some(scratch.join("unavailable library"));
+            settings.ui.theme = if name.contains("light") { ThemePref::Light } else { ThemePref::Dark };
+        }
         if page == Page::Presets {
             settings.last_preset = Some(PresetRef::User(estimated.clone()));
         }
@@ -297,6 +351,10 @@ fn library_shots(dir: &Path, scratch: &Path, filter: &str) {
         for _ in 0..10 {
             harness.step();
             std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        if name.starts_with("tabs_unavailable") {
+            harness.get_by_label(tr("Rescan folder", "Reler pasta"));
+            assert!(harness.query_by_label("0 tabs").is_none(), "a failed scan cannot report a count");
         }
         save(&mut harness, dir, name);
     }
@@ -415,6 +473,44 @@ fn demo_tab(dir: &Path) -> PathBuf {
     path
 }
 
+/// A loadable, original GP5 with sixteen notes per bar. Unlike a page-only
+/// shot this exercises the narrow score layout, cursor and mixer together.
+fn dense_tab_shots(dir: &Path, scratch: &Path) {
+    use guitar_core::shared::tab::{export::score_to_gp5, model::*};
+    let step = TICKS_PER_QUARTER / 4;
+    let bars: Vec<_> = (0..3).map(|bar| TrackBar {
+        voices: vec![(0..16).map(|i| TabBeat {
+            start: i * step, duration: step, value: 16,
+            notes: vec![TabNote { string: 2, fret: ((i + bar) % 8) as i16, velocity: 100, ..Default::default() }],
+            ..Default::default()
+        }).collect()],
+    }).collect();
+    let score = Score {
+        title: "Sixteenths".into(), initial_tempo: 96.0,
+        bars: vec![MasterBar { numerator: 4, denominator: 4, ..Default::default() }; bars.len()],
+        tracks: vec![ScoreTrack { name: "Guitar".into(), tuning: vec![64, 59, 55, 50, 45, 40], program: 25, volume: 100, bars, ..Default::default() }],
+        ..Default::default()
+    };
+    let path = scratch.join("sixteenths.gp5");
+    std::fs::write(&path, score_to_gp5(&score).expect("encode fixture")).expect("write fixture");
+    for (theme, color) in [(ThemePref::Dark, "dark"), (ThemePref::Light, "light")] {
+        for (size, layout) in [(WIDE, "desktop"), (PHONE, "phone")] {
+            let mut settings = AppSettings { last_tab: Some(path.clone()), ..Default::default() };
+            settings.ui.theme = theme;
+            settings.ui.staff_view = StaffView::Both;
+            let (mut harness, _tx) = harness(settings, size, Some(Page::Tabs));
+            for _ in 0..100 {
+                harness.step();
+                if harness.query_by_label("🔁 Loop").is_some() { break }
+                std::thread::sleep(std::time::Duration::from_millis(30));
+            }
+            harness.get_by_label(tr("🔉 Tracks", "🔉 Faixas")).click(); // more room for the staves
+            harness.run_steps(5);
+            save(&mut harness, dir, &format!("tabs_dense_{color}_{layout}"));
+        }
+    }
+}
+
 /// The download page's screenshots (`site/assets/img/screens/`): 2x pixels,
 /// no device banner, dark and light. `make_site_images.py` turns them into
 /// WebP.
@@ -476,16 +572,43 @@ fn main() {
     let dir = PathBuf::from(args.next().unwrap_or_else(|| "snapshots".into()));
     let filter = args.next().unwrap_or_default();
     std::fs::create_dir_all(&dir).expect("create output dir");
-    let scratch = std::env::temp_dir().join(format!("gva_ui_snapshots_{}", std::process::id()));
+    let scratch_dir = tempfile::Builder::new().prefix("gva_ui_snapshots_").tempdir().expect("create fresh scratch folder");
+    let scratch = scratch_dir.path().to_owned();
     // SAFETY: single-threaded here, before the app (and any thread) starts.
     unsafe {
         std::env::set_var("XDG_CONFIG_HOME", scratch.join("config"));
         std::env::set_var("XDG_DATA_HOME", scratch.join("data"));
     }
 
+    if filter == "stream_loss" {
+        stream_loss_shots(&dir);
+        return;
+    }
+    if filter == "tabs_dense" {
+        dense_tab_shots(&dir, &scratch);
+        return;
+    }
+    if filter == "matrix" {
+        // The everyday QA set: identical page states across both themes,
+        // at both supported layouts. Language still comes from GVA_SNAPSHOT_LANG.
+        for page in Page::ALL {
+            for (theme, color) in [(ThemePref::Dark, "dark"), (ThemePref::Light, "light")] {
+                for (size, layout) in [(WIDE, "desktop"), (PHONE, "phone")] {
+                    let mut settings = AppSettings::default();
+                    settings.ui.theme = theme;
+                    if page == Page::Pedalboard {
+                        settings.last_preset = Some(PresetRef::Factory("Blues Crunch".into()));
+                    }
+                    let (mut harness, _tx) = harness(settings, size, Some(page));
+                    harness.run_steps(6);
+                    save(&mut harness, &dir, &format!("{}_{}_{}", page.key().to_lowercase(), color, layout));
+                }
+            }
+        }
+        return;
+    }
     if filter == "site" {
         site_shots(&dir, &scratch);
-        let _ = std::fs::remove_dir_all(&scratch);
         return;
     }
     let shots = [
@@ -511,10 +634,13 @@ fn main() {
     if "add_menu knob_drag shortcuts".contains(&filter) || filter.is_empty() {
         interaction_shots(&dir);
     }
+    if filter == "transcribe_form" || filter.is_empty() {
+        form_shots(&dir);
+    }
     if "transcribe_calibration_open_recording".contains(&filter) || filter.is_empty() {
         calibration_shots(&dir);
     }
-    if "tabs_library_phone tabs_search presets_library".contains(&filter) || filter.is_empty() {
+    if "tabs_library_phone tabs_search presets_library".contains(&filter) || filter.starts_with("tabs_unavailable") || filter.is_empty() {
         library_shots(&dir, &scratch, &filter);
     }
     if let Ok(tab) = std::env::var("GVA_SNAPSHOT_TAB") {
@@ -535,5 +661,5 @@ fn main() {
     {
         youtube_shot(&dir, &query);
     }
-    let _ = std::fs::remove_dir_all(&scratch);
+    // `scratch_dir` owns only this run's files and also cleans up on unwind.
 }

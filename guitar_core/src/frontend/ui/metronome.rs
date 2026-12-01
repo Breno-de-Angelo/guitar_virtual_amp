@@ -49,7 +49,7 @@ impl MetronomePanel {
     /// Loads the persisted tempo, accent and volume.
     pub fn apply_prefs(&mut self, prefs: &UiPrefs) {
         self.metronome.bpm = prefs.metronome_bpm.clamp(30.0, 300.0);
-        self.controls.set_metronome_beats_per_bar(prefs.metronome_beats_per_bar);
+        self.controls.set_metronome_beats_per_bar(prefs.metronome_beats_per_bar.min(12));
         self.controls.set_metronome_volume(prefs.metronome_volume);
         self.sync_audio();
     }
@@ -73,7 +73,11 @@ impl MetronomePanel {
     }
 
     pub fn tap(&mut self, prefs: &mut UiPrefs) {
-        self.metronome.tap();
+        self.tap_at(prefs, std::time::Instant::now());
+    }
+
+    pub(crate) fn tap_at(&mut self, prefs: &mut UiPrefs, received_at: std::time::Instant) {
+        self.metronome.tap_at(received_at);
         prefs.metronome_bpm = self.metronome.bpm;
         self.sync_audio();
     }
@@ -108,7 +112,8 @@ impl MetronomePanel {
     pub fn ui(&mut self, ui: &mut Ui, pedal_chain: &mut [PedalInstance], prefs: &mut UiPrefs) -> (bool, bool) {
         let palette = Palette::of(ui.ctx());
         self.poll_clicks(ui.ctx());
-        let mut prefs_changed = false;
+        let mut prefs_changed = prefs.metronome_beats_per_bar > 12;
+        prefs.metronome_beats_per_bar = prefs.metronome_beats_per_bar.min(12);
         let before = self.metronome.bpm;
 
         ui.vertical_centered(|ui| {
@@ -133,7 +138,7 @@ impl MetronomePanel {
         self.metronome.bpm = self.metronome.bpm.clamp(30.0, 300.0).round();
 
         // Beat lights.
-        let beats = prefs.metronome_beats_per_bar.max(1);
+        let beats = prefs.metronome_beats_per_bar.clamp(1, 12);
         let (current, _) = self.controls.metronome_position();
         ui.horizontal(|ui| {
             let size = 22.0;
@@ -253,6 +258,18 @@ mod tests {
             }
             _ => unreachable!(),
         }
+    }
+
+    #[test]
+    fn saved_meter_is_bounded_before_drawing_beat_lights() {
+        let ctx = egui::Context::default();
+        let controls = Arc::new(AudioControls::default());
+        let mut panel = MetronomePanel::new(Arc::default(), Arc::default(), controls);
+        let mut prefs = UiPrefs { metronome_beats_per_bar: u32::MAX, ..Default::default() };
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| panel.ui(ui, &mut [], &mut prefs));
+        });
+        assert_eq!(prefs.metronome_beats_per_bar, 12);
     }
 
     #[test]

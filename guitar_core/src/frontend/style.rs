@@ -160,7 +160,8 @@ fn visuals(palette: &Palette) -> egui::Visuals {
     v.selection.bg_fill = palette.accent.gamma_multiply(if palette.dark { 0.55 } else { 0.35 });
     v.selection.stroke = Stroke::new(1.0_f32, palette.accent);
     v.hyperlink_color = palette.accent;
-    v.warn_fg_color = palette.warn;
+    // Keep the meter's amber, but darken it for small warning text on light surfaces.
+    v.warn_fg_color = if palette.dark { palette.warn } else { palette.warn.lerp_to_gamma(Color32::BLACK, 0.2) };
     v.error_fg_color = palette.danger;
     v.slider_trailing_fill = true;
     v.window_corner_radius = CornerRadius::same(CARD_RADIUS);
@@ -313,6 +314,27 @@ mod tests {
         apply(&ctx, &prefs, true, &mut last);
         assert!(ctx.style().visuals.dark_mode);
         assert_eq!(ctx.style().spacing.interact_size.y, TOUCH_TARGET);
+    }
+
+    #[test]
+    fn warning_and_error_text_meet_normal_text_contrast_in_both_themes() {
+        // WCAG relative luminance of opaque sRGB text and its background.
+        fn luminance(c: Color32) -> f64 {
+            let linear = |byte: u8| {
+                let v = f64::from(byte) / 255.0;
+                if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+            };
+            0.2126 * linear(c.r()) + 0.7152 * linear(c.g()) + 0.0722 * linear(c.b())
+        }
+        for palette in [Palette::dark(), Palette::light()] {
+            let v = visuals(&palette);
+            for fg in [v.warn_fg_color, v.error_fg_color] {
+                for bg in [palette.card, palette.background, palette.panel] {
+                    let (a, b) = (luminance(fg), luminance(bg));
+                    assert!((a.max(b) + 0.05) / (a.min(b) + 0.05) >= 4.5, "{fg:?} on {bg:?}");
+                }
+            }
+        }
     }
 
     #[test]

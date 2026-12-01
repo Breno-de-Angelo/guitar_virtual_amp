@@ -14,7 +14,9 @@ publish = false
 guitar_core = { path = "../../guitar_core" }
 eframe = "0.32.1"
 egui_kittest = { version = "0.32.1", features = ["wgpu", "snapshot", "eframe"] }
+cpal = "=0.18.2"
 crossbeam = "0.8.4"
+tempfile = "=3.21.0"
 
 [profile.dev.package."*"]
 opt-level = 1

@@ -7,7 +7,9 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::PathBuf;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Mutex, MutexGuard};
 
 use serde::{Deserialize, Serialize};
 
@@ -213,6 +215,15 @@ pub struct AppSettings {
     pub tone_guitar: Option<crate::tone::GuitarCalibration>,
 }
 
+impl AppSettings {
+    /// The host may report a much larger maximum than a useful real-time buffer.
+    /// A hand-edited setting must not request a multi-gigabyte audio callback.
+    pub fn audio_buffer_frames(&self) -> u32 {
+        use super::config::{BUFFER_SIZE_OPTIONS_FRAMES as FRAMES, GLOBAL_CONFIG};
+        self.buffer_frames.unwrap_or(GLOBAL_CONFIG.buffer_size as u32).clamp(FRAMES[0], FRAMES[FRAMES.len() - 1])
+    }
+}
+
 const SETTINGS_SUBPATH: &str = "guitar_virtual_amp/settings.json";
 
 /// Resolves the per-platform settings file path via `dirs::config_dir()`.
@@ -231,39 +242,137 @@ pub fn settings_path() -> Option<PathBuf> {
         .or_else(|| crate::shared::paths::app_data_dir().map(|dir| dir.join("settings.json")))
 }
 
-/// Loads settings from disk, falling back to `AppSettings::default()` if the
-/// file doesn't exist yet or fails to parse -- a missing/corrupt settings
-/// file should never block the app from starting.
-pub fn load_settings() -> AppSettings {
-    settings_path()
-        .and_then(|path| fs::read_to_string(path).ok())
-        .and_then(|contents| serde_json::from_str(&contents).ok())
-        .unwrap_or_default()
+#[derive(Clone, Debug)]
+pub(crate) enum SettingsWarning {
+    NoConfigDir,
+    Load(String),
+    Save(String),
 }
 
-/// Best-effort save: failures (no writable config dir, I/O error) are
-/// silently ignored since losing "remember last device" state isn't worth
-/// surfacing an error to the user over.
-pub fn save_settings(settings: &AppSettings) {
-    let Some(path) = settings_path() else {
-        return;
-    };
-    if let Some(parent) = path.parent() {
-        let _ = fs::create_dir_all(parent);
+/// Only used after strict deserialization failed. Both structs use serde(default),
+/// so a one-field object lets serde validate that field without its siblings.
+fn recover_settings(contents: &str) -> AppSettings {
+    use serde_json::{Map, Value};
+
+    fn keep_valid<T: serde::de::DeserializeOwned>(fields: &mut Map<String, Value>) {
+        fields.retain(|key, value| serde_json::from_value::<T>(serde_json::json!({key: value})).is_ok());
     }
-    if let Ok(json) = serde_json::to_string_pretty(settings) {
-        // Write then rename, so a crash mid-write can't leave a truncated
-        // file (which would reset every setting on the next launch).
-        let tmp = path.with_extension("json.tmp");
-        if fs::write(&tmp, json).is_ok() {
-            let _ = fs::rename(&tmp, &path);
+
+    let Ok(Value::Object(mut fields)) = serde_json::from_str(contents) else {
+        return AppSettings::default();
+    };
+    if let Some(Value::Object(ui)) = fields.get_mut("ui") {
+        keep_valid::<UiPrefs>(ui);
+    }
+    keep_valid::<AppSettings>(&mut fields);
+    serde_json::from_value(Value::Object(fields)).unwrap_or_default()
+}
+
+struct SettingsFile {
+    path: Option<PathBuf>,
+    // Only replace a file we successfully loaded or created. Even a first
+    // save mustn't overwrite a file that appeared after a missing-file load.
+    may_replace: bool,
+    warning: Option<SettingsWarning>,
+}
+
+impl SettingsFile {
+    fn new(path: Option<PathBuf>) -> Self {
+        let warning = path.is_none().then_some(SettingsWarning::NoConfigDir);
+        Self { path, may_replace: false, warning }
+    }
+
+    fn load(&mut self) -> AppSettings {
+        let Some(path) = &self.path else { return AppSettings::default() };
+        self.may_replace = false;
+        self.warning = None;
+        let contents = match fs::read_to_string(path) {
+            Ok(contents) => contents,
+            Err(e) if e.kind() == io::ErrorKind::NotFound && !path.is_symlink() => return AppSettings::default(),
+            Err(e) => {
+                self.warning = Some(SettingsWarning::Load(format!("{}: {e}", path.display())));
+                return AppSettings::default();
+            }
+        };
+        // Serde also accepts positional arrays for structs, including [] with
+        // serde(default). Only an object with named settings is safe to replace.
+        if !contents.trim_start().starts_with('{') {
+            self.warning = Some(SettingsWarning::Load(format!("{}: expected a JSON object", path.display())));
+            return AppSettings::default();
+        }
+        match serde_json::from_str(&contents) {
+            Ok(settings) => {
+                self.may_replace = true;
+                settings
+            }
+            Err(e) => {
+                self.warning = Some(SettingsWarning::Load(format!("{}: {e}", path.display())));
+                if e.is_data() { recover_settings(&contents) } else { AppSettings::default() }
+            }
         }
     }
+
+    fn save(&mut self, settings: &AppSettings) {
+        let Some(path) = &self.path else { return };
+        // Includes the unconditional exit save: recovered values are for this
+        // session only, never a replacement for the original bytes.
+        if matches!(self.warning, Some(SettingsWarning::Load(_))) {
+            return;
+        }
+        match write_settings(path, settings, self.may_replace) {
+            Ok(()) => {
+                self.may_replace = true;
+                self.warning = None;
+            }
+            Err(e) => {
+                let detail = format!("{}: {e}", path.display());
+                log::warn!("Could not save settings: {detail}");
+                self.warning = Some(SettingsWarning::Save(detail));
+            }
+        }
+    }
+}
+
+fn write_settings(path: &Path, settings: &AppSettings, replace: bool) -> io::Result<()> {
+    let dir = path.parent().unwrap_or(Path::new("."));
+    fs::create_dir_all(dir)?;
+    let mut stage = tempfile::NamedTempFile::new_in(dir)?;
+    stage.write_all(&serde_json::to_vec_pretty(settings)?)?;
+    stage.as_file().sync_all()?;
+    let result = if replace { stage.persist(path) } else { stage.persist_noclobber(path) };
+    result.map(|_| ()).map_err(|e| e.error)
+}
+
+// All callers, including on_exit, use the same load decision for this path.
+fn settings_file() -> MutexGuard<'static, SettingsFile> {
+    static FILE: LazyLock<Mutex<SettingsFile>> = LazyLock::new(|| Mutex::new(SettingsFile::new(settings_path())));
+    FILE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Missing or unreadable settings never prevent startup.
+pub fn load_settings() -> AppSettings {
+    settings_file().load()
+}
+
+/// On failure the Settings page explains why changes are not being saved.
+pub fn save_settings(settings: &AppSettings) {
+    settings_file().save(settings);
+}
+
+pub(crate) fn settings_warning() -> Option<SettingsWarning> {
+    settings_file().warning.clone()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn audio_buffer_requests_stay_in_the_app_range() {
+        for (stored, frames) in [(None, 1024), (Some(0), 32), (Some(256), 256), (Some(u32::MAX), 4096)] {
+            assert_eq!(AppSettings { buffer_frames: stored, ..Default::default() }.audio_buffer_frames(), frames);
+        }
+    }
 
     #[test]
     fn round_trips_through_json() {
@@ -326,11 +435,127 @@ mod tests {
         assert_eq!((sync.offset_secs, sync.no_audio), (1.5, false));
     }
 
+    fn temp_settings() -> (tempfile::TempDir, PathBuf, SettingsFile) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let file = SettingsFile::new(Some(path.clone()));
+        (dir, path, file)
+    }
+
     #[test]
-    fn missing_file_yields_default() {
-        // load_settings must never panic even if no settings file exists yet;
-        // exercised indirectly since we can't isolate `dirs::config_dir()`
-        // per-test, so just confirm the fallback path itself doesn't panic.
-        let _ = load_settings();
+    fn missing_file_is_normal_and_first_save_creates_its_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config/settings.json");
+        let mut file = SettingsFile::new(Some(path.clone()));
+        let mut settings = file.load();
+        assert_eq!(settings, AppSettings::default());
+        assert!(file.warning.is_none());
+        assert!(!path.exists());
+
+        settings.buffer_frames = Some(256);
+        file.save(&settings);
+        assert!(file.warning.is_none());
+        assert_eq!(SettingsFile::new(Some(path)).load(), settings);
+    }
+
+    #[test]
+    fn saves_loaded_file_without_touching_existing_scratch() {
+        let (dir, path, mut file) = temp_settings();
+        fs::write(&path, br#"{"buffer_frames":128}"#).unwrap();
+        let scratch = dir.path().join("settings.json.tmp");
+        fs::write(&scratch, b"someone else's work").unwrap();
+
+        let mut settings = file.load();
+        assert_eq!(settings.buffer_frames, Some(128));
+        settings.input_device = Some("Mic".into());
+        file.save(&settings);
+        assert!(file.warning.is_none());
+        assert_eq!(file.load(), settings);
+        assert_eq!(fs::read(scratch).unwrap(), b"someone else's work");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn invalid_fields_spare_other_preferences_and_block_exit_save() {
+        let (_dir, path, mut file) = temp_settings();
+        let bytes = br#"{
+            "ui": { "theme": "FutureTheme", "language": "Portuguese",
+                    "midi": {"input_port": "Footswitch", "bindings": [
+                        {"trigger": {"ProgramChange": {"channel": 1}}, "action": "SetlistSlot"}]},
+                    "setlist": [{"Factory": "Lead"}] },
+            "transcription_fingering": "FutureFingering",
+            "practice_log": {"song": {"runs": 7}}
+        }
+        "#;
+        fs::write(&path, bytes).unwrap();
+        let mut settings = file.load();
+        assert!(matches!(&file.warning, Some(SettingsWarning::Load(detail)) if detail.contains("FutureTheme")));
+        assert_eq!(settings.ui.theme, ThemePref::default());
+        assert_eq!(settings.transcription_fingering, Fingering::default());
+        assert_eq!(settings.ui.language, crate::shared::i18n::LanguagePref::Portuguese);
+        assert_eq!(settings.ui.midi.input_port.as_deref(), Some("Footswitch"));
+        assert_eq!(settings.ui.midi.bindings[0].action, crate::shared::midi::MidiAction::SetlistSlot);
+        assert_eq!(settings.ui.setlist, vec![PresetRef::Factory("Lead".into())]);
+        assert_eq!(settings.practice_log["song"].runs, 7);
+
+        settings.buffer_frames = Some(512);
+        file.save(&settings);
+        assert!(matches!(file.warning, Some(SettingsWarning::Load(_))));
+        assert_eq!(fs::read(path).unwrap().as_slice(), bytes);
+    }
+
+    #[test]
+    fn corrupt_file_is_preserved_byte_for_byte() {
+        let (_dir, path, mut file) = temp_settings();
+        let cases: &[&[u8]] = &[b"{\"unknown\":\"\xff\"}\n", b"{\"ui\":", b"[]\r\n"];
+        for &bytes in cases {
+            fs::write(&path, bytes).unwrap();
+            let settings = file.load();
+            assert_eq!(settings, AppSettings::default());
+            file.save(&settings);
+            assert!(matches!(file.warning, Some(SettingsWarning::Load(_))));
+            assert_eq!(fs::read(&path).unwrap().as_slice(), bytes);
+        }
+    }
+
+    #[test]
+    fn read_error_blocks_writes_until_a_fresh_load() {
+        let (dir, path, mut file) = temp_settings();
+        fs::create_dir(&path).unwrap(); // A directory isn't a readable settings file, even as root.
+        let settings = file.load();
+        assert_eq!(settings, AppSettings::default());
+        assert!(matches!(&file.warning, Some(SettingsWarning::Load(detail)) if detail.contains("settings.json")));
+        fs::rename(&path, dir.path().join("moved-aside")).unwrap();
+        file.save(&settings);
+        assert!(!path.exists(), "a stale session must not save after a load error");
+        file.load();
+        assert!(file.warning.is_none());
+        file.save(&settings);
+        assert!(path.is_file());
+    }
+
+    #[test]
+    fn first_save_conflict_preserves_new_occupant_and_allows_retry() {
+        let (dir, path, mut file) = temp_settings();
+        let mut settings = file.load();
+        settings.buffer_frames = Some(512);
+        fs::write(&path, b"file created after load").unwrap();
+        file.save(&settings);
+        assert!(matches!(&file.warning, Some(SettingsWarning::Save(detail)) if detail.contains("settings.json")));
+        assert_eq!(fs::read(&path).unwrap(), b"file created after load");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1, "no leaked staging file");
+        fs::rename(&path, dir.path().join("keep")).unwrap();
+        file.save(&settings);
+        assert!(file.warning.is_none());
+        assert_eq!(file.load(), settings);
+    }
+
+    #[test]
+    fn unavailable_config_dir_is_nonfatal_and_reported() {
+        let mut file = SettingsFile::new(None);
+        let settings = file.load();
+        assert_eq!(settings, AppSettings::default());
+        file.save(&settings);
+        assert!(matches!(file.warning, Some(SettingsWarning::NoConfigDir)));
     }
 }

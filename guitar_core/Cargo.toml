@@ -34,6 +34,8 @@ tract-onnx = "0.23"
 sys-locale = "0.3"
 symphonia = { version = "0.5", default-features = false, features = ["mp3", "ogg", "vorbis", "flac", "wav", "pcm", "isomp4", "aac"] }
 flacenc = "0.5"
+# Same-directory staging for user files; already present in all workspace locks.
+tempfile = "=3.21.0"
 
 # rfd has no Android backend at all (it only supports desktop/web toolkits),
 # so it must not be built for the Android target or `cargo apk build` fails

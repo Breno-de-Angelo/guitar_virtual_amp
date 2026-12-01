@@ -583,13 +583,10 @@ impl SpotifyPanel {
 
         ui.horizontal(|ui| {
             spotify_mark(ui);
-            ui.label(
-                RichText::new(tr(
-                    "Play songs from your playlists and open their tabs.",
-                    "Toque músicas das suas playlists e abra a tab correspondente.",
-                ))
-                    .weak(),
-            );
+            ui.add(egui::Label::new(RichText::new(tr(
+                "Play songs from your playlists and open their tabs.",
+                "Toque músicas das suas playlists e abra a tab correspondente.",
+            )).weak()).wrap());
         });
         if let Some((text, is_error)) = &self.message {
             let color = if *is_error {

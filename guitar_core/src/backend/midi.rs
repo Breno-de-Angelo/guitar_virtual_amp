@@ -4,12 +4,13 @@
 //! which maps them to actions through the user's bindings.
 
 use crossbeam::channel::{Receiver, Sender, unbounded};
+use std::time::Instant;
 
 use crate::shared::midi::MidiTrigger;
 
 pub struct MidiInputManager {
-    tx: Sender<(MidiTrigger, u8)>,
-    rx: Receiver<(MidiTrigger, u8)>,
+    tx: Sender<(MidiTrigger, u8, Instant)>,
+    rx: Receiver<(MidiTrigger, u8, Instant)>,
     #[cfg(not(target_os = "android"))]
     connection: Option<midir::MidiInputConnection<()>>,
     port: Option<String>,
@@ -67,8 +68,9 @@ impl MidiInputManager {
                         &port,
                         "gva-in",
                         move |_stamp, message, _| {
-                            if let Some(event) = crate::shared::midi::parse_message(message) {
-                                let _ = tx.send(event);
+                            if let Some((trigger, value)) = crate::shared::midi::parse_message(message) {
+                                // Use the same monotonic clock as keyboard taps, before queuing.
+                                let _ = tx.send((trigger, value, Instant::now()));
                             }
                         },
                         (),
@@ -113,12 +115,20 @@ impl MidiInputManager {
 
     /// Messages received since the last call.
     pub fn poll(&self) -> Vec<(MidiTrigger, u8)> {
+        self.rx.try_iter().map(|(trigger, value, _)| (trigger, value)).collect()
+    }
+
+    pub(crate) fn poll_timed(&self) -> Vec<(MidiTrigger, u8, Instant)> {
         self.rx.try_iter().collect()
     }
 
     /// Queues a message as if it came from the device (tests, on-screen pads).
     pub fn inject(&self, trigger: MidiTrigger, value: u8) {
-        let _ = self.tx.send((trigger, value));
+        self.inject_at(trigger, value, Instant::now());
+    }
+
+    pub(crate) fn inject_at(&self, trigger: MidiTrigger, value: u8, received_at: Instant) {
+        let _ = self.tx.send((trigger, value, received_at));
     }
 }
 

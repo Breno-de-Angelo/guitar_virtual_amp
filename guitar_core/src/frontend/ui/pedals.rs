@@ -5,7 +5,7 @@
 
 use eframe::egui::{self, Color32, Response, RichText, Sense, Ui, vec2};
 
-use crate::backend::pedals::nam;
+use crate::backend::pedals::{cabinet, nam};
 use crate::frontend::style::{self, Palette};
 use crate::frontend::ui::tone3000::{
     Tone3000Request, ToneTarget, browse_button, nam_warning, source_block,
@@ -599,12 +599,28 @@ fn loaded_file_ui(
         }
         Some(path) => path,
     };
-    if std::path::Path::new(path).exists() {
+    let error = if target == ToneTarget::Ir {
+        match cabinet::status(path) {
+            Some(Ok(())) => None,
+            Some(Err(e)) => Some(e.message(std::path::Path::new(path))),
+            None => {
+                // Newly introduced preset path, before the chain is sent.
+                ui.weak(tr("Checking IR…", "Verificando a IR…")).on_hover_text(path);
+                return None;
+            }
+        }
+    } else {
+        None
+    };
+    if let Some(error) = error {
+        ui.colored_label(palette.danger, error).on_hover_text(path);
+    } else if std::path::Path::new(path).exists() {
         ui.add(egui::Label::new(RichText::new(file_name(path)).small()).truncate()).on_hover_text(path);
         return None;
+    } else {
+        ui.colored_label(palette.danger, trf!("File not found: {}", "Arquivo não encontrado: {}", file_name(path)))
+            .on_hover_text(path);
     }
-    ui.colored_label(palette.danger, trf!("File not found: {}", "Arquivo não encontrado: {}", file_name(path)))
-        .on_hover_text(path);
     let source = source?;
     ui.button(tr("Download again from TONE3000", "Baixar de novo do TONE3000"))
         .clicked()
@@ -615,26 +631,40 @@ fn loaded_file_ui(
         })
 }
 
+const FILE_RELOAD: &str = "pedal_file_reload";
+
+/// The description alone cannot signal a reload of an unchanged filename.
+/// Request a fresh audio update without manufacturing a preset/history edit.
+pub(crate) fn take_file_reload(ctx: &egui::Context) -> bool {
+    ctx.data_mut(|d| d.remove_temp::<bool>(egui::Id::new(FILE_RELOAD))).unwrap_or(false)
+}
+
+#[cfg(target_os = "android")]
+fn path_draft(ui: &mut Ui, id: egui::Id, current: Option<&str>, label: &str) -> Option<String> {
+    let mut draft = ui.data(|d| d.get_temp::<String>(id)).unwrap_or_else(|| current.unwrap_or_default().to_owned());
+    ui.label(label);
+    if ui.text_edit_singleline(&mut draft).changed() {
+        ui.data_mut(|d| d.insert_temp(id, draft.clone()));
+    }
+    ui.button(tr("Apply path", "Aplicar caminho")).clicked().then_some(draft)
+}
+
 fn cabinet_ui(ui: &mut Ui, params: &mut CabinetParams, color: Color32) -> (bool, Option<Tone3000Request>) {
+    use std::path::PathBuf;
+
     let mut changed = false;
     let mut request = None;
+    let mut picked: Option<PathBuf> = None;
+    let error_id = ui.id().with(("cabinet_ir_error", &params.ir_path));
 
     if let Some(source) = &params.source {
         source_block(ui, source);
     }
 
     ui.vertical(|ui| {
-        // `rfd` (native file picker) has no Android backend, so Android
-        // falls back to a plain text field below.
         #[cfg(not(target_os = "android"))]
-        if ui.button(tr("Load IR...", "Carregar IR...")).clicked()
-            && let Some(path) = rfd::FileDialog::new()
-                .add_filter("WAV", &["wav"])
-                .pick_file()
-        {
-            params.ir_path = Some(path.display().to_string());
-            params.source = None;
-            changed = true;
+        if ui.button(tr("Load IR...", "Carregar IR...")).clicked() {
+            picked = rfd::FileDialog::new().add_filter("WAV", &["wav"]).pick_file();
         }
         if browse_button(ui) {
             request = Some(Tone3000Request::Browse(ToneTarget::Ir));
@@ -643,13 +673,41 @@ fn cabinet_ui(ui: &mut Ui, params: &mut CabinetParams, color: Color32) -> (bool,
 
     #[cfg(target_os = "android")]
     {
-        let mut path = params.ir_path.clone().unwrap_or_default();
-        ui.label(tr("IR file path:", "Caminho do arquivo IR:"));
-        if ui.text_edit_singleline(&mut path).changed() {
-            params.ir_path = if path.is_empty() { None } else { Some(path) };
-            params.source = None;
-            changed = true;
+        // A partially typed path is not a load request. Leave the current
+        // cabinet (and its attribution) alone until the user applies it.
+        if let Some(draft) = path_draft(
+            ui, error_id.with("draft"), params.ir_path.as_deref(), tr("IR file path:", "Caminho do arquivo IR:"),
+        ) {
+            if draft.is_empty() {
+                params.ir_path = None;
+                params.source = None;
+                ui.data_mut(|d| d.remove::<(PathBuf, cabinet::IrError)>(error_id));
+                changed = true;
+            } else {
+                picked = Some(PathBuf::from(draft));
+            }
         }
+    }
+
+    if let Some(path) = picked {
+        let same_path = params.ir_path.as_deref() == path.to_str();
+        match cabinet::replace_ir(params, &path) {
+            Ok(()) => {
+                ui.data_mut(|d| {
+                    d.remove::<(PathBuf, cabinet::IrError)>(error_id);
+                    if same_path {
+                        d.insert_temp(egui::Id::new(FILE_RELOAD), true);
+                    }
+                    #[cfg(target_os = "android")]
+                    d.remove::<String>(error_id.with("draft"));
+                });
+                changed = true;
+            }
+            Err(error) => ui.data_mut(|d| d.insert_temp(error_id, (path, error))),
+        }
+    }
+    if let Some((path, error)) = ui.data(|d| d.get_temp::<(PathBuf, cabinet::IrError)>(error_id)) {
+        ui.colored_label(Palette::of(ui.ctx()).danger, error.message(&path)).on_hover_text(path.display().to_string());
     }
 
     request = request.or(loaded_file_ui(
@@ -667,7 +725,7 @@ fn cabinet_ui(ui: &mut Ui, params: &mut CabinetParams, color: Color32) -> (bool,
     // so Mix does nothing.
     let d = CabinetParams::default();
     let k = K { color };
-    let active = file_exists(params.ir_path.as_deref());
+    let active = params.ir_path.as_deref().and_then(cabinet::status) == Some(Ok(()));
     changed |= ui.add_enabled_ui(active, |ui| knobs(ui, |ui| k.unit(ui, &mut params.mix, "Mix", d.mix))).inner;
 
     (changed, request)
@@ -677,6 +735,8 @@ fn nam_ui(ui: &mut Ui, params: &mut NamParams, color: Color32) -> (bool, Option<
     let palette = Palette::of(ui.ctx());
     let mut changed = false;
     let mut request = None;
+    let mut picked: Option<std::path::PathBuf> = None;
+    let error_id = ui.id().with(("nam_file_error", &params.model_path));
 
     if let Some(source) = &params.source {
         source_block(ui, source);
@@ -684,14 +744,8 @@ fn nam_ui(ui: &mut Ui, params: &mut NamParams, color: Color32) -> (bool, Option<
 
     ui.vertical(|ui| {
         #[cfg(not(target_os = "android"))]
-        if ui.button(tr("Load .nam...", "Carregar .nam...")).clicked()
-            && let Some(path) = rfd::FileDialog::new()
-                .add_filter(tr("NAM model", "Modelo NAM"), &["nam"])
-                .pick_file()
-        {
-            params.model_path = Some(path.display().to_string());
-            params.source = None;
-            changed = true;
+        if ui.button(tr("Load .nam...", "Carregar .nam...")).clicked() {
+            picked = rfd::FileDialog::new().add_filter(tr("NAM model", "Modelo NAM"), &["nam"]).pick_file();
         }
         if browse_button(ui) {
             request = Some(Tone3000Request::Browse(ToneTarget::Nam));
@@ -699,14 +753,41 @@ fn nam_ui(ui: &mut Ui, params: &mut NamParams, color: Color32) -> (bool, Option<
     });
 
     #[cfg(target_os = "android")]
-    {
-        let mut path = params.model_path.clone().unwrap_or_default();
-        ui.label(tr(".nam file path:", "Caminho do arquivo .nam:"));
-        if ui.text_edit_singleline(&mut path).changed() {
-            params.model_path = if path.is_empty() { None } else { Some(path) };
+    if let Some(draft) = path_draft(
+        ui, error_id.with("draft"), params.model_path.as_deref(), tr(".nam file path:", "Caminho do arquivo .nam:"),
+    ) {
+        if draft.is_empty() {
+            params.model_path = None;
             params.source = None;
+            ui.data_mut(|d| {
+                d.remove::<String>(error_id);
+                d.remove::<String>(error_id.with("draft"));
+            });
             changed = true;
+        } else {
+            picked = Some(draft.into());
         }
+    }
+
+    if let Some(path) = picked {
+        let same_path = params.model_path.as_deref() == path.to_str();
+        match nam::replace_model(params, &path) {
+            Ok(()) => {
+                ui.data_mut(|d| {
+                    d.remove::<String>(error_id);
+                    if same_path {
+                        d.insert_temp(egui::Id::new(FILE_RELOAD), true);
+                    }
+                    #[cfg(target_os = "android")]
+                    d.remove::<String>(error_id.with("draft"));
+                });
+                changed = true;
+            }
+            Err(error) => ui.data_mut(|d| d.insert_temp(error_id, error)),
+        }
+    }
+    if let Some(error) = ui.data(|d| d.get_temp::<String>(error_id)) {
+        ui.colored_label(palette.danger, error);
     }
 
     request = request.or(loaded_file_ui(

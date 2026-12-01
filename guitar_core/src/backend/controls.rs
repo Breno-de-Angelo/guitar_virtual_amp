@@ -38,8 +38,11 @@ pub struct AudioControls {
     metronome_clicks: AtomicU32,
     input_peak: AtomicU32,
     output_peak: AtomicU32,
-    /// 0 = not recording, 1 = guitar, 2 = mix.
+    /// 0 = not recording, 1 = guitar, 2 = mix. Ordered with `record_blocks`
+    /// so stop cannot miss a callback that has permission to send samples.
     record_mode: AtomicU8,
+    pub(super) record_blocks: AtomicU32,
+    pub(super) record_dropped: AtomicU64,
     /// Send the guitar *before* the pedal chain to the UI (tuner, practice,
     /// analyzer), so effects don't fool the pitch detection.
     analysis_dry: AtomicBool,
@@ -64,6 +67,8 @@ impl Default for AudioControls {
             input_peak: AtomicU32::new(0),
             output_peak: AtomicU32::new(0),
             record_mode: AtomicU8::new(0),
+            record_blocks: AtomicU32::new(0),
+            record_dropped: AtomicU64::new(0),
             analysis_dry: AtomicBool::new(true),
             analysis_sent: AtomicU64::new(0),
             pulse_requested: AtomicBool::new(false),
@@ -184,7 +189,7 @@ impl AudioControls {
     }
 
     pub fn record_source(&self) -> Option<RecordSource> {
-        match self.record_mode.load(Ordering::Relaxed) {
+        match self.record_mode.load(Ordering::SeqCst) {
             1 => Some(RecordSource::Guitar),
             2 => Some(RecordSource::Mix),
             _ => None,
@@ -196,7 +201,7 @@ impl AudioControls {
             Some(RecordSource::Guitar) => 1,
             Some(RecordSource::Mix) => 2,
         };
-        self.record_mode.store(mode, Ordering::Relaxed);
+        self.record_mode.store(mode, Ordering::SeqCst);
     }
 }
 

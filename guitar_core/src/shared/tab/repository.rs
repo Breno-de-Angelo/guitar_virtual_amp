@@ -13,7 +13,8 @@
 //! songs already transcribed and, later, to match recordings across users).
 
 use std::collections::HashMap;
-use std::io::Read;
+use std::fs;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -77,47 +78,114 @@ pub fn track_audio_path(tab_path: &Path, info: &TrackInfo) -> Option<PathBuf> {
     if Path::new(name).file_name()? != std::ffi::OsStr::new(name) {
         return None;
     }
-    Some(track_audio_dir(tab_path).join(name)).filter(|p| p.is_file())
+    let dir = track_audio_dir(tab_path);
+    if !fs::symlink_metadata(&dir).ok()?.is_dir() {
+        return None;
+    }
+    let path = dir.join(name);
+    fs::symlink_metadata(&path).ok()?.is_file().then_some(path)
 }
 
-/// Writes the isolated tracks of the tab at `tab_path` (`audio[i]` for
-/// track `i`, `None` to skip) into a fresh [`track_audio_dir`], replacing
-/// what was there, and records them in `meta.tracks`. A track that fails
-/// to save is left without audio (logged).
-pub fn write_track_audio(tab_path: &Path, meta: &mut TabMetadata, audio: &[Option<TrackAudio>]) {
-    let dir = track_audio_dir(tab_path);
-    let temp = dir.with_extension("tracks.part");
-    let _ = std::fs::remove_dir_all(&temp);
-    if let Err(e) = std::fs::create_dir_all(&temp) {
-        log::warn!("couldn't create {}: {e}", temp.display());
-        return;
+// Stage in the chosen repository. The FLAC encoder accepts a path, not an
+// open file. Never borrow or delete pre-existing `.part` files/directories.
+fn with_staged_file<T>(parent: &Path, write: impl FnOnce(&Path) -> io::Result<T>) -> io::Result<T> {
+    let stage = tempfile::NamedTempFile::new_in(parent)?.into_temp_path();
+    write(&stage)
+}
+
+// Publish without replacing any entry, including a dangling symlink. On
+// filesystems without hard links, copy through an exclusively created handle.
+fn publish_new(from: &Path, to: &Path) -> io::Result<()> {
+    match fs::hard_link(from, to) {
+        Ok(()) => return Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Err(e),
+        Err(_) => {}
     }
+    let mut input = fs::File::open(from)?;
+    let mut output = fs::File::create_new(to)?;
+    if let Err(e) = io::copy(&mut input, &mut output) {
+        drop(output);
+        let _ = fs::remove_file(to);
+        return Err(e);
+    }
+    Ok(())
+}
+
+fn save_track(tab_path: &Path, mut n: usize, track: &TrackAudio) -> io::Result<String> {
+    with_staged_file(tab_path.parent().unwrap_or(Path::new(".")), |stage| {
+        crate::backend::audio_file::write_flac_mono(stage, track.samples, track.sample_rate)
+            .map_err(io::Error::other)?;
+        let dir = track_audio_dir(tab_path);
+        match fs::create_dir(&dir) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists
+                && fs::symlink_metadata(&dir)?.is_dir() => {}
+            Err(e) => return Err(e),
+        }
+        loop {
+            let name = format!("track{n}.flac");
+            let dest = dir.join(&name);
+            match publish_new(stage, &dest) {
+                Ok(()) => return Ok(name),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists || fs::symlink_metadata(&dest).is_ok() => n += 1,
+                Err(e) => return Err(e),
+            }
+        }
+    })
+}
+
+/// Writes isolated tracks under free names and records them in `meta.tracks`.
+/// A failed or skipped track has no audio. Previous audio stays valid until
+/// [`save_metadata`] publishes its replacement.
+pub fn write_track_audio(tab_path: &Path, meta: &mut TabMetadata, audio: &[Option<TrackAudio>]) {
     for (i, info) in meta.tracks.iter_mut().enumerate() {
         info.audio = None;
         let Some(Some(track)) = audio.get(i) else { continue };
-        let name = format!("track{}.flac", i + 1);
-        match crate::backend::audio_file::write_flac_mono(&temp.join(&name), track.samples, track.sample_rate) {
-            Ok(()) => info.audio = Some(name),
-            Err(e) => log::warn!("{e}"),
+        match save_track(tab_path, i + 1, track) {
+            Ok(name) => info.audio = Some(name),
+            Err(e) => log::warn!("couldn't save audio for {}: {e}", tab_path.display()),
         }
-    }
-    let _ = std::fs::remove_dir_all(&dir);
-    if meta.tracks.iter().all(|t| t.audio.is_none()) {
-        let _ = std::fs::remove_dir_all(&temp);
-    } else if let Err(e) = std::fs::rename(&temp, &dir) {
-        log::warn!("couldn't move {} to {}: {e}", temp.display(), dir.display());
-        meta.tracks.iter_mut().for_each(|t| t.audio = None);
     }
 }
 
-/// Rewrites a tab's sidecar (e.g. after [`write_track_audio`]).
+fn prune_previous_audio(tab_path: &Path, previous: &TabMetadata, current: &TabMetadata) {
+    let mut removed = false;
+    for track in &previous.tracks {
+        let Some(name) = track.audio.as_deref() else { continue };
+        // The old sidecar is our ownership record, but is user-editable. Only
+        // our own generated filenames qualify, never a path or a symlink.
+        let Some(number) = name.strip_prefix("track").and_then(|s| s.strip_suffix(".flac")) else { continue };
+        if number.is_empty() || number.starts_with('0') || !number.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        if current.tracks.iter().filter_map(|t| t.audio.as_deref()).any(|s| s.eq_ignore_ascii_case(name)) {
+            continue;
+        }
+        if let Some(path) = track_audio_path(tab_path, track) {
+            match fs::remove_file(&path) {
+                Ok(()) => removed = true,
+                Err(e) => log::warn!("couldn't remove {}: {e}", path.display()),
+            }
+        }
+    }
+    if removed {
+        let _ = fs::remove_dir(track_audio_dir(tab_path)); // only if empty
+    }
+}
+
+/// Rewrites a tab's sidecar, then prunes obsolete audio owned by the old sidecar.
 pub fn save_metadata(tab_path: &Path, meta: &TabMetadata) -> Result<(), String> {
     let json = serde_json::to_string_pretty(meta).map_err(|e| e.to_string())?;
+    let previous = load_metadata(tab_path);
     let path = sidecar_path(tab_path);
-    let temp = path.with_extension("json.part");
-    std::fs::write(&temp, json)
-        .and_then(|()| std::fs::rename(&temp, &path))
-        .map_err(|e| trf!("error saving the metadata: {e}", "erro ao gravar os metadados: {e}"))
+    with_staged_file(path.parent().unwrap_or(Path::new(".")), |stage| {
+        fs::write(stage, json)?;
+        fs::rename(stage, &path)
+    }).map_err(|e| trf!("error saving the metadata: {e}", "erro ao gravar os metadados: {e}"))?;
+    if let Some(previous) = previous {
+        prune_previous_audio(tab_path, &previous, meta);
+    }
+    Ok(())
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -166,8 +234,14 @@ pub fn sidecar_path(tab_path: &Path) -> PathBuf {
 }
 
 pub fn load_metadata(tab_path: &Path) -> Option<TabMetadata> {
-    let text = std::fs::read_to_string(sidecar_path(tab_path)).ok()?;
-    serde_json::from_str(&text).ok()
+    read_sidecar(&sidecar_path(tab_path))
+}
+
+fn read_sidecar(path: &Path) -> Option<TabMetadata> {
+    if !fs::symlink_metadata(path).ok()?.is_file() {
+        return None;
+    }
+    serde_json::from_str(&fs::read_to_string(path).ok()?).ok()
 }
 
 pub fn file_sha256(path: &Path) -> std::io::Result<String> {
@@ -196,17 +270,17 @@ fn tabs(dir: &Path) -> impl Iterator<Item = (PathBuf, TabMetadata)> + '_ {
         .flatten()
         .map(|e| e.path())
         .filter_map(move |path| {
-            let name = path.file_name()?.to_string_lossy().into_owned();
+            let name = path.file_name()?.to_str()?;
             let stem = name.strip_suffix(&format!(".{SIDECAR_EXTENSION}"))?;
-            let meta: TabMetadata =
-                serde_json::from_str(&std::fs::read_to_string(&path).ok()?).ok()?;
-            Some((dir.join(format!("{stem}.gp5")), meta))
+            Some((dir.join(format!("{stem}.gp5")), read_sidecar(&path)?))
         })
 }
 
 /// First tab in `dir` whose sidecar satisfies `matches`.
 fn find_tab(dir: &Path, matches: impl Fn(&TabMetadata) -> bool) -> Option<PathBuf> {
-    tabs(dir).find_map(|(path, meta)| matches(&meta).then_some(path))
+    // A moved/deleted GP5 can leave a valid sidecar behind. It is not a
+    // playable result: clients must not skip the job or offer a dead link.
+    tabs(dir).find_map(|(path, meta)| (matches(&meta) && path.is_file()).then_some(path))
 }
 
 /// Tabs in `dir` made from YouTube videos, by video ID (one folder scan,
@@ -279,28 +353,45 @@ pub fn save_with_audio(dir: &Path, score: &Score, meta: &mut TabMetadata, audio:
     std::fs::create_dir_all(dir)
         .map_err(|e| trf!("couldn't create {}: {e}", "não foi possível criar {}: {e}", dir.display()))?;
     let bytes = score_to_gp5(score)?;
-    let path = match find_by_audio_hash(dir, &meta.source.sha256)
-        .filter(|_| !meta.source.sha256.is_empty())
-    {
-        Some(existing) => existing,
-        None => {
-            let stem = display_stem(meta);
-            let mut candidate = dir.join(format!("{stem}.gp5"));
-            let mut n = 2;
-            while candidate.exists() || sidecar_path(&candidate).exists() {
-                candidate = dir.join(format!("{stem} ({n}).gp5"));
-                n += 1;
-            }
-            candidate
+    let existing = find_by_audio_hash(dir, &meta.source.sha256)
+        .filter(|_| !meta.source.sha256.is_empty());
+    let path = with_staged_file(dir, |stage| {
+        fs::write(stage, bytes)?;
+        if let Some(existing) = existing {
+            fs::rename(stage, &existing)?;
+            return Ok(existing);
         }
-    };
-    let temp = path.with_extension("gp5.part");
-    std::fs::write(&temp, bytes).map_err(|e| trf!("error saving the tab: {e}", "erro ao gravar a tab: {e}"))?;
-    std::fs::rename(&temp, &path).map_err(|e| trf!("error saving the tab: {e}", "erro ao gravar a tab: {e}"))?;
-    // Replaces the old tab's tracks (or removes them when there are none).
+        let stem = display_stem(meta);
+        let mut n = 1;
+        loop {
+            let name = if n == 1 { format!("{stem}.gp5") } else { format!("{stem} ({n}).gp5") };
+            let candidate = dir.join(name);
+            n += 1;
+            if !stem_in_use(&candidate)? {
+                match publish_new(stage, &candidate) {
+                    Ok(()) => return Ok(candidate),
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+    }).map_err(|e| trf!("error saving the tab: {e}", "erro ao gravar a tab: {e}"))?;
     write_track_audio(&path, meta, audio);
     save_metadata(&path, meta)?;
     Ok(path)
+}
+
+// A tracks directory alone may belong to someone else. Dangling links also
+// reserve a name; errors other than NotFound aren't evidence that it's free.
+fn stem_in_use(path: &Path) -> io::Result<bool> {
+    for ext in ["gp5", SIDECAR_EXTENSION, "tracks", "tracks.part"] {
+        match fs::symlink_metadata(path.with_extension(ext)) {
+            Ok(_) => return Ok(true),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(false)
 }
 
 #[cfg(test)]
@@ -308,6 +399,17 @@ mod tests {
     use super::*;
     use crate::shared::tab::import::load_score_file;
     use crate::shared::tab::model::{MasterBar, ScoreTrack, TabBeat, TabNote, TrackBar};
+
+    struct ScratchDir(tempfile::TempDir);
+
+    fn scratch() -> ScratchDir {
+        ScratchDir(tempfile::tempdir().unwrap())
+    }
+
+    impl std::ops::Deref for ScratchDir {
+        type Target = Path;
+        fn deref(&self) -> &Path { self.0.path() }
+    }
 
     fn score() -> Score {
         let beat = TabBeat {
@@ -353,8 +455,7 @@ mod tests {
 
     #[test]
     fn isolated_tracks_are_saved_next_to_the_tab_and_replaced_with_it() {
-        let dir = std::env::temp_dir().join(format!("gva_repo_tracks_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = scratch();
         let mut m = meta("tracks");
         m.tracks = vec![TrackInfo { name: "Guitarra (IA)".into(), stem: "guitar".into(), ..Default::default() }, TrackInfo::default()];
         let tone: Vec<f32> = (0..3 * 44_100).map(|i| (i as f32 * 0.05).sin() * 0.5).collect();
@@ -376,7 +477,6 @@ mod tests {
         let again = save(&dir, &score(), &meta("tracks")).unwrap();
         assert_eq!(again, path);
         assert!(!track_audio_dir(&path).exists());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn meta(hash: &str) -> TabMetadata {
@@ -394,10 +494,158 @@ mod tests {
         }
     }
 
+    const AUDIO: Option<TrackAudio<'static>> = Some(TrackAudio {
+        samples: &[0.25; 4096],
+        sample_rate: 44_100,
+    });
+
+    fn named_audio(name: &str) -> TrackInfo {
+        TrackInfo { audio: Some(name.to_string()), ..Default::default() }
+    }
+
+    #[test]
+    fn new_tabs_skip_foreign_track_and_staging_entries() {
+        let dir = scratch();
+        let keep = [
+            "AC_DC - Song.tracks/track1.flac",
+            "AC_DC - Song (2).tracks.part/subdir/notes",
+            "AC_DC - Song (3).tracks",
+            "AC_DC - Song (4).tracks.part",
+            "AC_DC - Song (5).gp5.part",
+            "AC_DC - Song (5).gvtab.json.part",
+        ];
+        for name in keep {
+            let path = dir.join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, b"keep").unwrap();
+        }
+        let mut m = meta("new");
+        m.tracks.push(TrackInfo::default());
+        let tab = save_with_audio(&dir, &score(), &mut m, &[AUDIO]).unwrap();
+        assert_eq!(tab, dir.join("AC_DC - Song (5).gp5"));
+        assert!(track_audio_path(&tab, &load_metadata(&tab).unwrap().tracks[0]).is_some());
+        for name in keep {
+            assert_eq!(fs::read(dir.join(name)).unwrap(), b"keep");
+        }
+    }
+
+    #[test]
+    fn replacement_prunes_only_previous_sidecar_audio_after_publication() {
+        let dir = scratch();
+        let mut old = meta("same");
+        old.tracks = vec![TrackInfo::default(); 2];
+        let tab = save_with_audio(&dir, &score(), &mut old, &[None, AUDIO]).unwrap();
+        let owned = track_audio_path(&tab, &old.tracks[1]).unwrap();
+        let tracks = track_audio_dir(&tab);
+        let keep = [
+            tracks.join("track1.flac"),
+            tracks.join("notes.txt"),
+            tracks.join("track9.flac/nested"),
+            tab.with_extension("tracks.part").join("nested/notes"),
+            dir.join("outside.flac"),
+        ];
+        for file in &keep {
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, b"foreign").unwrap();
+        }
+        // User-editable sidecars can't authorize deleting paths, non-track
+        // files, or directories, even if the latter have a generated name.
+        old.tracks.extend(["../outside.flac", "notes.txt", "track9.flac"].map(named_audio));
+        save_metadata(&tab, &old).unwrap();
+
+        // The external caller uses these two operations separately. An audio
+        // name in the *incoming* metadata is not evidence of ownership.
+        let mut next = meta("same");
+        next.tracks.push(named_audio("track1.flac"));
+        write_track_audio(&tab, &mut next, &[AUDIO]);
+        let new_file = track_audio_path(&tab, &next.tracks[0]).unwrap();
+        assert_ne!(new_file, keep[0]);
+        assert_ne!(new_file, owned);
+        assert_eq!(track_audio_path(&tab, &load_metadata(&tab).unwrap().tracks[1]), Some(owned.clone()));
+        save_metadata(&tab, &next).unwrap();
+        assert!(!owned.exists());
+        assert_eq!(track_audio_path(&tab, &load_metadata(&tab).unwrap().tracks[0]), Some(new_file.clone()));
+
+        assert_eq!(save(&dir, &score(), &meta("same")).unwrap(), tab);
+        assert!(!new_file.exists());
+        for file in keep {
+            assert_eq!(fs::read(file).unwrap(), b"foreign");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replacement_does_not_follow_linked_track_dirs_or_part_files() {
+        use std::os::unix::fs::symlink;
+
+        let dir = scratch();
+        let repo = dir.join("repo");
+        let mut m = meta("same");
+        m.tracks.push(TrackInfo::default());
+        let tab = save_with_audio(&repo, &score(), &mut m, &[AUDIO]).unwrap();
+        // The repository itself may be a symlink explicitly chosen by its owner.
+        // Its generated children must not redirect writes to other locations.
+        let alias = dir.join("linked-repo");
+        symlink(&repo, &alias).unwrap();
+        let other = save(&alias, &score(), &meta("different")).unwrap();
+        assert!(other.is_file());
+        assert_eq!(load_metadata(&tab), Some(m.clone()));
+
+        let outside = dir.join("outside");
+        fs::create_dir(&outside).unwrap();
+        let precious = outside.join("track1.flac");
+        fs::write(&precious, b"untouched").unwrap();
+        let tracks = track_audio_dir(&tab);
+        fs::rename(&tracks, dir.join("old-tracks")).unwrap();
+        let links = [
+            tracks,
+            tab.with_extension("tracks.part"),
+            tab.with_extension("gp5.part"),
+            tab.with_extension("gvtab.json.part"),
+        ];
+        for (link, target) in links.iter().zip([&outside, &outside, &precious, &precious]) {
+            symlink(target, link).unwrap();
+        }
+        assert!(track_audio_path(&tab, &m.tracks[0]).is_none());
+        assert_eq!(save_with_audio(&repo, &score(), &mut m, &[AUDIO]).unwrap(), tab);
+        assert_eq!(load_metadata(&tab).unwrap().tracks[0].audio, None);
+        assert_eq!(fs::read(&precious).unwrap(), b"untouched");
+        assert_eq!(fs::read_dir(outside).unwrap().count(), 1);
+        for link in links {
+            assert!(fs::symlink_metadata(link).unwrap().is_symlink());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linked_track_files_are_neither_overwritten_nor_pruned() {
+        use std::os::unix::fs::symlink;
+
+        let dir = scratch();
+        let repo = dir.join("repo");
+        let mut m = meta("same");
+        m.tracks.push(TrackInfo::default());
+        let tab = save_with_audio(&repo, &score(), &mut m, &[AUDIO]).unwrap();
+        let owned = track_audio_path(&tab, &m.tracks[0]).unwrap();
+        let foreign = dir.join("foreign");
+        fs::write(&foreign, b"keep").unwrap();
+        fs::remove_file(&owned).unwrap();
+        symlink(&foreign, &owned).unwrap(); // the previous sidecar still lists it
+        let dangling = track_audio_dir(&tab).join("track2.flac");
+        let missing = dir.join("missing");
+        symlink(&missing, &dangling).unwrap();
+
+        assert_eq!(save_with_audio(&repo, &score(), &mut m, &[AUDIO]).unwrap(), tab);
+        assert!(track_audio_path(&tab, &load_metadata(&tab).unwrap().tracks[0]).is_some());
+        assert_eq!(fs::read_link(owned).unwrap(), foreign);
+        assert_eq!(fs::read_link(dangling).unwrap(), missing);
+        assert_eq!(fs::read(foreign).unwrap(), b"keep");
+        assert!(!missing.exists());
+    }
+
     #[test]
     fn saves_loadable_tabs_with_sidecars_and_dedups_by_audio() {
-        let dir = std::env::temp_dir().join(format!("gva_repo_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = scratch();
         let first = save(&dir, &score(), &meta("aaa")).unwrap();
         assert_eq!(first.file_name().unwrap(), "AC_DC - Song.gp5");
         assert_eq!(
@@ -420,13 +668,28 @@ mod tests {
         assert_eq!(by_video.len(), 1);
         assert_eq!(by_video.get("M4uG1MmZVl0"), Some(&third));
         assert!(youtube_tabs(&dir.join("missing")).is_empty());
-        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn orphan_sidecars_do_not_skip_a_transcription_or_mask_its_replacement() {
+        let dir = scratch();
+        let mut info = meta("same audio");
+        info.source.youtube_id = Some("abcdefghijk".into());
+        let old = save(&dir, &score(), &info).unwrap();
+        let sidecar = fs::read(sidecar_path(&old)).unwrap();
+        fs::rename(&old, dir.join("moved-by-user.gp5")).unwrap();
+        assert!(find_by_audio_hash(&dir, "same audio").is_none());
+        assert!(find_by_youtube_id(&dir, "abcdefghijk").is_none());
+        let new = save(&dir, &score(), &info).unwrap();
+        assert_ne!(new, old);
+        assert_eq!(fs::read(sidecar_path(&old)).unwrap(), sidecar);
+        assert_eq!(find_by_audio_hash(&dir, "same audio").as_ref(), Some(&new));
+        assert_eq!(find_by_youtube_id(&dir, "abcdefghijk"), Some(new));
     }
 
     #[test]
     fn lists_tabs_newest_first() {
-        let dir = std::env::temp_dir().join(format!("gva_repo_list_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = scratch();
         let mut old = meta("old");
         old.title = "Old".into();
         old.created_unix = 100;
@@ -441,7 +704,6 @@ mod tests {
         std::fs::remove_file(&new_path).unwrap();
         assert_eq!(list_tabs(&dir).len(), 1);
         assert!(list_tabs(&dir.join("missing")).is_empty());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -457,12 +719,12 @@ mod tests {
 
     #[test]
     fn hashes_files() {
-        let path = std::env::temp_dir().join(format!("gva_hash_{}", std::process::id()));
+        let dir = scratch();
+        let path = dir.join("input");
         std::fs::write(&path, b"abc").unwrap();
         assert_eq!(
             file_sha256(&path).unwrap(),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
-        let _ = std::fs::remove_file(path);
     }
 }

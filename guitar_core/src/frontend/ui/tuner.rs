@@ -24,8 +24,8 @@ const TUNED_AFTER: Duration = Duration::from_millis(600);
 const FRETS: usize = 15;
 
 /// Detects the pitch of the latest guitar samples. The 48 kHz buffer is
-/// halved to 24 kHz first: plenty for notes below 1 kHz, and it halves the
-/// YIN cost while doubling the lowest note the window can see.
+/// halved to 24 kHz first: the same duration of input, fewer samples per period
+/// and enough range for a five-string bass through high guitar notes.
 pub fn detect(buffer: &VecDeque<f64>) -> Option<f64> {
     let decimated: VecDeque<f64> = buffer
         .iter()
@@ -504,6 +504,22 @@ mod tests {
             (0..4096).map(|i| 0.5 * (2.0 * PI * 110.0 * i as f64 / 48_000.0).sin()).collect();
         let f = detect(&buffer).expect("pitch");
         assert!((f - 110.0).abs() < 0.5, "{f}");
+    }
+
+    #[test]
+    fn hears_low_bass_b_and_drop_d_at_the_selected_reference_pitch() {
+        for a4 in [400.0, 440.0, 480.0] {
+            for midi in [23.0, 26.0] {
+                let expected = midi_to_freq(midi, a4);
+                let buffer = (0..4096).map(|i| {
+                    let phase = std::f64::consts::TAU * expected * i as f64 / 48_000.0;
+                    0.35 * phase.sin() + 0.18 * (2.0 * phase).sin()
+                }).collect();
+                let hz = detect(&buffer).expect("bass string");
+                let cents = 100.0 * (freq_to_midi(hz, a4) - midi);
+                assert!(cents.abs() < IN_TUNE_CENTS, "{expected} Hz read {hz} ({cents} cents)");
+            }
+        }
     }
 
     #[test]

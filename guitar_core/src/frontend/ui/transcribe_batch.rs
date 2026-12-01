@@ -9,8 +9,8 @@
 //! isn't transcribed again; its tab is linked to the song.
 //!
 //! One worker thread runs the whole list, so it keeps going whatever page is
-//! open; [`BatchJob::poll`] collects the results and links each new tab to
-//! its Spotify track (`AppSettings::spotify_tab_links`).
+//! open; [`BatchJob::poll`] collects the results and links each tab to its
+//! Spotify track without replacing a valid link (`AppSettings::spotify_tab_links`).
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -18,8 +18,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use crossbeam::channel::{Receiver, Sender, unbounded};
-use eframe::egui::{self, Color32, RichText, Ui};
+use crossbeam::channel::{Receiver, Sender, TryRecvError, unbounded};
+use eframe::egui::{self, RichText, Ui};
 
 use crate::frontend::ui::transcribe::DURATION_WARNING_SECS;
 use crate::shared::i18n::tr;
@@ -103,14 +103,15 @@ fn transcribe_one(
     cancel: &AtomicBool,
 ) -> Outcome {
     let skipped = || Outcome::Skipped(tr("skipped by you", "pulada por você").into());
-    let query = format!("{} {}", item.artist, item.title).trim().to_string();
-    let videos = match youtube::search_page(ytdlp, &query, 0, SEARCH_RESULTS) {
-        Ok(videos) => videos,
-        Err(e) => return Outcome::Failed(e),
-    };
     if cancel.load(Ordering::Relaxed) {
         return skipped();
     }
+    let query = format!("{} {}", item.artist, item.title).trim().to_string();
+    let videos = match youtube::search_page(ytdlp, &query, 0, SEARCH_RESULTS) {
+        _ if cancel.load(Ordering::Relaxed) => return skipped(),
+        Ok(videos) => videos,
+        Err(e) => return Outcome::Failed(e),
+    };
     let video = match pick_video(videos, item) {
         Ok(video) => video,
         Err(outcome) => return outcome,
@@ -134,29 +135,56 @@ fn transcribe_one(
     }
 }
 
+/// The worker can be a song ahead of the UI. Never reuse or reset a song's flag.
+struct BatchCancel {
+    stopped: AtomicBool,
+    by_item: Vec<AtomicBool>,
+}
+
+impl BatchCancel {
+    fn begin(&self, index: usize) -> Option<&AtomicBool> {
+        (!self.stopped.load(Ordering::Relaxed)).then(|| &self.by_item[index])
+    }
+
+    fn skip(&self, displayed: usize) {
+        self.by_item[displayed].store(true, Ordering::Relaxed);
+    }
+
+    fn stop(&self) {
+        self.stopped.store(true, Ordering::Relaxed);
+        // Also reach any item that already passed the stop check in `begin`.
+        for flag in &self.by_item {
+            flag.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
 fn work(
     ytdlp: PathBuf,
     template: Request,
     items: Vec<BatchItem>,
     tx: Sender<Msg>,
-    stop: Arc<AtomicBool>,
-    skip: Arc<AtomicBool>,
+    cancel: Arc<BatchCancel>,
 ) {
     let mut existing = youtube_tabs(&template.output_dir);
     for (index, item) in items.iter().enumerate() {
-        if stop.load(Ordering::Relaxed) {
-            break;
-        }
-        skip.store(false, Ordering::Relaxed);
+        let Some(flag) = cancel.begin(index) else { break };
         let _ = tx.send(Msg::Started(index));
         let progress_tx = tx.clone();
         let mut report = |p| {
             let _ = progress_tx.send(Msg::Progress(p));
         };
-        let outcome = transcribe_one(&ytdlp, &template, item, &mut existing, &mut report, &skip);
+        let outcome = transcribe_one(&ytdlp, &template, item, &mut existing, &mut report, flag);
         let _ = tx.send(Msg::Finished(index, outcome));
     }
     let _ = tx.send(Msg::Done);
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BatchState {
+    Running,
+    Done,
+    Interrupted,
 }
 
 /// A list being transcribed, or its summary once it's over.
@@ -164,38 +192,41 @@ pub struct BatchJob {
     items: Vec<BatchItem>,
     outcomes: Vec<Option<Outcome>>,
     rx: Receiver<Msg>,
-    /// Ends the batch after (cancelling) the current song.
-    stop: Arc<AtomicBool>,
-    /// Cancels the current song only.
-    skip: Arc<AtomicBool>,
+    cancel: Arc<BatchCancel>,
     current: Option<usize>,
     progress: Option<Progress>,
-    running: bool,
+    state: BatchState,
 }
 
 impl BatchJob {
     /// Starts the worker. `template` holds the options; its title, artist
     /// and Spotify ID are replaced by each item's.
     pub fn start(ytdlp: PathBuf, template: Request, items: Vec<BatchItem>) -> Self {
+        let (job, tx) = Self::pending(items.clone());
+        let cancel = job.cancel.clone();
+        std::thread::spawn(move || work(ytdlp, template, items, tx, cancel));
+        job
+    }
+
+    fn pending(items: Vec<BatchItem>) -> (Self, Sender<Msg>) {
         let (tx, rx) = unbounded();
-        let stop = Arc::new(AtomicBool::new(false));
-        let skip = Arc::new(AtomicBool::new(false));
-        let (worker_items, worker_stop, worker_skip) = (items.clone(), stop.clone(), skip.clone());
-        std::thread::spawn(move || work(ytdlp, template, worker_items, tx, worker_stop, worker_skip));
-        Self {
+        let job = Self {
             outcomes: vec![None; items.len()],
+            cancel: Arc::new(BatchCancel {
+                stopped: AtomicBool::new(false),
+                by_item: (0..items.len()).map(|_| AtomicBool::new(false)).collect(),
+            }),
             items,
             rx,
-            stop,
-            skip,
             current: None,
             progress: None,
-            running: true,
-        }
+            state: BatchState::Running,
+        };
+        (job, tx)
     }
 
     pub fn is_running(&self) -> bool {
-        self.running
+        self.state == BatchState::Running
     }
 
     /// Collects the worker's messages and links each tab to its Spotify
@@ -206,21 +237,27 @@ impl BatchJob {
         }
     }
 
-    /// [`Self::poll`] without saving; true when links were added.
+    /// [`Self::poll`] without saving; true when links changed.
     fn collect(&mut self, settings: &mut AppSettings) -> bool {
+        if !self.is_running() {
+            return false;
+        }
         let mut linked = false;
-        for msg in self.rx.try_iter() {
-            match msg {
-                Msg::Started(index) => {
+        self.state = loop {
+            match self.rx.try_recv() {
+                Ok(Msg::Started(index)) => {
                     self.current = Some(index);
                     self.progress = None;
                 }
-                Msg::Progress(p) => self.progress = Some(p),
-                Msg::Finished(index, outcome) => {
+                Ok(Msg::Progress(p)) => self.progress = Some(p),
+                Ok(Msg::Finished(index, outcome)) => {
+                    // A manual link may have been made since this song was queued.
                     if let (Some(tab), Some(id)) = (
                         outcome.tab(),
                         self.items.get(index).and_then(|i| i.spotify_track_id.as_ref()),
-                    ) {
+                    ) && settings.spotify_tab_links.get(id)
+                        .is_none_or(|old| old.as_path() != tab && !old.is_file())
+                    {
                         settings.spotify_tab_links.insert(id.clone(), tab.to_path_buf());
                         linked = true;
                     }
@@ -228,13 +265,15 @@ impl BatchJob {
                         *slot = Some(outcome);
                     }
                     self.current = None;
+                    self.progress = None;
                 }
-                Msg::Done => {
-                    self.running = false;
-                    self.current = None;
-                }
+                Ok(Msg::Done) => break BatchState::Done,
+                Err(TryRecvError::Empty) => return linked,
+                Err(TryRecvError::Disconnected) => break BatchState::Interrupted,
             }
-        }
+        };
+        self.current = None;
+        self.progress = None;
         linked
     }
 
@@ -259,13 +298,15 @@ impl BatchJob {
         let mut close = false;
         let total = self.items.len();
         ui.group(|ui| {
-            if self.running {
+            if self.is_running() {
                 ui.ctx().request_repaint_after(Duration::from_millis(250));
                 let done = self.outcomes.iter().flatten().count();
+                let stopping = self.cancel.stopped.load(Ordering::Relaxed);
                 ui.horizontal_wrapped(|ui| {
                     ui.spinner();
                     let song = self.current.and_then(|i| self.items.get(i));
                     let text = match song {
+                        _ if stopping => tr("Stopping...", "Parando...").to_string(),
                         Some(item) => {
                             let stage = self
                                 .progress
@@ -278,26 +319,26 @@ impl BatchJob {
                                 item.title
                             )
                         }
-                        None if self.stop.load(Ordering::Relaxed) => tr("Stopping...", "Parando...").to_string(),
                         None => tr("Transcribing all...", "Transcrevendo todas...").to_string(),
                     };
                     ui.label(RichText::new(text).strong());
-                    if self.current.is_some()
-                        && ui
-                            .button(tr("Skip this one", "Pular esta"))
-                            .on_hover_text(tr("Cancels this song and goes on with the next", "Cancela esta música e segue para a próxima"))
-                            .clicked()
-                    {
-                        self.skip.store(true, Ordering::Relaxed);
-                    }
-                    if !self.stop.load(Ordering::Relaxed)
-                        && ui
-                            .button(tr("Cancel all", "Cancelar todas"))
+                    if !stopping {
+                        // A press on one song must not become a click on the next frame's song.
+                        ui.push_id(("skip", self.current), |ui| {
+                            if let Some(index) = self.current
+                                && ui.button(tr("Skip this one", "Pular esta"))
+                                    .on_hover_text(tr("Cancels this song and goes on with the next", "Cancela esta música e segue para a próxima"))
+                                    .clicked()
+                            {
+                                self.cancel.skip(index);
+                            }
+                        });
+                        if ui.button(tr("Cancel all", "Cancelar todas"))
                             .on_hover_text(tr("The tabs already made are kept", "As tabs já feitas ficam"))
                             .clicked()
-                    {
-                        self.stop.store(true, Ordering::Relaxed);
-                        self.skip.store(true, Ordering::Relaxed);
+                        {
+                            self.cancel.stop();
+                        }
                     }
                 });
                 let current = self.progress.map(|p| p.overall).unwrap_or(0.0);
@@ -306,8 +347,22 @@ impl BatchJob {
                 ui.label(RichText::new(self.tally()).small().weak());
             } else {
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new(tr("Transcribe all: done", "Transcrever todas: terminado")).strong());
+                    let title = if self.state == BatchState::Interrupted {
+                        tr(
+                            "Transcribe all: interrupted unexpectedly. Completed tabs were kept.",
+                            "Transcrever todas: interrupção inesperada. As tabs concluídas foram mantidas.",
+                        )
+                    } else if self.cancel.stopped.load(Ordering::Relaxed) {
+                        tr("Transcribe all: cancelled", "Transcrever todas: cancelado")
+                    } else {
+                        tr("Transcribe all: done", "Transcrever todas: terminado")
+                    };
+                    ui.label(RichText::new(title).strong());
                     ui.label(self.tally());
+                    let unfinished = self.outcomes.iter().filter(|o| o.is_none()).count();
+                    if unfinished > 0 {
+                        ui.label(trf!("{unfinished} without a result", "{unfinished} sem resultado"));
+                    }
                     if ui.button(tr("Close", "Fechar")).clicked() {
                         close = true;
                     }
@@ -329,12 +384,12 @@ impl BatchJob {
                     problems.len()
                 ))
                 .id_salt("batch_problems")
-                .default_open(!self.running)
+                .default_open(!self.is_running())
                 .show(ui, |ui| {
                     egui::ScrollArea::vertical().max_height(160.0).show(ui, |ui| {
                         for (item, outcome) in problems {
                             let (reason, color) = match outcome {
-                                Outcome::Failed(e) => (e.as_str(), Color32::LIGHT_RED),
+                                Outcome::Failed(e) => (e.as_str(), ui.visuals().error_fg_color),
                                 Outcome::Skipped(why) => (why.as_str(), ui.visuals().weak_text_color()),
                                 _ => continue,
                             };
@@ -400,18 +455,67 @@ mod tests {
     }
 
     #[test]
+    fn late_skip_only_cancels_the_displayed_song() {
+        let (mut job, tx) = BatchJob::pending(vec![item(None); 2]);
+        let worker = job.cancel.clone();
+        let first = worker.begin(0).unwrap();
+        tx.send(Msg::Started(0)).unwrap();
+        let mut settings = AppSettings::default();
+        job.collect(&mut settings);
+
+        // The worker has moved on, but the UI hasn't collected either message yet.
+        tx.send(Msg::Finished(0, Outcome::Existing("first.gp".into()))).unwrap();
+        let next = worker.begin(1).unwrap();
+        tx.send(Msg::Started(1)).unwrap();
+        job.cancel.skip(job.current.unwrap());
+        assert!(first.load(Ordering::Relaxed));
+        assert!(!next.load(Ordering::Relaxed));
+        job.collect(&mut settings);
+        assert_eq!(job.current, Some(1));
+        assert_eq!(job.outcomes[0], Some(Outcome::Existing("first.gp".into())));
+    }
+
+    #[test]
+    fn cancel_all_between_songs_reaches_the_next_song_and_prevents_later_starts() {
+        let (mut job, tx) = BatchJob::pending(vec![item(None); 3]);
+        tx.send(Msg::Finished(0, Outcome::Existing("first.gp".into()))).unwrap();
+        job.collect(&mut AppSettings::default());
+        assert_eq!(job.current, None);
+
+        // The next song passed its stop check but has not announced Started yet.
+        let next = job.cancel.begin(1).unwrap();
+        job.cancel.stop();
+        assert!(next.load(Ordering::Relaxed));
+        assert!(job.cancel.begin(2).is_none());
+    }
+
+    #[test]
+    fn disconnected_worker_keeps_finished_results_and_clears_progress() {
+        let (mut job, tx) = BatchJob::pending(vec![item(None); 3]);
+        let mut settings = AppSettings::default();
+        assert!(!job.collect(&mut settings));
+        assert!(job.is_running(), "an empty, connected channel is not an interruption");
+
+        let tab = PathBuf::from("finished.gp");
+        tx.send(Msg::Finished(0, Outcome::Transcribed(tab.clone()))).unwrap();
+        tx.send(Msg::Started(1)).unwrap();
+        tx.send(Msg::Progress(Progress { stage: transcribe::Stage::Guitar, overall: 0.5 })).unwrap();
+        drop(tx); // No Done; the messages above must still be collected.
+        assert!(job.collect(&mut settings));
+        assert_eq!(job.state, BatchState::Interrupted);
+        assert!(!job.is_running());
+        assert_eq!((job.current, job.progress), (None, None));
+        assert_eq!(settings.spotify_tab_links.get("t"), Some(&tab));
+        assert_eq!(job.outcomes, [Some(Outcome::Transcribed(tab)), None, None]);
+        assert!(!job.collect(&mut settings));
+    }
+
+    #[test]
     fn finished_tabs_are_linked_to_their_spotify_tracks() {
-        let (tx, rx) = unbounded();
-        let mut job = BatchJob {
-            items: vec![item(None), BatchItem { spotify_track_id: Some("u".into()), ..item(None) }],
-            outcomes: vec![None, None],
-            rx,
-            stop: Arc::new(AtomicBool::new(false)),
-            skip: Arc::new(AtomicBool::new(false)),
-            current: None,
-            progress: None,
-            running: true,
-        };
+        let (mut job, tx) = BatchJob::pending(vec![
+            item(None),
+            BatchItem { spotify_track_id: Some("u".into()), ..item(None) },
+        ]);
         tx.send(Msg::Started(0)).unwrap();
         tx.send(Msg::Finished(0, Outcome::Transcribed(PathBuf::from("/repo/a.gp")))).unwrap();
         tx.send(Msg::Finished(1, Outcome::Skipped("x".into()))).unwrap();
@@ -422,5 +526,36 @@ mod tests {
         assert_eq!(settings.spotify_tab_links.get("t"), Some(&PathBuf::from("/repo/a.gp")));
         assert!(!settings.spotify_tab_links.contains_key("u"));
         assert!(job.tally().contains('1'));
+        drop(tx);
+        assert!(!job.collect(&mut settings));
+        assert_eq!(job.state, BatchState::Done, "disconnect after Done is normal");
+    }
+
+    #[test]
+    fn a_manual_link_made_before_collection_wins() {
+        // Only file existence matters; no tab, media or settings files are needed.
+        let manual = std::env::current_exe().unwrap();
+        let auto = PathBuf::from("batch.gp");
+        for outcome in [Outcome::Transcribed(auto.clone()), Outcome::Existing(auto)] {
+            let (mut job, tx) = BatchJob::pending(vec![item(None)]);
+            tx.send(Msg::Finished(0, outcome.clone())).unwrap();
+            let mut settings = AppSettings::default();
+            settings.spotify_tab_links.insert("t".into(), manual.clone());
+            assert!(!job.collect(&mut settings));
+            assert_eq!(settings.spotify_tab_links.get("t"), Some(&manual));
+            assert_eq!(job.outcomes, [Some(outcome)]);
+        }
+    }
+
+    #[test]
+    fn an_automatic_link_can_repair_a_stale_link() {
+        let (mut job, tx) = BatchJob::pending(vec![item(None)]);
+        let mut settings = AppSettings::default();
+        let missing = std::env::current_exe().unwrap().join("missing.gp");
+        settings.spotify_tab_links.insert("t".into(), missing);
+        let tab = PathBuf::from("found.gp");
+        tx.send(Msg::Finished(0, Outcome::Existing(tab.clone()))).unwrap();
+        assert!(job.collect(&mut settings));
+        assert_eq!(settings.spotify_tab_links.get("t"), Some(&tab));
     }
 }

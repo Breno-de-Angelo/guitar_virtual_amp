@@ -67,8 +67,9 @@ use std::sync::Arc;
 use std::time::Instant;
 use crate::backend::controls::{AudioControls, RecordSource};
 use crate::backend::pedals::pedal::{MultiChannelPedalChain, PedalChain};
-use crate::backend::recorder::record_channel;
+use crate::backend::recorder::{RecordTap, record_channel};
 use crate::backend::song_player::SongPlayer;
+use crate::backend::stream_fault::{FaultSink, MonitoredStream};
 use crate::shared::pedals::PedalInstance;
 use crate::shared::config::GLOBAL_CONFIG;
 
@@ -361,6 +362,7 @@ fn build_typed_input_stream<T>(
     config: cpal::StreamConfig,
     channels: u16,
     input_tx: Sender<i16>,
+    faults: FaultSink,
 ) -> Result<cpal::Stream, cpal::Error>
 where
     T: cpal::SizedSample + Send + 'static,
@@ -378,7 +380,7 @@ where
                 }
             }
         },
-        |err| eprintln!("Erro no input stream: {}", err),
+        move |err| faults.report(err),
         None,
     )
 }
@@ -392,21 +394,22 @@ fn build_converted_input_stream(
     format: cpal::SampleFormat,
     channels: u16,
     input_tx: Sender<i16>,
+    faults: FaultSink,
 ) -> Result<cpal::Stream, Box<dyn std::error::Error>> {
     use cpal::SampleFormat as F;
     let stream = match format {
-        F::I8 => build_typed_input_stream::<i8>(device, config, channels, input_tx)?,
-        F::I16 => build_typed_input_stream::<i16>(device, config, channels, input_tx)?,
-        F::I24 => build_typed_input_stream::<cpal::I24>(device, config, channels, input_tx)?,
-        F::I32 => build_typed_input_stream::<i32>(device, config, channels, input_tx)?,
-        F::I64 => build_typed_input_stream::<i64>(device, config, channels, input_tx)?,
-        F::U8 => build_typed_input_stream::<u8>(device, config, channels, input_tx)?,
-        F::U16 => build_typed_input_stream::<u16>(device, config, channels, input_tx)?,
-        F::U24 => build_typed_input_stream::<cpal::U24>(device, config, channels, input_tx)?,
-        F::U32 => build_typed_input_stream::<u32>(device, config, channels, input_tx)?,
-        F::U64 => build_typed_input_stream::<u64>(device, config, channels, input_tx)?,
-        F::F32 => build_typed_input_stream::<f32>(device, config, channels, input_tx)?,
-        F::F64 => build_typed_input_stream::<f64>(device, config, channels, input_tx)?,
+        F::I8 => build_typed_input_stream::<i8>(device, config, channels, input_tx, faults)?,
+        F::I16 => build_typed_input_stream::<i16>(device, config, channels, input_tx, faults)?,
+        F::I24 => build_typed_input_stream::<cpal::I24>(device, config, channels, input_tx, faults)?,
+        F::I32 => build_typed_input_stream::<i32>(device, config, channels, input_tx, faults)?,
+        F::I64 => build_typed_input_stream::<i64>(device, config, channels, input_tx, faults)?,
+        F::U8 => build_typed_input_stream::<u8>(device, config, channels, input_tx, faults)?,
+        F::U16 => build_typed_input_stream::<u16>(device, config, channels, input_tx, faults)?,
+        F::U24 => build_typed_input_stream::<cpal::U24>(device, config, channels, input_tx, faults)?,
+        F::U32 => build_typed_input_stream::<u32>(device, config, channels, input_tx, faults)?,
+        F::U64 => build_typed_input_stream::<u64>(device, config, channels, input_tx, faults)?,
+        F::F32 => build_typed_input_stream::<f32>(device, config, channels, input_tx, faults)?,
+        F::F64 => build_typed_input_stream::<f64>(device, config, channels, input_tx, faults)?,
         other => {
             return Err(crate::trf!("Unsupported input sample format: {other:?}", "Formato de amostra de entrada não suportado: {other:?}").into());
         }
@@ -451,6 +454,8 @@ pub struct AudioSetup {
     /// `None` when the app runs without audio (see [`AudioSetup::without_audio`]).
     pub input_stream: Option<cpal::Stream>,
     pub output_stream: Option<cpal::Stream>,
+    pub(crate) input_faults: Option<Receiver<cpal::Error>>,
+    pub(crate) output_faults: Option<Receiver<cpal::Error>>,
     pub input_tx: Sender<i16>,
     pub pedal_tx: Sender<Vec<PedalInstance>>,
     // Kept around so the output stream can be rebuilt on a different device later
@@ -492,6 +497,8 @@ impl AudioSetup {
         Self {
             input_stream: None,
             output_stream: None,
+            input_faults: None,
+            output_faults: None,
             input_tx,
             pedal_tx,
             input_rx,
@@ -506,6 +513,17 @@ impl AudioSetup {
             record_tx,
             record_rx,
         }
+    }
+
+    /// Offline renderers drive both streams themselves and can supply driver
+    /// event receivers. A physical stream always gets its own callback mailbox.
+    pub fn without_audio_with_faults(
+        audio_tx: Sender<i16>, input: Receiver<cpal::Error>, output: Receiver<cpal::Error>,
+    ) -> Self {
+        let mut setup = Self::without_audio(audio_tx);
+        setup.input_faults = Some(input);
+        setup.output_faults = Some(output);
+        setup
     }
 
     /// What `switch_output_device` needs to rebuild the output stream.
@@ -577,53 +595,8 @@ pub fn start_audio_processing_with_devices(
     // Canal para transferir áudio da captura (input) para a reprodução (output)
     let (input_tx, input_rx) = bounded::<i16>(4096);
 
-    // Construção inicial do Stream de Captura (Input)
-    let input_sample_format = input_config.sample_format();
-    let (input_stream_config, input_effective_frames) =
-        resolve_stream_config(&input_config, buffer_frames);
-    let input_channels = input_stream_config.channels;
-    let input_tx_clone = input_tx.clone();
-
-    let input_stream = match input_sample_format {
-        cpal::SampleFormat::I16 => input_device.build_input_stream(
-            input_stream_config,
-            move |data: &[i16], _| {
-                for frame in data.chunks(input_channels as usize) {
-                    if let Some(&sample) = frame.first() {
-                        // Non-blocking: the capture callback must never park waiting for the
-                        // output side to drain (see module docs). Drop the sample instead.
-                        let _ = input_tx_clone.try_send(sample);
-                    }
-                }
-            },
-            |err| eprintln!("Erro no input stream (I16): {}", err),
-            None
-        )?,
-        cpal::SampleFormat::F32 => input_device.build_input_stream(
-            input_stream_config,
-            move |data: &[f32], _| {
-                for frame in data.chunks(input_channels as usize) {
-                    if let Some(&sample) = frame.first() {
-                        let sample_i16 = (sample.clamp(-1.0, 1.0) * i16::MAX as f32) as i16;
-                        // Non-blocking: see module docs — dropping is preferable to blocking
-                        // the realtime capture callback.
-                        let _ = input_tx_clone.try_send(sample_i16);
-                    }
-                }
-            },
-            |err| eprintln!("Erro no input stream (F32): {}", err),
-            None
-        )?,
-        other => build_converted_input_stream(
-            &input_device,
-            input_stream_config,
-            other,
-            input_channels,
-            input_tx_clone,
-        )?,
-    };
-
-    input_stream.play()?;
+    let (stream, input_effective_frames) = build_mono_input(&input_device, input_config, buffer_frames, input_tx.clone())?;
+    let MonitoredStream { stream: input_stream, faults: input_faults } = stream;
 
     // Canal para passar atualizações de pedais para a thread de reprodução
     let (pedal_tx, pedal_rx) = bounded::<Vec<PedalInstance>>(8);
@@ -646,9 +619,9 @@ pub fn start_audio_processing_with_devices(
         controls: controls.clone(),
         record_tx: record_tx.clone(),
     };
-    let (output_stream, output_effective_frames) =
+    let (stream, output_effective_frames) =
         build_output_stream(&output_device, output_config, buffer_frames, shared, Vec::new())?;
-
+    let MonitoredStream { stream: output_stream, faults: output_faults } = stream;
     output_stream.play()?;
 
     // Nominal round-trip latency: input-side + output-side buffer, each converted
@@ -662,6 +635,8 @@ pub fn start_audio_processing_with_devices(
     Ok(AudioSetup {
         input_stream: Some(input_stream),
         output_stream: Some(output_stream),
+        input_faults: Some(input_faults),
+        output_faults: Some(output_faults),
         input_tx,
         pedal_tx,
         input_rx,
@@ -688,7 +663,8 @@ fn build_output_stream(
     buffer_frames: u32,
     shared: OutputShared,
     initial_pedals: Vec<PedalInstance>,
-) -> Result<(cpal::Stream, Option<u32>), Box<dyn std::error::Error>> {
+) -> Result<(MonitoredStream, Option<u32>), Box<dyn std::error::Error>> {
+    let (faults, rx) = FaultSink::channel();
     let sample_format = config.sample_format();
     let (stream_config, effective_frames) = resolve_stream_config(&config, buffer_frames);
     let channels = stream_config.channels;
@@ -723,13 +699,14 @@ fn build_output_stream(
                 let frames = data.len() / channels_usize;
                 let song = render_song_block(&song_player, &mut song_buffer, frames);
                 let volume = controls.effective_volume();
-                let record = controls.record_source();
+                let mut tap = RecordTap::begin(&controls, &record_tx);
+                let record = tap.as_ref().map(|tap| tap.source);
                 let mut peak = 0.0f32;
                 renderer.render(frames, &pedal_rx, &input_rx, &audio_tx, |i, guitar, click| {
                     let (out, recorded) = mix_frame(guitar, click, song[i], volume, record);
                     peak = peak.max(out.abs());
-                    if record.is_some() {
-                        let _ = record_tx.try_send(recorded);
+                    if let Some(tap) = &mut tap {
+                        tap.send(recorded);
                     }
                     let start = i * channels_usize;
                     data[start..start + channels_usize].fill($to_sample(out));
@@ -744,19 +721,22 @@ fn build_output_stream(
         cpal::SampleFormat::I16 => device.build_output_stream(
             stream_config,
             callback!(i16, |v: f32| (v * i16::MAX as f32) as i16),
-            |err| eprintln!("Erro no output stream (I16): {}", err),
+            move |err| faults.report(err),
             None,
         )?,
         cpal::SampleFormat::F32 => device.build_output_stream(
             stream_config,
             callback!(f32, |v: f32| v),
-            |err| eprintln!("Erro no output stream (F32): {}", err),
+            move |err| faults.report(err),
             None,
         )?,
-        _ => return Err(crate::shared::i18n::tr("Output sample format not supported by CPAL", "Formato de amostra de saída não suportado pelo CPAL").into()),
+        other => return Err(crate::trf!(
+            "Unsupported output format {other:?}: playback requires I16 or F32.",
+            "Formato de saída não suportado: {other:?}. A reprodução requer I16 ou F32."
+        ).into()),
     };
 
-    Ok((stream, effective_frames))
+    Ok((MonitoredStream { stream, faults: rx }, effective_frames))
 }
 
 /// The output stream's processing without a device, run on demand: for
@@ -789,7 +769,8 @@ impl OfflineOutput {
         let OutputShared { input_rx, audio_tx, pedal_rx, song_player, controls, record_tx, .. } = &self.shared;
         let song = render_song_block(song_player, &mut self.song_buffer, frames);
         let volume = controls.effective_volume();
-        let record = controls.record_source();
+        let mut tap = RecordTap::begin(controls, record_tx);
+        let record = tap.as_ref().map(|tap| tap.source);
         self.out.clear();
         self.out.resize(frames, 0.0);
         let out = &mut self.out;
@@ -797,8 +778,8 @@ impl OfflineOutput {
         self.renderer.render(frames, pedal_rx, input_rx, audio_tx, |i, guitar, click| {
             let (sample, recorded) = mix_frame(guitar, click, song[i], volume, record);
             peak = peak.max(sample.abs());
-            if record.is_some() {
-                let _ = record_tx.try_send(recorded);
+            if let Some(tap) = &mut tap {
+                tap.send(recorded);
             }
             out[i] = sample;
         });
@@ -839,6 +820,15 @@ pub fn switch_output_device(
     shared: OutputShared,
     initial_pedals: Vec<PedalInstance>,
 ) -> Result<cpal::Stream, String> {
+    switch_output_monitored(device_name, buffer_frames, shared, initial_pedals).map(|s| s.stream)
+}
+
+pub(crate) fn switch_output_monitored(
+    device_name: &str,
+    buffer_frames: u32,
+    shared: OutputShared,
+    initial_pedals: Vec<PedalInstance>,
+) -> Result<MonitoredStream, String> {
     let host = cpal::default_host();
     let devices = host.output_devices().map_err(|e| e.to_string())?;
     let device = devices
@@ -853,7 +843,7 @@ pub fn switch_output_device(
     let (stream, _effective_frames) =
         build_output_stream(&device, config, buffer_frames, shared, initial_pedals).map_err(|e| e.to_string())?;
 
-    stream.play().map_err(|e| e.to_string())?;
+    stream.stream.play().map_err(|e| e.to_string())?;
     Ok(stream)
 }
 
@@ -868,6 +858,14 @@ pub fn switch_input_device(
     buffer_frames: u32,
     input_tx: Sender<i16>,
 ) -> Result<cpal::Stream, String> {
+    switch_input_monitored(device_name, buffer_frames, input_tx).map(|s| s.stream)
+}
+
+pub(crate) fn switch_input_monitored(
+    device_name: &str,
+    buffer_frames: u32,
+    input_tx: Sender<i16>,
+) -> Result<MonitoredStream, String> {
     let host = cpal::default_host();
     let devices = host.input_devices().map_err(|e| e.to_string())?;
     let device = devices
@@ -878,8 +876,18 @@ pub fn switch_input_device(
 
     let target_sample_rate = GLOBAL_CONFIG.sample_rate as u32;
     let config = find_best_config(&device, target_sample_rate, true).map_err(|e| e.to_string())?;
+    build_mono_input(&device, config, buffer_frames, input_tx).map(|(s, _)| s)
+}
+
+fn build_mono_input(
+    device: &cpal::Device,
+    config: cpal::SupportedStreamConfig,
+    buffer_frames: u32,
+    input_tx: Sender<i16>,
+) -> Result<(MonitoredStream, Option<u32>), String> {
+    let (faults, rx) = FaultSink::channel();
     let sample_format = config.sample_format();
-    let (stream_config, _effective_frames) = resolve_stream_config(&config, buffer_frames);
+    let (stream_config, effective_frames) = resolve_stream_config(&config, buffer_frames);
     let channels = stream_config.channels;
 
     let stream = match sample_format {
@@ -893,7 +901,7 @@ pub fn switch_input_device(
                         }
                     }
                 },
-                |err| eprintln!("Erro no input stream (I16): {}", err),
+                move |err| faults.report(err),
                 None,
             )
             .map_err(|e| e.to_string())?,
@@ -908,29 +916,133 @@ pub fn switch_input_device(
                         }
                     }
                 },
-                |err| eprintln!("Erro no input stream (F32): {}", err),
+                move |err| faults.report(err),
                 None,
             )
             .map_err(|e| e.to_string())?,
-        other => build_converted_input_stream(&device, stream_config, other, channels, input_tx)
+        other => build_converted_input_stream(device, stream_config, other, channels, input_tx, faults)
             .map_err(|e| e.to_string())?,
     };
 
     stream.play().map_err(|e| e.to_string())?;
-    Ok(stream)
+    Ok((MonitoredStream { stream, faults: rx }, effective_frames))
 }
 
+/// Selects a configuration at exactly `target_sample_rate` for the mono engine.
+/// The DSP consumes one input frame per output frame; it does not resample.
 pub fn find_best_config(
     device: &cpal::Device,
-    _target_sample_rate: u32,
+    target_sample_rate: u32,
     is_input: bool,
 ) -> Result<cpal::SupportedStreamConfig, Box<dyn std::error::Error>> {
-    let default_config = if is_input {
-        device.default_input_config()?
-    } else {
-        device.default_output_config()?
-    };
-    Ok(default_config)
+    let path = if is_input { StreamPath::MonoInput } else { StreamPath::Output(1) };
+    path.find_config(device, target_sample_rate)
+}
+
+#[derive(Clone, Copy)]
+enum StreamPath {
+    MonoInput,
+    MultiInput(usize),
+    Output(usize),
+}
+
+impl StreamPath {
+    fn min_channels(self) -> usize {
+        match self {
+            Self::MonoInput => 1,
+            Self::MultiInput(n) | Self::Output(n) => n,
+        }
+    }
+
+    fn supports(self, config: &cpal::SupportedStreamConfig) -> bool {
+        use cpal::SampleFormat as F;
+        if usize::from(config.channels()) < self.min_channels() {
+            return false;
+        }
+        match config.sample_format() {
+            F::F32 | F::I16 => true,
+            // Only mono capture has build_converted_input_stream's PCM converters.
+            F::I8 | F::I24 | F::I32 | F::I64 | F::U8 | F::U16 | F::U24 | F::U32 | F::U64 | F::F64 => {
+                matches!(self, Self::MonoInput)
+            }
+            _ => false,
+        }
+    }
+
+    fn find_config(
+        self,
+        device: &cpal::Device,
+        rate: u32,
+    ) -> Result<cpal::SupportedStreamConfig, Box<dyn std::error::Error>> {
+        // A host may supply a usable default without enumerating ranges, or vice versa.
+        match self {
+            Self::Output(_) => {
+                let default = device.default_output_config().ok();
+                self.select_config(device, rate, default, || device.supported_output_configs())
+            }
+            Self::MonoInput | Self::MultiInput(_) => {
+                let default = device.default_input_config().ok();
+                self.select_config(device, rate, default, || device.supported_input_configs())
+            }
+        }
+    }
+
+    fn select_config<R>(
+        self,
+        device: impl std::fmt::Display,
+        rate: u32,
+        default: Option<cpal::SupportedStreamConfig>,
+        supported_ranges: impl FnOnce() -> Result<R, cpal::Error>,
+    ) -> Result<cpal::SupportedStreamConfig, Box<dyn std::error::Error>>
+    where
+        R: IntoIterator<Item = cpal::SupportedStreamConfigRange>,
+    {
+        use crate::shared::i18n::tr;
+        let default_channels = default.as_ref().map(|c| c.channels());
+        let default_format = default.as_ref().map(|c| c.sample_format());
+        if let Some(config) = default.filter(|c| c.sample_rate() == rate && self.supports(c)) {
+            return Ok(config);
+        }
+
+        let direction = match self {
+            Self::Output(_) => tr("output", "saída"),
+            _ => tr("input", "entrada"),
+        };
+        let ranges = supported_ranges().map_err(|err| crate::trf!(
+            "Could not query {direction} configurations for '{device}' at the required {rate} Hz: {err}",
+            "Não foi possível consultar as configurações de {direction} de '{device}' para a taxa necessária de {rate} Hz: {err}"
+        ))?;
+        ranges.into_iter()
+            .filter_map(|range| range.try_with_sample_rate(rate))
+            .filter(|config| self.supports(config))
+            // Prefer the default channel layout, then its format. Break ties by direct
+            // callback format, fewer channels, then the host's enumeration order.
+            .min_by_key(|config| {
+                let format = config.sample_format();
+                let format_rank = match format {
+                    cpal::SampleFormat::F32 => 0,
+                    cpal::SampleFormat::I16 => 1,
+                    _ => 2,
+                };
+                (
+                    Some(config.channels()) != default_channels,
+                    Some(format) != default_format,
+                    format_rank,
+                    config.channels(),
+                )
+            })
+            .ok_or_else(|| {
+                let channels = self.min_channels();
+                let formats = match self {
+                    Self::MonoInput => tr("integer PCM or F32/F64", "PCM inteiro ou F32/F64"),
+                    _ => "I16/F32",
+                };
+                crate::trf!(
+                    "No compatible {direction} configuration for '{device}'. Required: {rate} Hz, {formats}, minimum channels: {channels}.",
+                    "Nenhuma configuração de {direction} compatível para '{device}'. Requisitos: {rate} Hz, {formats}, mínimo de canais: {channels}."
+                ).into()
+            })
+    }
 }
 
 /// Additive, opt-in multi-channel variant of [`AudioSetup`]. `start_audio_processing`
@@ -954,8 +1066,8 @@ pub struct MultiChannelAudioSetup {
 /// independent channels instead of always downmixing to a single mono channel.
 /// Each channel is routed through its own `PedalChain` instance (via
 /// `MultiChannelPedalChain`), so channels never share pedal state (delay lines,
-/// filter memory, etc.). Passing `channel_count == 1` reproduces the exact
-/// behavior of the legacy mono path.
+/// filter memory, etc.). Both devices must provide at least the requested number
+/// of channels (minimum one) in I16 or F32 at the engine rate.
 pub fn start_audio_processing_multi(
     audio_tx: Sender<i16>,
     channel_count: usize,
@@ -970,8 +1082,8 @@ pub fn start_audio_processing_multi(
 
     let target_sample_rate = GLOBAL_CONFIG.sample_rate as u32;
 
-    let input_config = find_best_config(&input_device, target_sample_rate, true)?;
-    let output_config = find_best_config(&output_device, target_sample_rate, false)?;
+    let input_config = StreamPath::MultiInput(channel_count).find_config(&input_device, target_sample_rate)?;
+    let output_config = StreamPath::Output(channel_count).find_config(&output_device, target_sample_rate)?;
 
     // Canal para transferir os frames (um i16 por canal capturado) da captura para a reprodução
     let (input_tx, input_rx) = bounded::<Vec<i16>>(4096);
@@ -1011,7 +1123,10 @@ pub fn start_audio_processing_multi(
             |err| eprintln!("Erro no input stream (F32): {}", err),
             None
         )?,
-        _ => return Err(crate::shared::i18n::tr("Input sample format not supported by CPAL", "Formato de amostra de entrada não suportado pelo CPAL").into()),
+        other => return Err(crate::trf!(
+            "Unsupported input format {other:?}: multi-channel capture requires I16 or F32.",
+            "Formato de entrada não suportado: {other:?}. A captura multicanal requer I16 ou F32."
+        ).into()),
     };
 
     input_stream.play()?;
@@ -1118,7 +1233,10 @@ fn build_multi_channel_output_stream(
             |err| eprintln!("Erro no output stream (F32): {}", err),
             None
         )?,
-        _ => return Err(crate::shared::i18n::tr("Output sample format not supported by CPAL", "Formato de amostra de saída não suportado pelo CPAL").into()),
+        other => return Err(crate::trf!(
+            "Unsupported output format {other:?}: playback requires I16 or F32.",
+            "Formato de saída não suportado: {other:?}. A reprodução requer I16 ou F32."
+        ).into()),
     };
 
     Ok(stream)
@@ -1281,6 +1399,88 @@ mod tests {
         assert!((recorded - 0.75).abs() < 1e-3);
         let (_, guitar_only) = mix_frame(half, half, 0.25, 0.0, Some(RecordSource::Guitar));
         assert!((guitar_only - 0.5).abs() < 1e-3);
+    }
+
+    fn config_range(channels: u16, format: cpal::SampleFormat, min: u32, max: u32) -> cpal::SupportedStreamConfigRange {
+        cpal::SupportedStreamConfigRange::new(channels, min, max, cpal::SupportedBufferSize::Range { min: 64, max: 256 }, format)
+    }
+
+    #[test]
+    fn config_keeps_playable_default_without_querying_ranges() {
+        use cpal::SampleFormat as F;
+        for (path, format) in [(StreamPath::MonoInput, F::I24), (StreamPath::MultiInput(2), F::I16), (StreamPath::Output(1), F::I16)] {
+            let default = cpal::SupportedStreamConfig::new(4, 48_000, cpal::SupportedBufferSize::Unknown, format);
+            let config = path.select_config::<Vec<_>>("interface", 48_000, Some(default), || panic!("unexpected range query")).unwrap();
+            assert_eq!((config.channels(), config.sample_rate(), config.sample_format()), (4, 48_000, format));
+            assert_eq!(resolve_stream_config(&config, 512).1, None);
+        }
+    }
+
+    #[test]
+    fn config_preserves_the_default_channel_format_pair_at_the_target_rate() {
+        use cpal::SampleFormat as F;
+        let default = cpal::SupportedStreamConfig::new(2, 44_100, cpal::SupportedBufferSize::Unknown, F::I16);
+        let config = StreamPath::Output(1).select_config("interface", 48_000, Some(default), || Ok([
+            config_range(2, F::F32, 44_100, 96_000),
+            config_range(6, F::I16, 48_000, 96_000),
+            config_range(2, F::I16, 44_100, 48_000), // Target is the inclusive upper bound.
+        ])).unwrap();
+        assert_eq!((config.channels(), config.sample_rate(), config.sample_format()), (2, 48_000, F::I16));
+        assert_eq!(resolve_stream_config(&config, 512).1, Some(256)); // The range's buffer limits, not the default's.
+    }
+
+    #[test]
+    fn config_skips_unplayable_formats_and_insufficient_channels() {
+        use cpal::SampleFormat as F;
+        for (path, channels, format) in [
+            (StreamPath::Output(1), 2, F::I24), // Mono output has no I24 callback.
+            (StreamPath::MultiInput(4), 4, F::I24), // Nor does multi capture.
+            (StreamPath::Output(4), 2, F::F32), // Playable format but too few channels.
+        ] {
+            let default = cpal::SupportedStreamConfig::new(channels, 48_000, cpal::SupportedBufferSize::Unknown, format);
+            let config = path.select_config("interface", 48_000, Some(default), || Ok([
+                config_range(4, F::I24, 48_000, 48_000),
+                config_range(4, F::F32, 44_100, 44_100),
+                config_range(6, F::I16, 48_000, 96_000), // The only playable target-rate pair.
+            ])).unwrap();
+            assert_eq!((config.channels(), config.sample_rate(), config.sample_format()), (6, 48_000, F::I16));
+        }
+    }
+
+    #[test]
+    fn config_without_a_default_uses_the_requested_rate_and_mono_converter() {
+        use cpal::SampleFormat as F;
+        let config = StreamPath::MonoInput.select_config("interface", 96_000, None, || Ok([
+            config_range(2, F::F32, 48_000, 48_000),
+            config_range(0, F::F32, 96_000, 96_000), // Can't deliver even a first channel.
+            config_range(2, F::U24, 48_000, 192_000),
+        ])).unwrap();
+        assert_eq!((config.channels(), config.sample_rate(), config.sample_format()), (2, 96_000, F::U24));
+    }
+
+    #[test]
+    fn config_rejects_a_wrong_rate_instead_of_using_the_nearest_one() {
+        use cpal::SampleFormat as F;
+        for path in [StreamPath::MonoInput, StreamPath::Output(1), StreamPath::MultiInput(2)] {
+            let default = cpal::SupportedStreamConfig::new(2, 44_100, cpal::SupportedBufferSize::Unknown, F::F32);
+            let error = path.select_config("interface", 48_000, Some(default), || Ok([
+                config_range(2, F::F32, 44_100, 44_100),
+                config_range(2, F::I16, 88_200, 96_000),
+            ])).unwrap_err().to_string();
+            assert!(error.contains("interface") && error.contains("48000 Hz"), "{error}");
+        }
+    }
+
+    #[test]
+    fn config_rejects_channels_and_format_that_only_work_in_separate_ranges() {
+        use cpal::SampleFormat as F;
+        for (path, en, pt) in [(StreamPath::MultiInput(4), "input", "entrada"), (StreamPath::Output(4), "output", "saída")] {
+            let ranges = [config_range(4, F::I24, 48_000, 48_000), config_range(2, F::F32, 48_000, 48_000)];
+            let error = path.select_config("fixture", 48_000, None, || Ok(ranges)).unwrap_err().to_string();
+            assert!(error.contains(en) || error.contains(pt), "{error}");
+            assert!(error.contains("fixture") && error.contains("48000 Hz") && error.contains("I16/F32"), "{error}");
+            assert!(error.contains("channels: 4") || error.contains("canais: 4"), "{error}");
+        }
     }
 
     #[test]

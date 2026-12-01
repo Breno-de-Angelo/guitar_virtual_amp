@@ -2084,6 +2084,7 @@ dependencies = [
  "strum_macros 0.27.2",
  "symphonia",
  "sys-locale",
+ "tempfile",
  "tract-onnx",
  "ureq",
  "webbrowser",
@@ -4967,10 +4968,12 @@ dependencies = [
 name = "ui_snapshots"
 version = "0.1.0"
 dependencies = [
+ "cpal",
  "crossbeam",
  "eframe",
  "egui_kittest",
  "guitar_core",
+ "tempfile",
 ]
 
 [[package]]

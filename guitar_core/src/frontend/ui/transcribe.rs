@@ -14,7 +14,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use crossbeam::channel::{Receiver, unbounded};
+use crossbeam::channel::{Receiver, TryRecvError, unbounded};
 use eframe::egui::{self, Color32, Key, RichText, Ui, Vec2};
 
 use crate::backend::audio_file::{AUDIO_EXTENSIONS, DecodedAudio, decode_file};
@@ -425,21 +425,20 @@ impl TranscribePanel {
         let button = if narrow { "🔎" } else { tr("🔎 Search YouTube", "🔎 Buscar no YouTube") };
         let reserve = if narrow { 120.0 } else { 240.0 };
         let width = (ui.available_width() - reserve).max(140.0);
-        self.query_row(
-            ui,
-            width,
-            tr("Find a song: artist and name, or a YouTube link", "Buscar música: artista e nome, ou link do YouTube"),
-            button,
-        );
+        let hint = if narrow {
+            if self.ytdlp.is_some() { tr("Song or YouTube link", "Música ou link do YouTube") } else { tr("Search your tabs", "Buscar nas suas tabs") }
+        } else if self.ytdlp.is_some() {
+            tr("Find a song: artist and name, or a YouTube link", "Buscar música: artista e nome, ou link do YouTube")
+        } else {
+            tr("Search your tabs by song or artist", "Busque nas suas tabs por música ou artista")
+        };
+        self.query_row(ui, width, hint, button);
     }
 
     /// Opens the form for a search typed on the page: YouTube, nothing
     /// carried over from an earlier song.
     fn open_for_search(&mut self) {
         self.show_form(None, None, None, None);
-        self.spotify_track_id = None;
-        self.title.clear();
-        self.artist.clear();
         self.source = Source::YouTube;
         self.focus_query = false;
     }
@@ -450,13 +449,21 @@ impl TranscribePanel {
         self.query.clear();
         if self.job.is_none() && self.open && self.source == Source::YouTube && self.query_on_page {
             self.close();
-        } else {
-            self.stop_preview();
         }
+        self.discard_search();
+    }
+
+    /// Forget the old search, not the query text shared with the library.
+    fn discard_search(&mut self) {
+        self.pending_search = false;
+        self.searching = None; // Drop the receiver so the worker can't publish a late page.
+        self.stop_preview();
         self.results.clear();
         self.results_query.clear();
         self.selected = None;
+        self.fetched = 0;
         self.more_results = false;
+        self.existing.clear();
         self.error = None;
     }
 
@@ -469,9 +476,6 @@ impl TranscribePanel {
                 return;
             };
             self.show_form(None, None, None, None);
-            self.spotify_track_id = None;
-            self.title.clear();
-            self.artist.clear();
             self.set_audio(path);
         }
         #[cfg(target_os = "android")]
@@ -497,6 +501,10 @@ impl TranscribePanel {
     /// Closes the form, deleting the preview downloads.
     fn close(&mut self) {
         self.open = false;
+        self.calibration.cancel();
+        // Closing returns to the page-level search without erasing its text.
+        self.searching = None;
+        self.pending_search = false;
         let had_preview = self.has_preview();
         self.stop_preview();
         if (had_preview || !self.results.is_empty())
@@ -514,20 +522,17 @@ impl TranscribePanel {
         spotify_track_id: Option<String>,
         duration_hint: Option<f64>,
     ) -> bool {
+        // A new request needs its own recording, even if the form was already open.
+        self.discard_search();
+        self.audio_path = None;
+        #[cfg(target_os = "android")]
+        self.path_input.clear();
         let prefilled = title.is_some();
-        if let Some(title) = title {
-            self.title = title;
-        }
-        if let Some(artist) = artist {
-            self.artist = artist;
-        }
-        if spotify_track_id.is_some() {
-            self.spotify_track_id = spotify_track_id;
-        }
+        self.title = title.unwrap_or_default();
+        self.artist = artist.unwrap_or_default();
+        self.spotify_track_id = spotify_track_id;
         self.duration_hint = duration_hint;
-        if self.ytdlp.is_some() && self.audio_path.is_none() {
-            self.source = Source::YouTube;
-        }
+        self.source = if self.ytdlp.is_some() { Source::YouTube } else { Source::File };
         if prefilled && self.ytdlp.is_some() {
             self.query = format!("{} {}", self.artist, self.title).trim().to_string();
             return true;
@@ -537,11 +542,12 @@ impl TranscribePanel {
 
     fn set_audio(&mut self, path: PathBuf) {
         let (artist, title) = transcribe::guess_artist_title(&path);
-        // Keep what came from Spotify; fill the rest from the file name.
-        if self.title.trim().is_empty() {
+        // A different file supplies its own names unless this request is linked to Spotify.
+        let replace_names = self.spotify_track_id.is_none() && self.audio_path.as_ref() != Some(&path);
+        if replace_names || self.title.trim().is_empty() {
             self.title = title;
         }
-        if self.artist.trim().is_empty() {
+        if replace_names || self.artist.trim().is_empty() {
             self.artist = artist;
         }
         self.audio_path = Some(path);
@@ -573,12 +579,8 @@ impl TranscribePanel {
             let _ = tx.send(result.map(|videos| SearchPage { videos, existing }));
         });
         if !more {
-            self.stop_preview();
-            self.results.clear();
-            self.selected = None;
+            self.discard_search();
             self.results_query = query;
-            self.fetched = 0;
-            self.more_results = false;
         }
         self.fetched = skip + SEARCH_RESULTS;
         self.error = None;
@@ -634,14 +636,14 @@ impl TranscribePanel {
 
     fn poll_preview(&mut self) {
         let Some(load) = &mut self.preview_load else { return };
-        let mut ready = None;
-        for msg in load.rx.try_iter() {
-            match msg {
-                PreviewMsg::Progress(p) => load.progress = p,
-                PreviewMsg::Ready(result) => ready = Some(result),
+        let result = loop {
+            match load.rx.try_recv() {
+                Ok(PreviewMsg::Progress(p)) => load.progress = p,
+                Ok(PreviewMsg::Ready(result)) => break result,
+                Err(TryRecvError::Empty) => return,
+                Err(TryRecvError::Disconnected) => break Err(tr("The preview stopped unexpectedly. Try again.", "A prévia parou inesperadamente. Tente de novo.").into()),
             }
-        }
-        let Some(result) = ready else { return };
+        };
         let id = load.id.clone();
         self.preview_load = None;
         match result {
@@ -676,7 +678,11 @@ impl TranscribePanel {
 
     fn poll_search(&mut self) {
         let Some(search) = &self.searching else { return };
-        let Ok(result) = search.rx.try_recv() else { return };
+        let result = match search.rx.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => Err(tr("The search stopped unexpectedly. Try searching again.", "A busca parou inesperadamente. Tente buscar de novo.").into()),
+        };
         let append = search.append;
         self.searching = None;
         match result {
@@ -790,25 +796,25 @@ impl TranscribePanel {
     /// Polls the running job; returns the finished transcription once.
     fn poll(&mut self) -> Option<Output> {
         let job = self.job.as_mut()?;
-        let mut done = None;
-        for msg in job.rx.try_iter() {
-            match msg {
-                Msg::Progress(p) => job.progress = Some(p),
-                Msg::Done(result) => done = Some(result),
+        let done = loop {
+            match job.rx.try_recv() {
+                Ok(Msg::Progress(p)) => job.progress = Some(p),
+                Ok(Msg::Done(result)) => break *result,
+                Err(TryRecvError::Empty) => return None,
+                Err(TryRecvError::Disconnected) => break Err(tr(
+                    "Transcription stopped unexpectedly. You can try again.",
+                    "A transcrição parou inesperadamente. Você pode tentar de novo.",
+                ).into()),
             }
-        }
-        match *done? {
+        };
+        match done {
             Ok(output) => {
                 self.job = None;
                 self.open = false;
                 self.audio_path = None;
                 self.title.clear();
                 self.artist.clear();
-                self.query.clear();
-                self.results.clear();
-                self.results_query.clear();
-                self.more_results = false;
-                self.selected = None;
+                self.clear_search();
                 self.spotify_track_id = None;
                 self.duration_hint = None;
                 Some(output)
@@ -852,17 +858,19 @@ impl TranscribePanel {
         }
         if let Some(job) = &self.job {
             ui.group(|ui| {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.spinner();
-                    let label = job
-                        .progress
-                        .map(|p| p.stage.label())
-                        .unwrap_or(tr("Preparing", "Preparando"));
+                    let stopping = job.cancel.load(Ordering::Relaxed);
+                    let label = if stopping {
+                        tr("Stopping…", "Parando…")
+                    } else {
+                        job.progress.map(|p| p.stage.label()).unwrap_or(tr("Preparing", "Preparando"))
+                    };
                     ui.label(
                         RichText::new(trf!("Transcribing \"{}\": {label}...", "Transcrevendo \"{}\": {label}...", job.title))
                             .strong(),
                     );
-                    if ui.button(tr("Cancel", "Cancelar")).clicked() {
+                    if ui.add_enabled(!stopping, egui::Button::new(tr("Cancel", "Cancelar"))).clicked() {
                         job.cancel.store(true, Ordering::Relaxed);
                     }
                 });
@@ -874,16 +882,15 @@ impl TranscribePanel {
         if !self.open {
             return finished;
         }
+        let narrow = ui.ctx().screen_rect().width() < style::NARROW_WIDTH;
         ui.group(|ui| {
+            if narrow { ui.set_width(ui.available_width()); }
             ui.horizontal(|ui| {
                 ui.label(RichText::new(tr("⚡ Transcribe audio", "⚡ Transcrever áudio")).strong());
-                ui.label(
-                    RichText::new(tr(
-                        "makes the tab from a recording, all on this computer",
-                        "gera a tab a partir de uma gravação, tudo neste computador",
-                    ))
-                    .weak(),
-                );
+                ui.add(egui::Label::new(RichText::new(tr(
+                    "makes the tab from a recording, all on this computer",
+                    "gera a tab a partir de uma gravação, tudo neste computador",
+                )).weak()).wrap());
             });
             ui.horizontal(|ui| {
                 ui.label(tr("Source:", "Origem:"));
@@ -894,11 +901,16 @@ impl TranscribePanel {
                 Source::File => self.file_source_ui(ui),
                 Source::YouTube => self.youtube_source_ui(ui),
             }
+            let fields = [(tr("Artist:", "Artista:"), &mut self.artist, 180.0), (tr("Song:", "Música:"), &mut self.title, 220.0)];
             ui.horizontal_wrapped(|ui| {
-                ui.label(tr("Artist:", "Artista:"));
-                ui.add(egui::TextEdit::singleline(&mut self.artist).desired_width(180.0));
-                ui.label(tr("Song:", "Música:"));
-                ui.add(egui::TextEdit::singleline(&mut self.title).desired_width(220.0));
+                for (i, (label, value, desired)) in fields.into_iter().enumerate() {
+                    if narrow && i != 0 { ui.end_row(); }
+                    let label = ui.label(label);
+                    // Leave the edit's horizontal margins inside the remaining row.
+                    let width = if narrow { (ui.available_size_before_wrap().x - 12.0).max(40.0) } else { desired };
+                    ui.add(egui::TextEdit::singleline(value).desired_width(width)
+                        .min_size(egui::vec2(0.0, ui.spacing().interact_size.y))).labelled_by(label.id);
+                }
             });
             // Collapsed, the header says what will be made and with what.
             let (summary, missing) = self.options_summary(settings);
@@ -909,18 +921,19 @@ impl TranscribePanel {
                 0.0,
                 egui::TextFormat::simple(body_font, ui.visuals().text_color()),
             );
-            let summary_color = if missing { Color32::YELLOW } else { ui.visuals().weak_text_color() };
-            header.append(
-                &summary,
-                8.0,
-                egui::TextFormat::simple(egui::FontId::proportional(style::text::SMALL), summary_color),
-            );
-            egui::CollapsingHeader::new(header)
+            let summary_color = if missing { ui.visuals().warn_fg_color } else { ui.visuals().weak_text_color() };
+            if !narrow {
+                header.append(&summary, 8.0, egui::TextFormat::simple(egui::FontId::proportional(style::text::SMALL), summary_color));
+            }
+            let options = egui::CollapsingHeader::new(header)
                 .id_salt("transcribe_options")
                 .default_open(false)
                 .show(ui, |ui| self.options_ui(ui, settings));
+            if narrow && options.body_response.is_none() {
+                ui.add(egui::Label::new(RichText::new(summary.trim()).small().color(summary_color)).wrap());
+            }
             if let Some(error) = &self.error {
-                ui.colored_label(Color32::LIGHT_RED, error);
+                ui.colored_label(ui.visuals().error_fg_color, error);
             }
             ui.horizontal(|ui| {
                 let label = match self.source {
@@ -989,25 +1002,24 @@ impl TranscribePanel {
         ui.horizontal_wrapped(|ui| {
             ui.checkbox(&mut self.guitar, tr("Guitar", "Guitarra"));
             ui.checkbox(&mut self.bass, tr("Bass", "Baixo"));
-            ui.add_enabled_ui(self.separate && self.separator.is_some(), |ui| {
-                ui.checkbox(&mut self.others, tr("Keys, strings and vocals", "Teclados, cordas e voz"))
-                    .on_hover_text(tr(
-                        "Tracks for the separated piano, other instruments and vocal melody, when the song has them. With scripts/install_lead_backing_vocals.sh, backing vocals get a track of their own when the song has them. Needs separation.",
-                        "Faixas para o piano, outros instrumentos e a melodia da voz separados, quando a música tem. Com scripts/install_lead_backing_vocals.sh, as vozes de apoio ganham uma faixa própria quando a música tem. Precisa da separação.",
-                    ));
-            });
-            ui.separator();
+            ui.add_enabled(self.separate && self.separator.is_some(),
+                egui::Checkbox::new(&mut self.others, tr("Keys, strings and vocals", "Teclados, cordas e voz")))
+                .on_hover_text(tr(
+                    "Tracks for the separated piano, other instruments and vocal melody, when the song has them. With scripts/install_lead_backing_vocals.sh, backing vocals get a track of their own when the song has them. Needs separation.",
+                    "Faixas para o piano, outros instrumentos e a melodia da voz separados, quando a música tem. Com scripts/install_lead_backing_vocals.sh, as vozes de apoio ganham uma faixa própria quando a música tem. Precisa da separação.",
+                ));
+            let narrow = ui.ctx().screen_rect().width() < style::NARROW_WIDTH;
+            if narrow { ui.end_row(); } else { ui.separator(); }
             let label = match &self.separator {
                 Some(separator) => trf!("Separate instruments ({})", "Separar instrumentos ({})", separator.label()),
                 None => tr("Separate instruments", "Separar instrumentos").to_string(),
             };
-            ui.add_enabled_ui(self.separator.is_some(), |ui| {
-                ui.checkbox(&mut self.separate, label)
-                    .on_hover_text(tr(
-                        "Isolates guitar and bass before transcribing. Better for recordings with a band.",
-                        "Isola guitarra e baixo antes de transcrever. Melhor em gravações com banda.",
-                    ));
-            });
+            ui.add_enabled(self.separator.is_some(), egui::Checkbox::new(&mut self.separate, label))
+                .on_hover_text(tr(
+                    "Isolates guitar and bass before transcribing. Better for recordings with a band.",
+                    "Isola guitarra e baixo antes de transcrever. Melhor em gravações com banda.",
+                ));
+            if narrow { ui.end_row(); }
             match &self.separator {
                 None => {
                     ui.label(
@@ -1015,7 +1027,7 @@ impl TranscribePanel {
                             "Separator not installed: run scripts/install_bs_roformer.sh (or install_demucs.sh)",
                             "Separador não instalado: rode scripts/install_bs_roformer.sh (ou install_demucs.sh)",
                         ))
-                            .color(Color32::YELLOW),
+                            .color(ui.visuals().warn_fg_color),
                     )
                     .on_hover_text(tr(
                         "Without separation, guitar and bass are transcribed from the whole mix (worse with a band).",
@@ -1126,7 +1138,7 @@ impl TranscribePanel {
                     "Guitar/beat models not installed: run scripts/install_transcription_models.sh",
                     "Modelos de guitarra/tempo não instalados: rode scripts/install_transcription_models.sh",
                 ))
-                    .color(Color32::YELLOW),
+                    .color(ui.visuals().warn_fg_color),
             )
             .on_hover_text(tr(
                 "A model trained on guitar only (more accurate notes) and the Beat This! beat detector \
@@ -1157,7 +1169,10 @@ impl TranscribePanel {
             let enter = field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
             // A pasted link needs no extra click.
             let pasted_link = field.changed() && youtube::parse_video_id(&self.query).is_some();
-            if !self.query.is_empty() && ui.small_button("✖").on_hover_text(tr("Clear", "Limpar")).clicked() {
+            if field.changed() && self.query.is_empty() {
+                // While editing, abandon the old search without closing the form.
+                self.discard_search();
+            } else if !self.query.is_empty() && ui.small_button("✖").on_hover_text(tr("Clear", "Limpar")).clicked() {
                 self.clear_search();
             }
             let new_search = self.searching.as_ref().is_some_and(|s| !s.append);
@@ -1228,14 +1243,15 @@ impl TranscribePanel {
                     "yt-dlp not installed: run scripts/install_ytdlp.sh and reopen this form.",
                     "yt-dlp não instalado: rode scripts/install_ytdlp.sh e reabra este formulário.",
                 ))
-                .color(Color32::YELLOW),
+                .color(ui.visuals().warn_fg_color),
             );
             return;
         }
         if !self.query_on_page {
+            let width = (ui.available_width() - 145.0).clamp(80.0, 320.0);
             self.query_row(
                 ui,
-                320.0,
+                width,
                 tr("artist and song, or paste a YouTube link", "artista e música, ou cole um link do YouTube"),
                 tr("🔎 Search", "🔎 Buscar"),
             );
@@ -1299,9 +1315,12 @@ impl TranscribePanel {
         let row = ui.scope_builder(egui::UiBuilder::new().sense(egui::Sense::click()), |ui| {
             ui.horizontal(|ui| {
                 remote_image(ui, &video.thumbnail_url(), Vec2::new(80.0, 45.0));
+                let info_width = (ui.available_width() - 72.0).max(40.0);
                 ui.vertical(|ui| {
+                    // Reserve the play button's column even for a long title.
+                    ui.set_width(info_width);
                     let title = RichText::new(&video.title);
-                    ui.label(if selected { title.strong() } else { title });
+                    ui.add(egui::Label::new(if selected { title.strong() } else { title }).wrap());
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing.x = 4.0;
                         let channel = if video.is_verified() {
@@ -1314,7 +1333,7 @@ impl TranscribePanel {
                             ui.label(RichText::new("·").small().weak());
                             match self.duration_hint.filter(|h| (d - h).abs() > DURATION_WARNING_SECS) {
                                 Some(hint) => {
-                                    ui.label(RichText::new(format_secs(d)).small().color(Color32::YELLOW))
+                                    ui.label(RichText::new(format_secs(d)).small().color(ui.visuals().warn_fg_color))
                                         .on_hover_text(trf!(
                                             "The song on Spotify is {} long: this may be live or have an intro.",
                                             "A música no Spotify tem {}: pode ser ao vivo ou ter introdução.",
@@ -1367,9 +1386,9 @@ impl TranscribePanel {
             });
             if let Some(loaded) = loaded {
                 ui.horizontal(|ui| {
-                    ui.add_space(86.0);
+                    if ui.available_width() > 520.0 { ui.add_space(86.0); }
                     let mut pos = self.player.status().preview_secs().min(loaded.duration);
-                    ui.spacing_mut().slider_width = 320.0;
+                    ui.spacing_mut().slider_width = (ui.available_width() - 110.0).clamp(44.0, 320.0);
                     let slider = ui.add(egui::Slider::new(&mut pos, 0.0..=loaded.duration).show_value(false));
                     if slider.changed() {
                         action = Some(RowAction::Seek(pos));
@@ -1447,6 +1466,56 @@ mod tests {
     }
 
     #[test]
+    fn disconnected_workers_are_retriable_without_losing_the_request() {
+        let mut panel = new_panel();
+        panel.open = true;
+        panel.set_audio("Artist - Song.wav".into());
+        let (tx, rx) = unbounded();
+        panel.job = Some(Job { rx, title: "Song".into(), progress: None, cancel: Arc::default() });
+        assert!(panel.poll().is_none() && panel.is_running(), "an empty but connected channel is not a failure");
+        drop(tx);
+        assert!(panel.poll().is_none() && !panel.is_running() && panel.ready());
+        assert!(panel.error.take().is_some());
+
+        let (tx, rx) = unbounded();
+        panel.searching = Some(Search { rx, append: false });
+        drop(tx);
+        panel.poll_search();
+        assert!(panel.searching.is_none() && panel.error.take().is_some());
+
+        let (tx, rx) = unbounded();
+        tx.send(PreviewMsg::Progress(0.5)).unwrap();
+        panel.preview_load = Some(PreviewLoad { id: "aaaaaaaaaaa".into(), rx, cancel: Arc::default(), progress: 0.0 });
+        drop(tx);
+        panel.poll_preview();
+        assert!(!panel.has_preview() && panel.error.is_some());
+    }
+
+    #[test]
+    fn file_form_and_model_options_fit_a_phone() {
+        let ctx = egui::Context::default();
+        let mut panel = new_panel();
+        panel.open = true;
+        panel.source = Source::File;
+        let mut settings = AppSettings::default();
+        let mut applied = None;
+        let mut overflow = 0.0;
+        for _ in 0..3 {
+            let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(360.0, 844.0))), ..Default::default() };
+            let _ = ctx.run(raw, |ctx| {
+                style::apply(ctx, &settings.ui, true, &mut applied);
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let right = ui.max_rect().right();
+                    panel.ui(ui, &mut settings);
+                    panel.options_ui(ui, &mut settings); // also cover expanded controls
+                    overflow = ui.min_rect().right() - right;
+                });
+            });
+        }
+        assert!(overflow <= 1.0, "form exceeded the phone width by {overflow} pt");
+    }
+
+    #[test]
     fn choosing_a_video_fills_names_unless_spotify_did() {
         let video = Video {
             id: "M4uG1MmZVl0".into(),
@@ -1483,6 +1552,94 @@ mod tests {
             duration: Some(447.0),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn spotify_prefill_with_ytdlp_discards_the_old_file_video_and_preview() {
+        let mut panel = new_panel();
+        panel.ytdlp = Some("/unused/yt-dlp".into());
+        panel.results = vec![yt("aaaaaaaaaaa", "Old video")];
+        panel.select(0);
+        let audio = Arc::new(DecodedAudio { samples: vec![0.0; 2], sample_rate: 48_000 });
+        panel.preview = Some(LoadedPreview { id: panel.results[0].id.clone(), duration: audio.duration_secs() });
+        panel.player.start_preview(audio, 0.0); // In-memory player, no output stream.
+        let (tx, rx) = crossbeam::channel::bounded(1);
+        panel.searching = Some(Search { rx, append: true });
+        panel.set_audio("Old artist - Old file.flac".into());
+        assert!(panel.ready());
+
+        assert!(panel.prefill(Some("New song".into()), Some("New artist".into()), Some("new-id".into()), Some(120.0)));
+        assert!(panel.searching.is_none(), "the new search must not wait for the old worker");
+        // A worker finishing after the prefill must not add its old page.
+        let _ = tx.send(Ok(SearchPage { videos: vec![yt("bbbbbbbbbbb", "Late video")], existing: HashMap::new() }));
+        panel.poll_search();
+        assert_eq!(panel.source, Source::YouTube);
+        assert_eq!(panel.query(), "New artist New song");
+        assert_eq!(panel.spotify_track_id.as_deref(), Some("new-id"));
+        assert_eq!(panel.duration_hint, Some(120.0));
+        assert!(panel.audio_path.is_none());
+        assert!(panel.results.is_empty() && panel.selected.is_none());
+        assert!(!panel.has_preview() && !panel.player.status().previewing());
+        assert!(!panel.ready());
+    }
+
+    #[test]
+    fn spotify_prefill_without_ytdlp_waits_for_a_new_local_file() {
+        let mut panel = new_panel();
+        panel.set_audio("Old artist - Old file.flac".into());
+        assert!(panel.ready());
+        panel.source = Source::YouTube; // The last source choice is unavailable now.
+        panel.query = "library filter".into();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (_tx, rx) = unbounded();
+        panel.preview_load = Some(PreviewLoad { id: "aaaaaaaaaaa".into(), rx, cancel: cancel.clone(), progress: 0.5 });
+
+        assert!(!panel.prefill(Some("New song".into()), Some("New artist".into()), Some("new-id".into()), None));
+        assert_eq!(panel.source, Source::File);
+        assert_eq!(panel.query(), "library filter"); // No YouTube search replaces it.
+        assert!(panel.audio_path.is_none() && !panel.ready());
+        assert!(cancel.load(Ordering::Relaxed) && !panel.has_preview());
+        panel.set_audio("Other artist - New file.wav".into());
+        assert!(panel.ready());
+        assert_eq!(panel.spotify_track_id.as_deref(), Some("new-id"));
+        assert_eq!((panel.artist.as_str(), panel.title.as_str()), ("New artist", "New song"));
+    }
+
+    #[test]
+    fn clearing_search_discards_a_page_waiting_to_be_polled() {
+        let mut panel = new_panel();
+        panel.query = "old query".into();
+        panel.results_query = panel.query.clone();
+        panel.pending_search = true;
+        panel.fetched = SEARCH_RESULTS;
+        panel.existing.insert("aaaaaaaaaaa".into(), "old.gp5".into());
+        let (tx, rx) = crossbeam::channel::bounded(1);
+        panel.searching = Some(Search { rx, append: false });
+        let page = SearchPage { videos: vec![yt("aaaaaaaaaaa", "Late video")], existing: panel.existing.clone() };
+        tx.send(Ok(page)).unwrap();
+
+        panel.clear_search();
+        panel.poll_search();
+        assert!(panel.results.is_empty() && panel.selected.is_none());
+        assert!(panel.searching.is_none() && !panel.pending_search);
+        assert!(panel.results_query.is_empty() && !panel.more_results && panel.existing.is_empty());
+        assert_eq!(panel.fetched, 0);
+    }
+
+    #[test]
+    fn switching_unlinked_local_files_refreshes_the_names_not_the_library_query() {
+        let mut panel = new_panel();
+        panel.ytdlp = Some("/unused/yt-dlp".into());
+        panel.query = "library filter".into();
+        assert!(!panel.prefill(None, None, None, None));
+        panel.source = Source::File;
+        panel.set_audio("First artist - First song.wav".into());
+        panel.set_audio("Second artist - Second song.flac".into());
+        assert_eq!((panel.artist.as_str(), panel.title.as_str()), ("Second artist", "Second song"));
+        panel.title = "Edited title".into();
+        panel.set_audio("Second artist - Second song.flac".into());
+        assert_eq!(panel.title, "Edited title");
+        assert_eq!(panel.query(), "library filter");
     }
 
     fn render(panel: &mut TranscribePanel) {

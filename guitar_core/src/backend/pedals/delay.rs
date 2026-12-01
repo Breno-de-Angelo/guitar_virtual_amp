@@ -11,13 +11,16 @@ pub struct Delay {
 }
 
 impl Delay {
-    pub fn new(params: DelayParams) -> Self {
-        let delay_samples = ((params.delay_ms / 1000.0) * GLOBAL_CONFIG.sample_rate)
+    pub fn new(mut params: DelayParams) -> Self {
+        // Imported presets may not have gone through the pedalboard knobs.
+        params.taps = params.taps.clamp(1, 8);
+        let delay_samples = ((params.delay_ms.clamp(1.0, 2000.0) / 1000.0) * GLOBAL_CONFIG.sample_rate)
             .round()
             .max(1.0) as usize;
 
         Self {
-            buffer: RingBuffer::new(65536),
+            // A 30 BPM quarter alone takes 96,000 frames; retain every selected tap.
+            buffer: RingBuffer::new(delay_samples * params.taps),
             params,
             delay_samples,
             last_feedback: 0.0,
@@ -54,5 +57,31 @@ impl Pedal for Delay {
         let out_f = input_f * dry + delayed_sum * wet;
 
         out_f.clamp(-32768.0, 32767.0) as i16
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn two_second_delay_plays_every_selected_tap() {
+        let mut pedal = Delay::new(DelayParams {
+            delay_ms: 2000.0, taps: 2, feedback: 0.0, gain: 1.0, mix: 1.0, ..Default::default()
+        });
+        assert_eq!(pedal.apply_effect(12_000), 0);
+        let echoes: Vec<_> = (1..=192_000).filter_map(|i| {
+            let sample = pedal.apply_effect(0);
+            (sample != 0).then_some((i, sample))
+        }).collect();
+        assert_eq!(echoes, [(96_000, 6000), (192_000, 6000)]);
+    }
+
+    #[test]
+    fn imported_values_cannot_request_unbounded_history_or_zero_taps() {
+        for (taps, expected) in [(0, 1), (usize::MAX, 8)] {
+            let delay = Delay::new(DelayParams { delay_ms: f32::MAX, taps, ..Default::default() });
+            assert_eq!((delay.delay_samples, delay.params.taps), (96_000, expected));
+        }
     }
 }

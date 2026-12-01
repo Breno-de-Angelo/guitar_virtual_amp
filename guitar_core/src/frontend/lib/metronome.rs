@@ -37,10 +37,12 @@ impl Metronome {
         self.tap_at(Instant::now());
     }
 
-    /// [`Metronome::tap`] at a given time (tests use it to avoid sleeping).
-    fn tap_at(&mut self, now: Instant) {
+    /// MIDI may be dispatched several frames after the callback received it.
+    pub(crate) fn tap_at(&mut self, now: Instant) {
+        // A local key/button can already have supplied a newer tap.
+        if self.tap_times.last().is_some_and(|last| now <= *last) { return; }
         self.tap_times
-            .retain(|t| now.duration_since(*t) < TAP_TIMEOUT);
+            .retain(|t| now.duration_since(*t) <= TAP_TIMEOUT);
         self.tap_times.push(now);
 
         if self.tap_times.len() >= 2 {
@@ -83,6 +85,30 @@ mod tests {
             "expected ~120 BPM, got {}",
             metronome.bpm
         );
+    }
+
+    #[test]
+    fn thirty_bpm_is_reachable_and_a_later_tap_starts_over() {
+        let mut m = Metronome::new();
+        let start = Instant::now();
+        m.tap_at(start);
+        m.tap_at(start + Duration::from_secs(2));
+        assert_eq!(m.bpm, 30.0);
+        m.tap_at(start + Duration::from_secs(5));
+        m.tap_at(start + Duration::from_millis(5500));
+        assert_eq!(m.bpm, 120.0);
+    }
+
+    #[test]
+    fn a_delayed_midi_tap_does_not_reorder_a_newer_local_tap() {
+        let mut m = Metronome::new();
+        let start = Instant::now();
+        m.tap_at(start);
+        m.tap_at(start + Duration::from_millis(500));
+        m.tap_at(start + Duration::from_millis(250)); // queued before the local tap
+        m.tap_at(start + Duration::from_millis(500)); // duplicate timestamp
+        m.tap_at(start + Duration::from_secs(1));
+        assert_eq!(m.bpm, 120.0);
     }
 
     #[test]
