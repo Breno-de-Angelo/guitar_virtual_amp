@@ -258,10 +258,10 @@ pub(super) fn shots(dir: &Path, scratch: &Path) {
                     );
                     // Capture the actual invitation in both layouts before
                     // accepting it. No output callbacks run while resizing.
-                    for (size, layout) in [(WIDE, "wide"), (PHONE, "phone")] {
+                    for (size, layout) in [(WIDE, "wide"), (PHONE, "phone"), (MID, "720")] {
                         h.set_size(size);
                         h.run_steps(3);
-                        if layout == "phone" {
+                        if layout != "wide" {
                             h.get_by_label(&use_timing).scroll_to_me();
                             h.run_steps(12);
                         }
@@ -316,10 +316,10 @@ pub(super) fn shots(dir: &Path, scratch: &Path) {
             } else {
                 tr("Check bass octaves", "Conferir oitavas do baixo")
             };
-            for (size, layout) in [(WIDE, "wide"), (PHONE, "phone")] {
+            for (size, layout) in [(WIDE, "wide"), (PHONE, "phone"), (MID, "720")] {
                 h.set_size(size);
                 h.run_steps(3);
-                if layout == "phone" {
+                if layout != "wide" {
                     h.get_by_label(focus).scroll_to_me();
                 }
                 h.run_steps(12);
@@ -332,13 +332,29 @@ pub(super) fn shots(dir: &Path, scratch: &Path) {
             if !drums {
                 player.pause();
                 h.state_mut().set_page(Page::Settings);
-                for (size, layout) in [(WIDE, "wide"), (PHONE, "phone")] {
+                for (size, layout) in [(WIDE, "wide"), (PHONE, "phone"), (MID, "720")] {
                     h.set_size(size);
                     h.run_steps(3);
-                    h.get_all_by_label(tr("⏱ Latency and analysis", "⏱ Latência e análise"))
+                    let latency = tr("⏱ Latency and analysis", "⏱ Latência e análise");
+                    let one_click = h
+                        .query_all_by_role_and_label(egui::accesskit::Role::Button, latency)
                         .next()
-                        .expect("latency index")
-                        .click();
+                        .map(|n| n.rect());
+                    if layout != "720" {
+                        h.get_all_by_label(latency).next().expect("latency index").click();
+                    } else if one_click.is_some_and(|r| egui::Rect::from_min_size(egui::Pos2::ZERO, size).contains_rect(r)) {
+                        h.get_all_by_role_and_label(egui::accesskit::Role::Button, latency).next().unwrap().click();
+                    } else {
+                        // The one-click buttons only appear while they fit: use the section search.
+                        h.get_by_role_and_label(egui::accesskit::Role::Button, tr("Find section…", "Buscar seção…")).click();
+                        h.run_steps(2);
+                        h.get_all_by_role_and_label(egui::accesskit::Role::Button, latency)
+                            .last()
+                            .expect("latency entry in the section search")
+                            .click_accesskit();
+                        h.run_steps(2);
+                        h.key_press(egui::Key::Escape); // close the popup before the shot
+                    }
                     h.run_steps(8);
                     h.get_by_label(tr("Reduce speaker bleed", "Reduzir vazamento das caixas"))
                         .scroll_to_me();

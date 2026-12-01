@@ -8,7 +8,7 @@
 //! the download page's screenshots instead (`site_shots`). Use
 //! `OUT_DIR preset_board "Factory name"` for a single board at desktop
 //! and phone sizes in both themes.
-//! `midi` exercises MIDI learn on the Settings page in both languages, themes and sizes.
+//! `midi` exercises MIDI learn on the Settings page in both languages, themes and all three sizes.
 //! the download page's screenshots instead (`site_shots`). `onboarding` or
 //! `onboarding_<substring>` opts into the setup wizard matrix instead.
 //! `practice_inputs` renders played bass and drum studies and their settings, no tab file needed.
@@ -39,6 +39,8 @@ use guitar_core::shared::settings::{AppSettings, PresetRef, StaffView, ThemePref
 const WIDE: egui::Vec2 = egui::vec2(1280.0, 820.0);
 /// A typical phone, in dp.
 const PHONE: egui::Vec2 = egui::vec2(390.0, 844.0);
+/// A small tablet or half-width desktop window, between the two above.
+const MID: egui::Vec2 = egui::vec2(720.0, 820.0);
 
 struct Shot {
     name: &'static str,
@@ -149,7 +151,7 @@ fn spotify_extras_shots(dir: &Path, scratch: &Path) {
     demo_tab_named(&tabs, "Paper Satellites", "Small Hours");
     for scene in ["liked", "search", "devices", "lookup", "permission", "ready", "queued", "order"] {
         for (theme, theme_name) in [(ThemePref::Dark, "dark"), (ThemePref::Light, "light")] {
-            for (size, size_name) in [(WIDE, "wide"), (PHONE, "phone")] {
+            for (size, size_name) in [(WIDE, "wide"), (PHONE, "phone"), (MID, "720")] {
                 let name = format!("spotify_extras_{scene}_{theme_name}_{size_name}");
                 let mut settings = AppSettings::default();
                 settings.ui.theme = theme;
@@ -269,7 +271,7 @@ mod midi_fixture {
     pub(super) fn render(dir: &Path, filter: &str) {
         for (lang, language) in [(LanguagePref::English, "en"), (LanguagePref::Portuguese, "pt")] {
             for (theme, shade) in [(ThemePref::Dark, "dark"), (ThemePref::Light, "light")] {
-                for (size, layout) in [(WIDE, "wide"), (PHONE, "narrow")] {
+                for (size, layout) in [(WIDE, "wide"), (PHONE, "narrow"), (MID, "720")] {
                     let name = format!("midi_{language}_{shade}_{layout}");
                     let lost = format!("midi_cable_{language}_{shade}_{layout}");
                     if !name.contains(filter) && !lost.contains(filter) { continue; }
@@ -896,10 +898,10 @@ fn main() {
     }
     if filter == "uiux_matrix" {
         // The everyday QA set: identical page states across both themes,
-        // at both supported layouts. Language still comes from GVA_SNAPSHOT_LANG.
+        // at phone, 720 pt and desktop widths. Language still comes from GVA_SNAPSHOT_LANG.
         for page in Page::ALL {
             for (theme, color) in [(ThemePref::Dark, "dark"), (ThemePref::Light, "light")] {
-                for (size, layout) in [(WIDE, "desktop"), (PHONE, "phone")] {
+                for (size, layout) in [(WIDE, "desktop"), (PHONE, "phone"), (MID, "720")] {
                     let mut settings = AppSettings::default();
                     settings.ui.theme = theme;
                     if page == Page::Pedalboard {

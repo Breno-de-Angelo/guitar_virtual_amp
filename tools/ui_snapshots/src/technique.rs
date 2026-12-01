@@ -21,7 +21,7 @@ use guitar_core::shared::settings::{AppSettings, PresetRef, ThemePref};
 use guitar_core::shared::tab::export::score_to_gp5;
 use guitar_core::shared::tab::model::{Bend, MasterBar, Score, ScoreTrack, TICKS_PER_QUARTER, TabBeat, TabNote, TrackBar};
 
-use crate::{PHONE, WIDE, language, save};
+use crate::{MID, PHONE, WIDE, language, save};
 
 type App = Harness<'static, AudioApp>;
 const BPM: f64 = 120.0;
@@ -310,7 +310,7 @@ pub(super) fn shots(dir: &Path, scratch: &Path, filter: &str) {
     let lang = language();
     let suffix = if lang == LanguagePref::Portuguese { "pt" } else { "en" };
     let di = guitar_di(f64::from(GLOBAL_CONFIG.sample_rate), study, false);
-    for (layout, size) in [("wide", WIDE), ("phone", PHONE)] {
+    for (layout, size) in [("wide", WIDE), ("phone", PHONE), ("720", MID)] {
         for (mode, theme) in [("dark", ThemePref::Dark), ("light", ThemePref::Light)] {
             let mut settings = AppSettings::default();
             settings.ui.theme = theme;

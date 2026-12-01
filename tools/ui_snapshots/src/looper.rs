@@ -187,7 +187,7 @@ pub(super) fn shots(dir: &Path, scratch: &Path) {
     )
     .unwrap();
     for (theme, theme_slug) in [(ThemePref::Dark, "dark"), (ThemePref::Light, "light")] {
-        for (size, size_slug) in [(WIDE, "wide"), (PHONE, "phone")] {
+        for (size, size_slug) in [(WIDE, "wide"), (PHONE, "phone"), (MID, "720")] {
             let mut settings = AppSettings::default();
             settings.ui.language = language();
             settings.ui.theme = theme;

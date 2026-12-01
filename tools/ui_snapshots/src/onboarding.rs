@@ -7,7 +7,7 @@ use eframe::egui::Vec2;
 use guitar_core::shared::i18n::LanguagePref;
 use guitar_core::shared::settings::{AppSettings, ThemePref};
 
-use super::{PHONE, WIDE, language, offline_harness, save};
+use super::{MID, PHONE, WIDE, language, offline_harness, save};
 
 /// Like `site`, this group does not change the unfiltered set of app pages.
 pub(super) fn selection(filter: &str) -> Option<&str> {
@@ -39,7 +39,7 @@ fn plan(lang: &str, needle: &str) -> Vec<Capture> {
         (5, "finish", false),
     ] {
         for (theme, palette) in [(ThemePref::Dark, "dark"), (ThemePref::Light, "light")] {
-            for size in [PHONE, WIDE] {
+            for size in [PHONE, MID, WIDE] {
                 let (w, h) = (size.x, size.y);
                 let suffix = format!("{step:02}_{label}_{lang}_{palette}_{w:.0}x{h:.0}");
                 if suffix.contains(needle) {
@@ -328,9 +328,9 @@ mod tests {
         let mut names = HashSet::new();
         for lang in ["en", "pt"] {
             let captures = plan(lang, "");
-            assert_eq!(captures.len(), 28);
+            assert_eq!(captures.len(), 42);
             for theme in [ThemePref::Dark, ThemePref::Light] {
-                for size in [PHONE, WIDE] {
+                for size in [PHONE, MID, WIDE] {
                     let views: Vec<_> = captures
                         .iter()
                         .filter(|s| s.theme == theme && s.size == size)
@@ -362,7 +362,10 @@ mod tests {
             assert_eq!(selection(filter), None);
         }
         assert_eq!(selection("onboarding"), Some(""));
-        assert_eq!(plan("en", selection("onboarding_no_audio").unwrap()).len(), 4);
+        assert_eq!(plan("en", selection("onboarding_no_audio").unwrap()).len(), 6);
+        let mid = plan("en", selection("onboarding_720x820").unwrap());
+        assert_eq!(mid.len(), 14);
+        assert!(mid.iter().all(|c| c.size == MID && c.name.ends_with("_720x820")));
         let name = "onboarding_03_latency_pt_light_390x844";
         let needle = selection(name).unwrap();
         let captures = plan("pt", needle);
