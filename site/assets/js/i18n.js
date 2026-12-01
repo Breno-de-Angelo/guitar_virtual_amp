@@ -8,7 +8,7 @@ window.GVA_I18N = {
   pt: {
     pageTitle: "Guitar Virtual Amp: efeitos, tablaturas e prática para guitarra, grátis",
     pageDescription:
-      "Amplificador e efeitos de guitarra grátis e de código aberto para Windows, macOS, Linux e Android: 18 pedais, capturas NAM, afinador, player de tablaturas Guitar Pro com modo prática e tablatura automática.",
+      "Amplificador e efeitos de guitarra grátis e de código aberto para Windows, macOS, Linux e Android: 24 pedais, capturas NAM, afinador, player de tablaturas Guitar Pro com modo prática e tablatura automática.",
     skip: "Pular para o conteúdo",
     navLabel: "Seções",
     navFeatures: "Recursos",
@@ -27,30 +27,30 @@ window.GVA_I18N = {
     altPedals: "A pedaleira: pedais Noise Gate, Distortion, Amp e Cabinet com knobs e LEDs de bypass",
     featuresTitle: "Tudo o que um ensaio precisa",
     featuresLead: "Roda no seu computador ou celular, funciona offline e não pede conta.",
-    fPedalsT: "18 pedais de efeito",
+    fPedalsT: "24 pedais de efeito",
     fPedalsD:
-      "Amp, distorção, compressor, delay, reverb, chorus, wah, oitavador, looper e mais, como pedais de verdade com knobs e footswitch. Arraste para qualquer ordem, compare dois timbres com A/B e desfaça qualquer mudança.",
+      "Amp, distorção, fuzz, compressor, tape echo, spring reverb, chorus, wah, envelope filter, EQ paramétrico, looper e mais, como pedais de verdade com knobs e footswitch. Arraste para qualquer ordem, compare dois timbres com A/B e desfaça qualquer mudança.",
     fNamT: "Capturas NAM e IRs",
     fNamD:
       "Carregue capturas do Neural Amp Modeler de amplificadores e pedais reais e respostas de impulso de caixas. Procure e baixe do TONE3000 sem sair do app.",
     fPresetsT: "Presets e setlists",
     fPresetsD:
-      "20 timbres de fábrica, do jazz limpo ao djent, e os seus, marcados por música e artista. Percorra um setlist com as setas ou um footswitch MIDI.",
+      "25 timbres de fábrica, do jazz limpo ao djent, e os seus, marcados por música e artista. Percorra um setlist com as setas ou um footswitch MIDI.",
     fTunerT: "Afinador e metrônomo",
     fTunerD:
       "Afinador com 15 afinações e o braço da guitarra, e um metrônomo preciso com tap tempo que também sincroniza seus delays com o tempo.",
     fTabsT: "Player de tablaturas com modo prática",
     fTabsD:
-      "Abra arquivos do Guitar Pro (GP3 a GP8) em tablatura e partitura, ouça com um sintetizador ou a gravação original, repita compassos e deixe o treino de velocidade subir o andamento. O modo prática marca cada nota que você toca em verde ou vermelho.",
+      "Abra arquivos do Guitar Pro (GP3 a GP8) em tablatura e partitura, ouça com um sintetizador ou a gravação original, repita compassos e deixe o treino de velocidade subir o andamento. O modo prática marca cada nota que você toca em verde ou vermelho, mostra se você adiantou ou atrasou e pode avaliar bends, slides e vibrato, na guitarra, no baixo ou na bateria. Corrija uma tablatura no editor e salve como um arquivo novo.",
     fTranscribeT: "Tablatura automática",
     fTranscribeD:
       "Transforme um arquivo de áudio ou uma busca no YouTube numa tablatura: o app separa os instrumentos, encontra os tempos e escreve faixas de guitarra, baixo, teclado e voz, com bends, slides e palm mutes.",
     fToolsT: "Gravador e analisador",
     fToolsD:
-      "Grave sua guitarra ou a mixagem inteira em WAV com um clique. Veja seu sinal num osciloscópio e num espectro, antes ou depois dos pedais.",
+      "Grave sua guitarra ou a mixagem inteira em WAV com um clique, guarde o sinal seco para fazer re-amp depois e sobreponha ideias num looper de quatro camadas. Veja seu sinal num osciloscópio e num espectro, antes ou depois dos pedais.",
     fMoreT: "Feito para equipamento de verdade",
     fMoreD:
-      "Escolha os dispositivos de áudio e o buffer, meça a latência real, mapeie footswitches e pedais de expressão MIDI, e use em português ou inglês, no tema escuro ou claro.",
+      "Uma checagem de som na primeira execução configura a entrada, os alto-falantes e o buffer. Meça a latência real, mapeie footswitches e pedais de expressão MIDI, e use em português ou inglês, no tema escuro ou claro.",
     screensTitle: "Veja antes de instalar",
     screensLead: "Telas reais do app, no tema que o seu sistema usa.",
     tourLabel:

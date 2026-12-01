@@ -7,9 +7,10 @@ its own guide, [transcription.md](transcription.md), and the TONE3000 and Spotif
 
 ## Features
 
-- **18 effect pedals**, chained in any order: amp, cabinet, chorus, compressor, delay,
-  distortion, EQ, flanger, looper, low-pass filter, NAM model, noise gate, octaver, phaser,
-  pitch shifter, reverb, tremolo and wah.
+- **24 effect pedals**, chained in any order: amp, cabinet, chorus, compressor, delay,
+  distortion, envelope filter, EQ, flanger, fuzz, harmonic tremolo, looper, low-pass filter,
+  NAM model, noise gate, octaver, parametric EQ, phaser, pitch shifter, reverb, spring reverb,
+  tape echo, tremolo and wah.
 - **NAM Model pedal** that runs [Neural Amp Modeler](https://www.neuralampmodeler.com/) captures
   (`.nam` WaveNet and LSTM captures, A1 and most A2 files) through the pure-Rust [nam-rs](https://github.com/OpenSauce/nam-rs)
   runtime, with input/output gain and loudness normalization.
@@ -22,7 +23,7 @@ its own guide, [transcription.md](transcription.md), and the TONE3000 and Spotif
   colored by effect family. Add pedals from a menu grouped by family (they land in the usual
   signal-chain order), drag them to reorder, duplicate, reset or collapse them, flip between two
   sounds with **A/B**, and undo/redo every edit (Ctrl+Z / Ctrl+Shift+Z).
-- **20 factory presets** (clean jazz, blues crunch, metal djent, shoegaze wall, surf rock, …),
+- **25 factory presets** (clean jazz, blues crunch, metal djent, shoegaze wall, surf tank, velvet fuzz, …),
   plus saving and loading your own, with search, song/artist tags and a **setlist** you walk with
   the top-bar arrows, PageUp/PageDown or a MIDI footswitch. The Presets page keeps your presets,
   the tones estimated from transcribed songs (grouped by song) and the factory ones apart, and
@@ -34,9 +35,18 @@ its own guide, [transcription.md](transcription.md), and the TONE3000 and Spotif
   quarter, eighth, dotted-eighth or triplet notes.
 - **Master section**: input and output level meters with clip lights, input gain, master volume
   and mute in the top bar; the app warns when the input clips.
-- **Recorder**: record the processed guitar (or everything you hear) to WAV with one button.
-- **MIDI footswitches and expression pedals** (desktop): MIDI learn for pedal bypass, next/previous
-  preset, setlist slots by program change, mute, tap tempo, metronome, looper and master volume.
+- **Recorder**: record the processed guitar (or everything you hear) to WAV with one button. Guitar
+  takes also keep the dry DI, so you can **re-amp** a take through the current pedalboard into a new
+  file without replacing the original.
+- **Looper** pedal: a base loop plus three overdubs with per-layer level, mute and undo/redo, takes of
+  1, 2 or 4 bars that can start on the next downbeat, reverse and half-speed, and WAV export. Loops
+  live only for the session: export before quitting.
+- **Sound check** on first run (and from Settings or F1): language, guitar input and channel, a quiet
+  speaker test, a measured buffer size, optional practice latency calibration and five starter tones.
+- **MIDI footswitches and expression pedals** (desktop): a profile per device with MIDI learn for
+  pedal bypass, next/previous preset, banked setlist slots by program change, mute, tap tempo,
+  metronome, looper and master volume; latching or momentary switches, ranged expression on pedal
+  knobs, levels and tempo, MIDI clock for the metronome, delay and tremolo, and JSON profile export.
 - **Analyzer** page: a triggered oscilloscope (a held note stands still) and a log-frequency
   spectrum in dBFS with peak hold and freeze, of the dry guitar or the processed one.
 - **Dark, light or system theme** and UI scaling; on narrow screens (phones) the navigation moves
@@ -62,10 +72,19 @@ its own guide, [transcription.md](transcription.md), and the TONE3000 and Spotif
   **Latency calibration** on the Settings page measures the real round trip with a pulse through
   your speakers and microphone (or a loopback cable). It checks pitch (chords included) within a timing tolerance,
   compensating the audio latency. Octave errors and the same note on another string count
-  as right; a note held from the previous beat also counts (there's no onset detection yet).
+  as right, but a note written as a new pick needs a new attack: a string still ringing from
+  the previous beat is a miss. Each attack shows how early or late it was, and muted chugs are
+  scored by rhythm. Optional checks grade bends, slides, vibrato, harmonics, dead and ghost
+  notes and legato; bass tracks are checked in the written octave, and drum tracks are played
+  on a pad, a microphone, the J key or by touch.
 - **Tone suggestion** for the selected tab track: your own presets tagged with the song or
   artist, plus a factory preset picked from the track's instrument, name, tuning and palm
   muting. It's a starting point, not a copy of the recorded tone.
+  For GP6-8 files the track's own amp and effects can be applied to the pedalboard as an
+  undoable edit (opening a tab never changes the board by itself).
+- **Tab editor**: on a paused GP5 tab, correct frets, fingering, rhythm and techniques with
+  undo/redo, then save a separate, numbered GP5 that keeps the recording in sync. Files with
+  content the editor can't keep are refused rather than saved with losses.
 - **Automatic tablature** from your own audio files, offline: BS-RoFormer or Demucs separates
   the instruments, an optional lead/rhythm model takes the solo guitar out of the guitar stem,
   guitars on different sides of the stereo mix become separate tracks, piano, strings/synth

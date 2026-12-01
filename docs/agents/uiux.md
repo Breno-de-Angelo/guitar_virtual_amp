@@ -4,7 +4,7 @@ Baseline: `319ac4c`. Scope: visual/interaction design; no DSP, account, file for
 
 ## Audit protocol and progress
 
-`tools/ui_snapshots` now has a `matrix` filter. Each locale gets the same seven pages plus the Transcribe form, shortcuts and open Practice/Loop panels. It uses a seeded library, Metal High Gain, a generated original GP5 and 110 Hz synthetic tuner/analyzer input. Phone 390×844, first rail width 720×820, desktop 1280×820; dark and light, 1 px/pt. `GVA_SNAPSHOT_LANG=en|pt` selects language. The renderer runs offline with the no-device banner intentionally visible. No account sign-in, downloads or playback required. The baseline app source was frozen before edits to avoid comparing against a moving target.
+`tools/ui_snapshots` now has a `matrix` filter. (After the integration merge this set is still `matrix`, from `tools/ui_snapshots/src/matrix.rs`; the filter named `uiux_matrix` is the app agent's separate 7 pages × 2 themes × 2 sizes set, renamed during the merge. The merge commit 3530f15 describes the two the other way round.) Each locale gets the same seven pages plus the Transcribe form, shortcuts and open Practice/Loop panels. It uses a seeded library, Metal High Gain, a generated original GP5 and 110 Hz synthetic tuner/analyzer input. Phone 390×844, first rail width 720×820, desktop 1280×820; dark and light, 1 px/pt. `GVA_SNAPSHOT_LANG=en|pt` selects language. The renderer runs offline with the no-device banner intentionally visible. No account sign-in, downloads or playback required. The baseline app source was frozen before edits to avoid comparing against a moving target.
 
 Source audit (before, separate from screenshot observations):
 

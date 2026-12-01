@@ -16,8 +16,8 @@ GVA_SNAPSHOT_LANG=pt cargo run -- /tmp/matrix-pt matrix   # identical local fixt
 cargo run -- /tmp/matrix-en batch-error  # real batch failure panel; offline, both themes and all three widths
 GVA_SNAPSHOT_TAB=/path/song.gp5 cargo run -- snapshots tabs_loaded   # tab, notation and both views
 GVA_SNAPSHOT_LANG=pt cargo run -- /tmp/shots_pt          # in Portuguese (default English)
-cargo run -- /tmp/matrix_en matrix                       # 7 pages × 2 themes × 2 sizes
-GVA_SNAPSHOT_LANG=pt cargo run -- /tmp/matrix_pt matrix   # the same 28 page states in Portuguese
+cargo run -- /tmp/pages_en uiux_matrix                   # 7 pages × 2 themes × 2 sizes (the app agent's QA set)
+GVA_SNAPSHOT_LANG=pt cargo run -- /tmp/pages_pt uiux_matrix   # the same 28 page states in Portuguese
 cargo run -- /tmp/dense tabs_dense                       # original 16th-note GP5, 2 themes × 2 sizes
 cargo run -- /tmp/form transcribe_form                    # expanded form and model warnings at both sizes
 cargo run -- /tmp/missing tabs_unavailable                # disconnected library folder, not an empty library

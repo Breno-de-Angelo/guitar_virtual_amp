@@ -22,12 +22,15 @@ a tuner and a Guitar Pro tab player that listens to you practice.
 
 ## Features
 
-- **18 effect pedals** in any order, as stompboxes with knobs and footswitches, with A/B and undo.
+- **24 effect pedals** in any order, as stompboxes with knobs and footswitches, with A/B and undo.
 - **NAM captures and speaker IRs**, loaded from disk or browsed on [TONE3000](https://www.tone3000.com).
-- **20 factory presets** plus your own, tagged by song, and setlists for MIDI footswitches.
-- **Tuner and metronome**, recorder, oscilloscope and spectrum.
+- **25 factory presets** plus your own, tagged by song, and setlists for MIDI footswitches.
+- **Tuner and metronome**, a four-layer **looper**, a recorder that keeps the DI for re-amping,
+  oscilloscope and spectrum, and a first-run **Sound check** for the input, speakers and buffer.
 - **Tab player** for Guitar Pro files (GP3 to GP8): tab and notation, synth or original recording,
-  loops, a speed trainer and a **practice mode** that marks every note you play right or wrong.
+  loops, a speed trainer and a **practice mode** that marks every note you play right or wrong,
+  shows how early or late each attack was and can check bends, slides and vibrato; bass and drum
+  tracks too. Correct a tab in the **tab editor** and save it as a new GP5.
 - **Automatic tablature** from an audio file or a YouTube search, offline.
 - English and Portuguese, dark and light themes, a phone layout with touch-size controls.
 
