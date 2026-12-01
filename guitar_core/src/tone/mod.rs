@@ -283,8 +283,16 @@ pub struct Estimate {
 /// Factory presets that make sense as a static guitar tone (the looper
 /// records and replays, the pitch shifter changes the notes).
 fn preset_candidates() -> Vec<crate::shared::preset::Preset> {
+    // Benchmarks only: GVA_TONE_EXCLUDE_PRESETS="A,B" leaves those factory presets out.
+    #[cfg(test)]
+    let excluded: Vec<String> = std::env::var("GVA_TONE_EXCLUDE_PRESETS")
+        .map(|v| v.split(',').map(|s| s.trim().to_string()).collect())
+        .unwrap_or_default();
+    #[cfg(not(test))]
+    let excluded: Vec<String> = Vec::new();
     crate::shared::factory_presets::factory_presets()
         .into_iter()
+        .filter(|p| !excluded.contains(&p.name))
         .filter(|p| {
             !p.pedals.iter().any(|i| {
                 matches!(
