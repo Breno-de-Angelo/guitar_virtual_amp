@@ -332,8 +332,14 @@ impl Onboarding {
                     {
                         nav = Some(Nav::Later);
                     }
-                    if wide {
-                        ui.label(tr("Every check is optional.", "Todas as verificações são opcionais."));
+                    // Only when it fits on the row: wrapped, it lands under the step rail.
+                    let hint = tr("Every check is optional.", "Todas as verificações são opcionais.");
+                    let font = egui::TextStyle::Body.resolve(ui.style());
+                    let hint_width = ui.fonts(|f| f.layout_no_wrap(hint.to_owned(), font, egui::Color32::WHITE).size().x);
+                    // A wrapping row reports its full width as available; measure what's left of it.
+                    let left = ui.max_rect().right() - ui.cursor().min.x - ui.spacing().item_spacing.x;
+                    if wide && left >= hint_width {
+                        ui.label(hint);
                     }
                 });
             });

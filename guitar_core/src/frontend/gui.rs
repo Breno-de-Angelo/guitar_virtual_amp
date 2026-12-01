@@ -820,7 +820,7 @@ impl AudioApp {
             self.step_preset(-1);
         }
         let dirty = self.preset_dirty();
-        let name = self.current_preset.as_ref().map(|c| c.name.clone()).unwrap_or_else(|| tr("No preset", "Nenhum preset").into());
+        let name = self.current_preset.as_ref().map(|c| c.name.clone()).unwrap_or_else(|| tr("No preset", "Sem preset").into());
         let label = RichText::new(format!("{name}{}", if dirty { " •" } else { "" })).strong();
         let label = if self.current_preset.is_some() { label.color(palette.accent) } else { label.color(palette.text_dim) };
         let kind = self.current_preset.as_ref().map_or(PresetKind::Own, |c| c.kind);
@@ -837,7 +837,8 @@ impl AudioApp {
             hover = format!("{name}\n{hover}");
         }
         let width = if ui.ctx().screen_rect().width() < style::NARROW_WIDTH {
-            // Four 48 pt icon targets, the stacked meter, and five 2 pt gaps.
+            // Four 48 pt icon targets, the stacked meter, and five 2 pt gaps
+            // (on phones 💾 lives in the "…" menu, or the bar takes two rows).
             (ui.max_rect().width() - 4.0 * style::TOUCH_TARGET - 70.0 - 10.0).clamp(62.0, 160.0)
         } else { 160.0 };
         let size = vec2(width, ui.spacing().interact_size.y);
@@ -855,7 +856,7 @@ impl AudioApp {
         } else {
             tr("Save the edited chain as a new preset of yours (Ctrl+S)", "Salvar a cadeia alterada como um novo preset seu (Ctrl+S)")
         };
-        if dirty && style::icon_button(ui, egui::Button::new("💾"), save_hover).clicked() {
+        if dirty && !narrow && style::icon_button(ui, egui::Button::new("💾"), save_hover).clicked() {
             self.save_current_preset();
         }
     }
@@ -969,6 +970,13 @@ impl AudioApp {
         }
         let (more, _) = egui::containers::menu::MenuButton::from_button(button).ui(ui, |ui| {
             ui.set_min_width(240.0);
+            if self.preset_dirty() {
+                if ui.button(tr("💾 Save the preset (Ctrl+S)", "💾 Salvar o preset (Ctrl+S)")).clicked() {
+                    self.save_current_preset();
+                    ui.close();
+                }
+                ui.separator();
+            }
             let rec = if self.recorder.is_recording() { tr("⏹ Stop recording", "⏹ Parar a gravação") } else { tr("⏺ Record", "⏺ Gravar") };
             if ui.button(rec).clicked() {
                 self.toggle_recording();

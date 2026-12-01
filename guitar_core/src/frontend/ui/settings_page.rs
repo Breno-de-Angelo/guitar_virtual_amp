@@ -155,7 +155,8 @@ fn section_navigation(ui: &mut Ui, query: &mut String) -> Option<Section> {
                         field.request_focus();
                     }
                 } else {
-                    egui::ScrollArea::vertical().max_height(ui.spacing().combo_height).show(ui, |ui| {
+                    // Room for every section: a hidden last entry gives no hint that the list scrolls.
+                    egui::ScrollArea::vertical().max_height(ui.ctx().screen_rect().height() * 0.6).show(ui, |ui| {
                         for (i, section) in results.enumerate() {
                             if ui.button(section.title()).clicked() || (enter && i == 0) {
                                 jump = Some(section);
@@ -577,12 +578,16 @@ impl SettingsPage {
 
 }
 
+/// Key names are written on the keyboard in English except the space bar.
+fn key_label(keys: &str) -> &str {
+    if keys == "Space" { tr("Space", "Espaço") } else { keys }
+}
 pub fn shortcuts_grid(ui: &mut Ui) {
     let palette = Palette::of(ui.ctx());
     // Two columns don't fit on a phone: keys above what they do.
     if ui.available_width() < 480.0 {
         for &(keys, en, pt) in SHORTCUTS {
-            ui.label(RichText::new(keys).monospace().color(palette.accent));
+            ui.label(RichText::new(key_label(keys)).monospace().color(palette.accent));
             ui.label(if crate::shared::i18n::is_portuguese() { pt } else { en });
             ui.add_space(style::space::XS);
         }
@@ -590,7 +595,7 @@ pub fn shortcuts_grid(ui: &mut Ui) {
     }
     egui::Grid::new(ui.id().with("shortcuts")).num_columns(2).spacing([16.0, 4.0]).show(ui, |ui| {
         for &(keys, en, pt) in SHORTCUTS {
-            ui.label(RichText::new(keys).monospace().color(palette.accent));
+            ui.label(RichText::new(key_label(keys)).monospace().color(palette.accent));
             ui.label(if crate::shared::i18n::is_portuguese() { pt } else { en });
             ui.end_row();
         }

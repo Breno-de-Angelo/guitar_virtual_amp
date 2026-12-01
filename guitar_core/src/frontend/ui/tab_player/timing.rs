@@ -135,7 +135,7 @@ pub(super) fn live(ui: &mut Ui, current: &TimingSummary, last_pass: Option<&Timi
         let title = if settling { tr("Finishing pass…", "Concluindo a passada…") } else { tr("Live timing", "Tempo dos ataques") };
         summary_row(ui, title, current);
     } else if last_pass.is_none() {
-        ui.label(tr("Play along to measure how early or late you pick.", "Toque junto para medir quanto cada ataque adianta ou atrasa."));
+        ui.label(tr("Play along to measure how early or late each attack is.", "Toque junto para medir quanto cada ataque adianta ou atrasa."));
     }
     if let Some(pass) = last_pass {
         summary_row(ui, tr("Last loop pass", "Última passada do loop"), pass);

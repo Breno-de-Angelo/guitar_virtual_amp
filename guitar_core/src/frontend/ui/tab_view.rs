@@ -919,7 +919,8 @@ fn paint_tab_bar(staff: &TabStaff, hover: Option<Pos2>) -> Option<NoteKey> {
                     timing_marker(painter, rect, *ms, palette.text);
                 }
                 if let Some(hit) = mark && staff.techniques.is_some_and(|set| set.contains(&key)) {
-                    super::practice_technique::badge(painter, pos2(rect.left() - 5.0, y - 3.5), hit, color, palette.note_bg);
+                    // Above the box's corner: the timing chevron sits left of the fret.
+                    super::practice_technique::badge(painter, pos2(rect.left() - 2.0, rect.top() - 3.0), hit, color, palette.note_bg);
                 }
                 painter.galley(rect.min + vec2(1.0, -1.0), galley, color);
                 if track.percussion {

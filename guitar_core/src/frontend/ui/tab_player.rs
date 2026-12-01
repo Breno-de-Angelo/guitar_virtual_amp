@@ -1952,7 +1952,9 @@ impl TabPlayerPanel {
                     trf!("History: best {:.0}% · {runs}", "Histórico: melhor {:.0}% · {runs}", best * 100.0)
                 } else { trf!("History: {runs}", "Histórico: {runs}") };
                 ui.label(RichText::new(text).color(palette.text_dim));
-                ui.separator();
+                if !weak.is_empty() {
+                    ui.separator();
+                }
             }
             if !weak.is_empty() {
                 ui.label(tr("Hardest bars:", "Compassos mais difíceis:"));
