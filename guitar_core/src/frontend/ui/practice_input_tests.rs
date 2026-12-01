@@ -385,6 +385,58 @@ fn practice_calibration_recovers_mic_timing_without_moving_key_taps() {
 }
 
 #[test]
+fn drum_history_persists_one_rhythm_attempt_per_settled_group() {
+    let (mut panel, _setup, _rx, mut out) = prepared(true, false);
+    let mut settings = AppSettings::default();
+    panel.toggle_play(&mut settings);
+    // Kick + hat at 0, an extra in the rest, silence on beat 2, early hat on
+    // beat 3. Pause just after beat 4, before its window has settled.
+    for frame in 0..151 {
+        let mut input = [0.0; 480];
+        for sample in [990, 12_000, 46_956] {
+            if sample / 480 == frame {
+                input[sample % 480] = 0.9;
+            }
+        }
+        out.render(480);
+        panel.feed_input(&input, 0.0);
+    }
+    let session = &panel.practice.as_ref().unwrap().2;
+    let card: Vec<_> = session
+        .drum_results()
+        .map(|hit| hit.delta_ms.map(|ms| ms.round() as i16))
+        .collect();
+    assert_eq!(card, [Some(21), None, Some(-22)]);
+    assert_eq!(panel.practice_counts(), (3, 2));
+    assert_eq!(session.extra_drum_strokes(), 1);
+    panel.toggle_play(&mut settings); // Pause drains the run.
+    panel.set_practice(false, &mut settings); // No duplicate on disable.
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("settings.json");
+    crate::shared::settings::write_settings_to(&settings, &path).unwrap();
+    let restored: AppSettings =
+        serde_json::from_reader(std::fs::File::open(path).unwrap()).unwrap();
+    let record = restored
+        .practice_log
+        .get("fixture.gp5")
+        .expect("paused drum run saved");
+    assert_eq!(record.runs, 1);
+    let take = &record.timing.for_track(0, "Kit").next().unwrap().take;
+    let s = &take.summary;
+    assert_eq!(
+        (s.matched, s.judged, s.rhythm_hits, s.rhythm_total),
+        (2, 3, 2, 3)
+    );
+    assert_eq!(take.attempts.len(), card.len());
+    for (beat, (a, offset)) in take.attempts.iter().zip(card).enumerate() {
+        assert_eq!((a.bar, a.voice, a.beat, a.note), (0, 0, beat as u16, 0));
+        assert!(a.rhythm_only);
+        assert_eq!((a.offset_ms, a.outside_tolerance_ms), (offset, None));
+    }
+}
+
+#[test]
 fn practice_input_panel_times_mic_and_j_key_and_ignores_held_key_repeats() {
     let (mut panel, setup, rx, mut out) = prepared(true, true);
     let ctx = egui::Context::default();

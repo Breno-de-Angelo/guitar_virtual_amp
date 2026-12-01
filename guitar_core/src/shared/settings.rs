@@ -420,7 +420,7 @@ pub(crate) fn save_settings_checked(settings: &AppSettings) -> std::io::Result<(
 }
 
 #[cfg(test)]
-fn write_settings_to(settings: &AppSettings, path: &Path) -> io::Result<()> {
+pub(crate) fn write_settings_to(settings: &AppSettings, path: &Path) -> io::Result<()> {
     write_settings(path, settings, true)
 }
 

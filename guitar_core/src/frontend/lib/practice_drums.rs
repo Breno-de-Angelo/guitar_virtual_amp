@@ -472,6 +472,19 @@ impl DrumState {
                 lanes,
                 delta_ms,
             });
+            // All lanes share this judgement. Attribute the history row to the
+            // group's first score note, just like the trainer's group mark.
+            if let Some(&(key, _)) = beat.notes.first() {
+                s.run.record(crate::shared::practice_timing::NoteAttempt {
+                    bar: key.bar,
+                    voice: key.voice,
+                    beat: key.beat,
+                    note: key.note,
+                    rhythm_only: true,
+                    offset_ms: delta_ms.map(|ms| ms.round() as i16),
+                    outside_tolerance_ms: None,
+                });
+            }
             s.record(&beat, &vec![delta_ms.is_some(); beat.notes.len()]);
             if self.tail > 0 {
                 self.tail -= 1;
