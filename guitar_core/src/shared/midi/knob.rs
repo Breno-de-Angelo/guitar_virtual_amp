@@ -252,6 +252,9 @@ mod tests {
             let after = serde_json::to_value(&edited).unwrap();
             let (kind, params) = before.as_object().unwrap().iter().next().unwrap();
             for (field, old) in params.as_object().unwrap() {
+                // The looper's bar count is a discrete choice (free, 1, 2 or 4 bars), not a
+                // rotary: a CC sweep would pass through the invalid 3.
+                if (kind.as_str(), field.as_str()) == ("Looper", "bars") { continue; }
                 assert_eq!(
                     old != &after[kind][field],
                     old.is_number(),

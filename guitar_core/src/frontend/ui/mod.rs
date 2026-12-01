@@ -1,11 +1,13 @@
 pub mod analyzer;
 pub mod guitar_calibration;
+pub(crate) mod loop_station;
 pub mod metronome;
 pub mod music_glyphs;
 pub mod notation;
 pub mod pedalboard;
 pub mod pedals;
 pub mod presets;
+mod recording_library;
 pub mod settings_page;
 pub mod soundfont;
 pub mod spotify;

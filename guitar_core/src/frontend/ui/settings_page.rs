@@ -7,11 +7,12 @@ use std::sync::LazyLock;
 use eframe::egui::{self, RichText, Ui};
 
 use crate::backend::midi::MidiInputManager;
-use crate::backend::recorder::{Recording, list_recordings, recordings_dir};
-use crate::frontend::devices::DeviceManager;
+use crate::backend::song_player::SongPlayer;
+use crate::frontend::devices::{AudioStatus, DeviceManager};
 use crate::frontend::lib::latency::{LatencyProbe, ProbeState};
 use crate::frontend::style::{self, Palette};
 use super::midi_settings::MidiEditor;
+use crate::frontend::ui::recording_library::RecordingLibrary;
 use crate::shared::pedals::PedalInstance;
 use crate::shared::i18n::{LanguagePref, tr};
 use crate::shared::settings::{AppSettings, ThemePref};
@@ -35,16 +36,18 @@ pub const SHORTCUTS: &[(&str, &str, &str)] = &[
     ("F1", "Show these shortcuts", "Mostrar estes atalhos"),
 ];
 
-/// Opens a folder in the system file manager.
+/// Launches the file manager. The library waits for its exit on a worker.
+#[cfg(not(target_os = "android"))]
+pub(super) fn launch_folder(path: &std::path::Path) -> std::io::Result<std::process::Child> {
+    std::fs::create_dir_all(path)?;
+    let opener = if cfg!(windows) { "explorer" } else if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
+    std::process::Command::new(opener).arg(path).spawn()
+}
+
+/// Best-effort shortcut for the Settings file locations.
 #[cfg(not(target_os = "android"))]
 pub fn open_folder(path: &std::path::Path) {
-    let _ = std::fs::create_dir_all(path);
-    #[cfg(target_os = "linux")]
-    let _ = std::process::Command::new("xdg-open").arg(path).spawn();
-    #[cfg(target_os = "macos")]
-    let _ = std::process::Command::new("open").arg(path).spawn();
-    #[cfg(target_os = "windows")]
-    let _ = std::process::Command::new("explorer").arg(path).spawn();
+    let _ = launch_folder(path);
 }
 
 /// The page's sections, in order, for the index at the top.
@@ -229,12 +232,14 @@ fn level_row(
     changed
 }
 
-#[derive(Default)]
 pub struct SettingsPage {
     pub midi: MidiEditor,
-    recordings: Option<Vec<Recording>>,
+    // The app polls library jobs even while another page is open.
+    pub(crate) recordings: RecordingLibrary,
     /// Only filters the section picker for this session, not a saved setting.
     section_query: String,
+    /// A section another page asked to show (e.g. Recordings after a loop export).
+    pending_jump: Option<Section>,
 }
 
 /// What the page changed.
@@ -253,9 +258,22 @@ pub struct SettingsOutput {
 }
 
 impl SettingsPage {
-    /// Forget the cached recordings list (after a new recording).
+    pub fn new(player: SongPlayer) -> Self {
+        Self {
+            midi: MidiEditor::default(),
+            recordings: RecordingLibrary::new(player),
+            section_query: String::new(),
+            pending_jump: None,
+        }
+    }
+
+    pub(crate) fn show_recordings(&mut self) {
+        self.pending_jump = Some(Section::Recordings);
+    }
+
+    /// A finished take belongs on the newest page, even if a scan was in flight.
     pub fn invalidate_recordings(&mut self) {
-        self.recordings = None;
+        self.recordings.invalidate();
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -268,12 +286,14 @@ impl SettingsPage {
         midi: &mut MidiInputManager,
         probe: &LatencyProbe,
         muted: bool,
+        recording: bool,
     ) -> SettingsOutput {
         let palette = Palette::of(ui.ctx());
         let mut out = SettingsOutput::default();
         let mut save = false;
         let narrow = ui.ctx().screen_rect().width() < style::NARROW_WIDTH;
-        let mut jump_to = section_navigation(ui, &mut self.section_query);
+        let mut jump_to = section_navigation(ui, &mut self.section_query).or(self.pending_jump.take());
+        if jump_to.is_some_and(|s| s != Section::Recordings) { self.recordings.stop_preview(); }
         ui.add_space(style::space::XS);
         egui::ScrollArea::vertical().id_salt("settings_scroll").auto_shrink([false, false]).show(ui, |ui| {
             let mut section = |ui: &mut Ui, which: Section, body: &mut dyn FnMut(&mut Ui)| {
@@ -290,7 +310,12 @@ impl SettingsPage {
                 ui.add_space(style::space::M);
             };
 
-            section(ui, Section::Audio, &mut |ui| devices.ui(ui, chain, settings));
+            section(ui, Section::Audio, &mut |ui| {
+                if recording {
+                    ui.label(tr("Stop recording to change or restart audio devices.", "Pare a gravação para alterar ou reiniciar os dispositivos de áudio."));
+                }
+                ui.add_enabled_ui(!recording, |ui| devices.ui(ui, chain, settings));
+            });
 
             section(ui, Section::Latency, &mut |ui| {
                 ui.label(
@@ -445,7 +470,16 @@ impl SettingsPage {
                 save |= self.midi.ui(ui, &mut settings.ui.midi, &settings.ui.setlist, chain, midi);
             });
 
-            section(ui, Section::Recordings, &mut |ui| self.recordings_ui(ui));
+            section(ui, Section::Recordings, &mut |ui| {
+                let no_preview = if probe.running() || out.start_latency_probe {
+                    Some(tr("Playback is paused during latency measurement.", "A reprodução fica desativada durante a medição de latência."))
+                } else if !matches!(devices.status(), AudioStatus::Running | AudioStatus::NoInput) {
+                    Some(tr("Playback needs an output device. You can still organize and re-amp takes.", "Para ouvir, é preciso uma saída de áudio. Você ainda pode organizar e reamplificar as gravações."))
+                } else {
+                    None
+                };
+                self.recordings.ui(ui, chain, recording, no_preview);
+            });
 
             section(ui, Section::Shortcuts, &mut |ui| shortcuts_grid(ui));
 
@@ -508,45 +542,6 @@ impl SettingsPage {
         out
     }
 
-    fn recordings_ui(&mut self, ui: &mut Ui) {
-        let palette = Palette::of(ui.ctx());
-        let Some(dir) = recordings_dir() else {
-            ui.label(RichText::new(tr(
-                "Recording needs a data folder, which this platform doesn't have.",
-                "A gravação precisa de uma pasta de dados, que esta plataforma não tem.",
-            )).color(palette.text_dim));
-            return;
-        };
-        ui.label(
-            RichText::new(tr(
-                "Press ⏺ in the top bar (or Ctrl+R) to record. Takes are 16-bit mono WAV files.",
-                "Clique em ⏺ na barra superior (ou Ctrl+R) para gravar. As gravações são arquivos WAV mono de 16 bits.",
-            ))
-                .small()
-                .color(palette.text_dim),
-        );
-        ui.horizontal(|ui| {
-            #[cfg(not(target_os = "android"))]
-            if ui.button(tr("📂 Open folder", "📂 Abrir pasta")).clicked() {
-                open_folder(&dir);
-            }
-            if ui.button("🔄").on_hover_text(tr("Refresh", "Atualizar")).clicked() {
-                self.recordings = None;
-            }
-        });
-        let recordings = self.recordings.get_or_insert_with(|| list_recordings(&dir));
-        if recordings.is_empty() {
-            ui.label(RichText::new(tr("No recordings yet.", "Nenhuma gravação ainda.")).color(palette.text_dim));
-        }
-        for recording in recordings.iter().take(10) {
-            ui.horizontal(|ui| {
-                let name = recording.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                ui.label(RichText::new(name).monospace());
-                let secs = recording.duration_secs;
-                ui.label(RichText::new(format!("{}:{:04.1}", (secs / 60.0) as u64, secs % 60.0)).color(palette.text_dim));
-            });
-        }
-    }
 }
 
 pub fn shortcuts_grid(ui: &mut Ui) {

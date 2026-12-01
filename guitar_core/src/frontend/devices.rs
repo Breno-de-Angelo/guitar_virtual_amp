@@ -250,6 +250,7 @@ impl DeviceManager {
     /// stream is draining it: no device, or a switch in progress) the oldest
     /// pending chain is dropped to make room for this one.
     pub fn send_chain(&self, pedal_tx: &Sender<Vec<PedalInstance>>, chain: &[PedalInstance]) {
+        self.shared.controls.reclaim_board_updates();
         let mut message = chain.to_vec();
         for _ in 0..16 {
             match pedal_tx.try_send(message) {

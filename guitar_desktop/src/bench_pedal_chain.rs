@@ -16,6 +16,9 @@
 //! 240,000 samples including the input copy per block. Compare the mean (not
 //! the worst case) with the time to play one block at 48 kHz.
 
+#[path = "bench_pedal_chain/loop_station.rs"]
+mod loop_station;
+
 use std::time::Instant;
 
 use guitar_core::backend::pedals::pedal::PedalChain;
@@ -29,6 +32,8 @@ use guitar_core::shared::pedals::{
 
 const WARMUP_SAMPLES: usize = 48_000;
 const LEGACY_FRAMES: usize = 128;
+/// The app's default buffer size (the loop-station benchmark measures at it).
+const BLOCK_FRAMES: usize = LEGACY_FRAMES;
 const MEASURED_SAMPLES: usize = 48_000 * 5;
 
 fn legacy_chain() -> Vec<PedalInstance> {
@@ -126,6 +131,11 @@ fn main() {
         LEGACY_FRAMES,
     );
     bench("legacy chain (17 pedals)", legacy_chain(), LEGACY_FRAMES);
+    loop_station::bench();
+    loop_station::audit_recording_tap();
+    if std::env::var_os("GVA_BENCH_TAKES").is_some() {
+        loop_station::measure_reamp().expect("offline take benchmark");
+    }
 
     if let Ok(path) = std::env::var("NAM_MODEL") {
         match guitar_core::backend::pedals::nam::preload(&path) {

@@ -19,6 +19,7 @@ mod practice_timing;
 mod practice_focus;
 mod file_tone;
 mod tab_editor;
+mod looper;
 
 use std::path::{Path, PathBuf};
 
@@ -807,6 +808,11 @@ fn main() {
         std::env::set_var("XDG_DATA_HOME", scratch.join("data"));
     }
 
+    if filter == "looper" {
+        looper::shots(&dir, &scratch);
+        let _ = std::fs::remove_dir_all(&scratch);
+        return;
+    }
     if let Some(name) = board {
         for (size, layout) in [(WIDE, "wide"), (PHONE, "phone")] {
             for (theme, palette) in [(ThemePref::Dark, "dark"), (ThemePref::Light, "light")] {

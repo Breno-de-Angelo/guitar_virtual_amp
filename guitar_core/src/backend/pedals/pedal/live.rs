@@ -20,20 +20,20 @@ pub(super) enum Prepared {
 }
 
 impl Prepared {
-    pub(super) fn new(previous: Board, next: Board) -> Self {
+    pub(super) fn new(previous: Board, next: Board, live_loopers: bool) -> Self {
         // A pedal inserted, removed or moved changes a slot's kind: rebuild, and
         // let `install` carry stateful boxes (loopers, cabinets, NAM) across.
         if previous.len() != next.len()
             || previous.iter().zip(&next).any(|(a, b)| mem::discriminant(&a.description) != mem::discriminant(&b.description))
         {
-            return Self::Whole(PedalChain::from_description(next));
+            return Self::Whole(PedalChain::build(next, live_loopers));
         }
         let replacements = previous
             .iter()
             .zip(&next)
             .enumerate()
-            .filter(|(_, (a, b))| a.description != b.description)
-            .map(|(i, (_, b))| (i, PedalChain::build_pedal(b.description.clone())))
+            .filter(|(_, (a, b))| super::slot_changed(&a.description, &b.description))
+            .map(|(i, (_, b))| (i, PedalChain::build_pedal(b.description.clone(), live_loopers)))
             .collect();
         Self::Slots { next, replacements }
     }
@@ -108,7 +108,8 @@ impl LiveBoardUpdates {
                     match job {
                         Job::Recycle(old) => drop(old),
                         Job::Build(old, next) => {
-                            if result.send(Prepared::new(old, next)).is_err()
+                            // Only the live mono output stream owns this worker.
+                            if result.send(Prepared::new(old, next, true)).is_err()
                                 || garbage.recv().is_err()
                             {
                                 break;
@@ -176,6 +177,7 @@ mod tests {
         PedalDescription::Looper(LooperParams {
             command,
             max_loop_seconds: 1.0,
+            ..Default::default()
         })
         .into()
     }
