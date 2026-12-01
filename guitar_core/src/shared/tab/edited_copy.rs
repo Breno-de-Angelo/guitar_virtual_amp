@@ -95,6 +95,27 @@ fn original_header<'a>(mut raw: &'a [u8], before: &Song, version: &Version) -> R
     Ok(raw)
 }
 
+#[derive(Clone, Copy)]
+enum Ending {
+    Trailer,
+    None,
+    NoLastLineBreak,
+}
+
+/// Guitar Pro writes an unused voice as a single beat with the "empty"
+/// status, which the importer skips. Write it back the same way.
+fn fill_empty_voices(song: &mut Song) {
+    for track in &mut song.tracks {
+        for measure in &mut track.measures {
+            for voice in &mut measure.voices {
+                if voice.beats.is_empty() {
+                    voice.beats.push(Beat { status: guitarpro::BeatStatus::Empty, ..Beat::default() });
+                }
+            }
+        }
+    }
+}
+
 /// Cheap, in-memory preflight before offering an editable draft. Disk-only
 /// GP5 details and attachments are verified again on the save worker.
 pub(crate) fn check_supported(score: &Score) -> Result<(), String> {
@@ -235,18 +256,40 @@ fn edited_gp5(original: &Path, score: &Score) -> Result<Vec<u8>, String> {
         )
         .into());
     }
-    let original_model = gp5_song(&before)?;
+    // Two spellings of an empty voice: no beats (this app) or one beat with
+    // the "empty" status (Guitar Pro). Neither carries content.
+    let plain = gp5_song(&before)?;
+    let mut filled = plain.clone();
+    fill_empty_voices(&mut filled);
     // Song::write appends a zero i32 *after* write_measures. Some other
-    // editors end at the last measure. Verify the body in either case and
-    // keep the original trailer rather than treating it as voice data.
-    let (header, footer) = [4usize, 0].into_iter().find_map(|n| {
-        let (body, footer) = bytes.split_at_checked(bytes.len().checked_sub(n)?)?;
-        if footer.iter().any(|b| *b != 0) { return None; }
-        original_header(body, &original_model, &version).ok().map(|h| (h, footer))
-    }).ok_or_else(source_loss)?;
-    let mut saved = header.to_vec();
-    gp5_song(score)?.write_measures(&mut saved, &version).map_err(gp_error)?;
-    saved.extend_from_slice(footer);
+    // editors end at the last measure, and Guitar Pro even leaves out the
+    // last measure's line-break byte (readers default it to 0). Verify the
+    // body in each case and keep the original ending.
+    let padded = [bytes.as_slice(), &[0]].concat();
+    let ending = [Ending::Trailer, Ending::None, Ending::NoLastLineBreak].into_iter().find_map(|ending| {
+        let body: &[u8] = match ending {
+            Ending::Trailer => bytes.strip_suffix(&[0; 4])?,
+            Ending::None => &bytes,
+            Ending::NoLastLineBreak => &padded,
+        };
+        [false, true].into_iter().find_map(|fill| {
+            let model = if fill { &filled } else { &plain };
+            original_header(body, model, &version).ok().map(|h| (ending, fill, h.len()))
+        })
+    });
+    let (ending, fill, header_len) = ending.ok_or_else(source_loss)?;
+    let mut saved = bytes[..header_len].to_vec();
+    let mut song = gp5_song(score)?;
+    if fill {
+        fill_empty_voices(&mut song);
+    }
+    song.write_measures(&mut saved, &version).map_err(gp_error)?;
+    match ending {
+        Ending::Trailer => saved.extend_from_slice(&[0; 4]),
+        Ending::None => {}
+        // write_measures ends with that line-break byte (always 0 here).
+        Ending::NoLastLineBreak => { saved.pop(); }
+    }
     check_reloaded(score, &load_score_bytes(&saved, Some("gp5"))?)?;
     Ok(saved)
 }
@@ -586,6 +629,36 @@ mod tests {
         assert!(repo::list_tabs(&repo).iter().all(|(_, m)| m.origin == EDITED_ORIGIN));
     }
 
+    /// Guitar Pro writes an unused voice as one "empty" beat and ends the
+    /// file before the last line-break byte. Neither is content to lose.
+    #[test]
+    fn gp5_edits_accept_guitar_pro_empty_voices_and_final_line_break() {
+        let scratch = Scratch::new();
+        let mut score = example();
+        for track in &mut score.tracks {
+            track.bars[1].voices[1].clear();
+        }
+        for version in [(5, 0, 0), (5, 1, 0)] {
+            let mut song = gp5_song(&score).unwrap();
+            fill_empty_voices(&mut song);
+            let whole = song.write(version, None).unwrap();
+            let guitar_pro = whole.strip_suffix(&[0; 5]).unwrap();
+            let path = scratch.0.join("guitar_pro.gp5");
+            fs::write(&path, guitar_pro).unwrap();
+            let mut edit = load_score_file(&path).unwrap();
+            first(&mut edit).fret = 12;
+            let bytes = edited_gp5(&path, &edit).unwrap();
+            assert_eq!(first(&mut load_score_bytes(&bytes, Some("gp5")).unwrap()).fret, 12);
+            // The copy keeps Guitar Pro's spelling: one empty beat in the
+            // unused voice and no line-break byte after the last measure.
+            let mut native = Song::default();
+            native.read_gp5(&bytes).unwrap();
+            let unused = &native.tracks[1].measures[1].voices[1].beats;
+            assert!(matches!(unused.as_slice(), [b] if b.status == guitarpro::BeatStatus::Empty));
+            assert_eq!(&bytes[bytes.len() - 6..], &[0x40, 0, 0, 0, 0, 0]);
+        }
+    }
+
     #[test]
     fn gp5_edits_preserve_the_optional_file_trailer_after_the_last_measure() {
         let scratch = Scratch::new();
@@ -787,7 +860,8 @@ mod tests {
         let mut refused = std::collections::BTreeMap::new();
         let mut ms = vec![];
         for path in &paths {
-            let mut score = load_score_file(path).unwrap();
+            // A file the importer can't read is counted, not a crash (one GP5 v5.00 hits a guitarpro bug).
+            let Ok(mut score) = load_score_file(path) else { *refused.entry("import error").or_insert(0) += 1; continue };
             let cell = score.tracks.iter().enumerate().filter(|(_, t)| !t.percussion).find_map(|(track, t)| {
                 t.bars.iter().enumerate().find_map(|(bar, b)| b.voices.first()?.iter().enumerate().find_map(|(beat, b)| {
                     b.notes.iter().find(|n| !n.tie && n.harmonic.is_none() && n.fret < 24).map(|n| (Cell { track, bar, beat, string: n.string }, n.fret))
@@ -831,6 +905,153 @@ mod tests {
         }
         ms.sort_by(f64::total_cmp);
         println!("split={split} tabs={} fret_changed={edited} round_trips={round_trips} bars={verified_bars} anchors={anchors} identical_stems={stems} stem_bytes={stem_bytes} refused={refused:?} median_save_reopen_ms={:.2}", paths.len(), ms.get(ms.len()/2).copied().unwrap_or(0.0));
+    }
+
+    /// Which GP5 content makes `original_header` refuse a file? Walk the
+    /// measures from the end like `original_header`, but align on the
+    /// native song (what the codec read) and compare it with the song
+    /// rebuilt from `Score` (what the editor would write). Counts per file,
+    /// no titles, notes or bytes printed. Read-only on the source folder.
+    #[test]
+    #[ignore = "set GVA_EDIT_EVAL_DIR to a folder of local GP5 tabs"]
+    fn diagnose_unmodeled_measures() {
+        use sha2::{Digest, Sha256};
+        use std::collections::{BTreeMap, BTreeSet};
+        let dir = std::env::var_os("GVA_EDIT_EVAL_DIR").expect("set GVA_EDIT_EVAL_DIR");
+        let split = std::env::var("GVA_EDIT_EVAL_SPLIT").unwrap_or_else(|_| "dev".into());
+        let mut paths: Vec<_> = fs::read_dir(dir).unwrap().flatten().map(|e| e.path()).filter(|p| {
+            p.extension().is_some_and(|s| s.eq_ignore_ascii_case("gp5")) &&
+            (Sha256::digest(p.file_name().unwrap().as_encoded_bytes())[0] % 2 == u8::from(split == "test"))
+        }).collect();
+        paths.sort();
+        let mut files: BTreeMap<String, usize> = BTreeMap::new();
+        let mut occurrences: BTreeMap<String, usize> = BTreeMap::new();
+        let (mut loaded, mut refused) = (0, 0);
+        for path in &paths {
+            let bytes = fs::read(path).unwrap();
+            let version = match bytes.get(..25) {
+                Some(b"\x18FICHIER GUITAR PRO v5.10") => (5, 1, 0),
+                Some(b"\x18FICHIER GUITAR PRO v5.00") => (5, 0, 0),
+                _ => { *files.entry("not GP5 5.00/5.10".into()).or_default() += 1; continue }
+            };
+            let Ok(before) = load_score_bytes(&bytes, Some("gp5")) else { *files.entry("import error".into()).or_default() += 1; continue };
+            loaded += 1;
+            // Same check as a save of the unedited score; other refusals have their own message.
+            match edited_gp5(path, &before) {
+                Ok(_) => continue,
+                Err(e) if e != source_loss() => { *files.entry("other refusal".into()).or_default() += 1; continue }
+                Err(_) => {}
+            }
+            let mut modeled = gp5_song(&before).unwrap();
+            fill_empty_voices(&mut modeled);
+            refused += 1;
+            let mut native = Song::default();
+            native.read_gp5(&bytes).unwrap();
+            let mut found = BTreeSet::new();
+            let mut note = |found: &mut BTreeSet<String>, k: &str| {
+                found.insert(k.to_string());
+                *occurrences.entry(k.to_string()).or_default() += 1;
+            };
+            // GVA_EDIT_TRAILER: 4 (zero int after the measures), 0 (none) or
+            // -1 (Guitar Pro: the file ends before the last line-break byte).
+            let trailer: i64 = std::env::var("GVA_EDIT_TRAILER").ok().and_then(|v| v.parse().ok()).unwrap_or(-1);
+            let padded: Vec<u8> = if trailer < 0 { [bytes.as_slice(), &[0]].concat() } else { bytes[..bytes.len() - trailer as usize].to_vec() };
+            let mut raw = padded.as_slice();
+            'walk: for bar in (0..native.measure_headers.len()).rev() {
+                for (t, track) in native.tracks.iter().enumerate().rev() {
+                    let Some(rest) = raw.strip_suffix(&[0]) else { note(&mut found, "measure line break"); break 'walk };
+                    raw = rest;
+                    let mine = &modeled.tracks[t].measures[bar];
+                    for (v, voice) in track.measures[bar].voices.iter().enumerate().rev() {
+                        let ours = mine.voices.get(v).map_or(&[][..], |v| v.beats.as_slice());
+                        let same_count = ours.len() == voice.beats.len();
+                        if !same_count { note(&mut found, "beat count (empty beats or rests)"); }
+                        for (b, beat) in voice.beats.iter().enumerate().rev() {
+                            if same_count && let Ok(rest) = strip_beat(raw, &modeled, &ours[b], &track.strings, &version) {
+                                raw = rest;
+                                continue;
+                            }
+                            let mut enc = Vec::new();
+                            native.write_beat(&mut enc, beat, &track.strings, &version).unwrap();
+                            let Some(rest) = raw.strip_suffix(enc.as_slice()) else {
+                                note(&mut found, "raw bytes the codec does not keep");
+                                let x = &beat.effect;
+                                let mut present: Vec<&str> = vec![];
+                                for (k, on) in [
+                                    ("text", !beat.text.is_empty()), ("chord", x.chord.is_some()), ("mix", x.mix_table_change.is_some()),
+                                    ("tremolo bar", x.tremolo_bar.is_some()), ("stroke", format!("{:?}", x.stroke) != format!("{:?}", guitarpro::model::legacy::beat::BeatStroke::default())),
+                                    ("grace", beat.notes.iter().any(|n| n.effect.grace.is_some())), ("trill", beat.notes.iter().any(|n| n.effect.trill.is_some())),
+                                    ("tremolo picking", beat.notes.iter().any(|n| n.effect.tremolo_picking.is_some())),
+                                    ("bend", beat.notes.iter().any(|n| n.effect.bend.is_some())), ("harmonic", beat.notes.iter().any(|n| n.effect.harmonic.is_some())),
+                                    ("slide", beat.notes.iter().any(|n| !n.effect.slides.is_empty())), ("empty", beat.notes.is_empty()),
+                                ] { if on { present.push(k); } }
+                                let walked = native.measure_headers.len() - 1 - bar;
+                                println!("  stop: {walked}/{} bars walked from the end, beat features {present:?}", native.measure_headers.len());
+                                break 'walk;
+                            };
+                            raw = rest;
+                            if !same_count { continue; }
+                            let o = &ours[b];
+                            let (e, f) = (&beat.effect, &o.effect);
+                            for (k, differs) in [
+                                ("beat text", beat.text != o.text),
+                                ("beat duration", format!("{:?}", beat.duration) != format!("{:?}", o.duration)),
+                                ("beat octave (8va)", format!("{:?}", beat.octave) != format!("{:?}", o.octave)),
+                                ("beat display (beams/brackets)", format!("{:?}", beat.display) != format!("{:?}", o.display)),
+                                ("beat status", format!("{:?}", beat.status) != format!("{:?}", o.status)),
+                                ("stroke/rasgueado", format!("{:?}{}", e.stroke, e.has_rasgueado) != format!("{:?}{}", f.stroke, f.has_rasgueado)),
+                                ("pick stroke", format!("{:?}", e.pick_stroke) != format!("{:?}", f.pick_stroke)),
+                                ("chord diagram", e.chord.is_some() != f.chord.is_some() || format!("{:?}", e.chord) != format!("{:?}", f.chord)),
+                                ("fade in", e.fade_in != f.fade_in),
+                                ("tremolo bar", format!("{:?}", e.tremolo_bar) != format!("{:?}", f.tremolo_bar)),
+                                ("mix table change", format!("{:?}", e.mix_table_change) != format!("{:?}", f.mix_table_change)),
+                                ("slap/tap/pop", format!("{:?}", e.slap_effect) != format!("{:?}", f.slap_effect)),
+                                ("beat vibrato", e.vibrato != f.vibrato),
+                                ("note count", beat.notes.len() != o.notes.len()),
+                            ] {
+                                if differs { note(&mut found, k); }
+                            }
+                            for n in &beat.notes {
+                                let Some(m) = o.notes.iter().find(|m| m.string == n.string) else { continue };
+                                let (x, y) = (&n.effect, &m.effect);
+                                for (k, differs) in [
+                                    ("note fret/type", n.value != m.value || format!("{:?}", n.kind) != format!("{:?}", m.kind)),
+                                    ("note dynamic", n.velocity != m.velocity),
+                                    ("note duration percent", n.duration_percent != m.duration_percent),
+                                    ("note swap accidentals", n.swap_accidentals != m.swap_accidentals),
+                                    ("note own duration/tuplet", (n.duration, n.tuplet) != (m.duration, m.tuplet)),
+                                    ("accent", x.accentuated_note != y.accentuated_note || x.heavy_accentuated_note != y.heavy_accentuated_note),
+                                    ("bend", format!("{:?}", x.bend) != format!("{:?}", y.bend)),
+                                    ("ghost", x.ghost_note != y.ghost_note),
+                                    ("grace note", format!("{:?}", x.grace) != format!("{:?}", y.grace)),
+                                    ("hammer/pull", x.hammer != y.hammer),
+                                    ("harmonic", format!("{:?}", x.harmonic) != format!("{:?}", y.harmonic)),
+                                    ("fingering", format!("{:?}{:?}", x.left_hand_finger, x.right_hand_finger) != format!("{:?}{:?}", y.left_hand_finger, y.right_hand_finger)),
+                                    ("let ring", x.let_ring != y.let_ring),
+                                    ("palm mute", x.palm_mute != y.palm_mute),
+                                    ("slides", format!("{:?}", x.slides) != format!("{:?}", y.slides)),
+                                    ("staccato", x.staccato != y.staccato),
+                                    ("tremolo picking", format!("{:?}", x.tremolo_picking) != format!("{:?}", y.tremolo_picking)),
+                                    ("trill", format!("{:?}", x.trill) != format!("{:?}", y.trill)),
+                                    ("note vibrato", x.vibrato != y.vibrato),
+                                ] {
+                                    if differs { note(&mut found, k); }
+                                }
+                            }
+                        }
+                        let count = (voice.beats.len() as i32).to_le_bytes();
+                        let Some(rest) = raw.strip_suffix(&count) else { note(&mut found, "voice framing"); break 'walk };
+                        raw = rest;
+                    }
+                }
+            }
+            if found.is_empty() { found.insert("unexplained".into()); }
+            for k in found { *files.entry(k).or_default() += 1; }
+        }
+        println!("split={split} gp5={} loaded={loaded} refused={refused}", paths.len());
+        for (k, n) in &files {
+            println!("  files {n:>2}  occurrences {:>6}  {k}", occurrences.get(k).copied().unwrap_or(0));
+        }
     }
 
     #[test]
