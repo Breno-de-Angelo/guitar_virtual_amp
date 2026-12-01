@@ -3,6 +3,11 @@ use strum_macros::EnumIter;
 
 use crate::shared::i18n::tr;
 
+mod parametric;
+pub use parametric::{EqBandParams, ParametricEqParams};
+mod analog;
+pub use analog::{EnvelopeFilterParams, FuzzParams, HarmonicTremoloParams, SpringReverbParams, TapeEchoParams};
+
 #[derive(Clone, Debug, PartialEq, EnumIter, Serialize, Deserialize)]
 pub enum PedalDescription {
     Amp(AmpParams),
@@ -23,6 +28,12 @@ pub enum PedalDescription {
     Looper(LooperParams),
     Cabinet(CabinetParams),
     Nam(NamParams),
+    EnvelopeFilter(EnvelopeFilterParams),
+    TapeEcho(TapeEchoParams),
+    Fuzz(FuzzParams),
+    HarmonicTremolo(HarmonicTremoloParams),
+    SpringReverb(SpringReverbParams),
+    ParametricEq(ParametricEqParams),
 }
 
 /// One entry in a pedal chain: a [`PedalDescription`] plus whether it's
@@ -81,6 +92,12 @@ impl PedalDescription {
             PedalDescription::Looper(_) => "Looper",
             PedalDescription::Cabinet(_) => "Cabinet",
             PedalDescription::Nam(_) => "NAM Model",
+            PedalDescription::EnvelopeFilter(_) => "Envelope Filter",
+            PedalDescription::TapeEcho(_) => "Tape Echo",
+            PedalDescription::Fuzz(_) => "Fuzz",
+            PedalDescription::HarmonicTremolo(_) => "Harmonic Tremolo",
+            PedalDescription::SpringReverb(_) => "Spring Reverb",
+            PedalDescription::ParametricEq(_) => "Parametric EQ",
         }
     }
 
@@ -103,6 +120,10 @@ impl PedalDescription {
             PedalDescription::Octaver(_) | PedalDescription::PitchShift(_) => PedalCategory::Pitch,
             PedalDescription::Delay(_) | PedalDescription::Reverb(_) => PedalCategory::Time,
             PedalDescription::Looper(_) => PedalCategory::Utility,
+            PedalDescription::EnvelopeFilter(_) | PedalDescription::ParametricEq(_) => PedalCategory::Filter,
+            PedalDescription::TapeEcho(_) | PedalDescription::SpringReverb(_) => PedalCategory::Time,
+            PedalDescription::Fuzz(_) => PedalCategory::Drive,
+            PedalDescription::HarmonicTremolo(_) => PedalCategory::Modulation,
         }
     }
 
@@ -116,6 +137,10 @@ impl PedalDescription {
             PedalDescription::Delay(_) => tr(
                 "Echoes with feedback, several taps and damping",
                 "Ecos com feedback, várias repetições e amortecimento",
+            ),
+            PedalDescription::SpringReverb(_) => tr(
+                "A two-spring tank: turn up Drip for a falling splash on muted picks",
+                "Tanque de duas molas: aumente o Drip para ouvir o som metálico nas palhetadas abafadas",
             ),
             PedalDescription::Reverb(_) => tr("Room ambience", "Ambiência de sala"),
             PedalDescription::LowPass(_) => tr("Cuts the highs above a frequency", "Corta os agudos acima de uma frequência"),
@@ -139,6 +164,7 @@ impl PedalDescription {
                 "Encorpa o som com uma cópia desafinada",
             ),
             PedalDescription::Eq(_) => tr("Three-band equalizer", "Equalizador de três bandas"),
+            PedalDescription::ParametricEq(_) => tr("Cut a resonance or boost presence with two sweepable bells", "Corte uma ressonância ou realce a presença com duas bandas ajustáveis"),
             PedalDescription::Phaser(_) => tr(
                 "Swirling notches from all-pass filters",
                 "Ondulação de filtros passa-tudo",
@@ -155,6 +181,22 @@ impl PedalDescription {
             PedalDescription::Cabinet(_) => tr(
                 "Speaker cabinet from an impulse response (.wav)",
                 "Gabinete de alto-falante a partir de uma resposta ao impulso (.wav)",
+            ),
+            PedalDescription::EnvelopeFilter(_) => tr(
+                "Touch wah: pick harder to open the filter, then let it fall back",
+                "Wah sensível ao toque: palhete com mais força para abrir o filtro",
+            ),
+            PedalDescription::Fuzz(_) => tr(
+                "Two clipping stages for long sustain; Bias changes the bite of the note",
+                "Dois estágios de saturação prolongam a nota; Bias muda a aspereza do som",
+            ),
+            PedalDescription::HarmonicTremolo(_) => tr(
+                "Bass and treble take turns pulsing around the Split frequency",
+                "Graves e agudos pulsam alternadamente, separados pela frequência de Split",
+            ),
+            PedalDescription::TapeEcho(_) => tr(
+                "Tape repeats that darken and wobble; turn up Drive for softer peaks",
+                "Ecos de fita que escurecem e oscilam; aumente o Drive para suavizar os picos",
             ),
             PedalDescription::Nam(_) => tr(
                 "Neural Amp Modeler capture (.nam) of a real amp or pedal",

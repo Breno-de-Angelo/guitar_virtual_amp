@@ -1057,12 +1057,12 @@ enum PresetGroup {
 const FACTORY_GROUPS: &[(PresetGroup, &[&str])] = &[
     (
         PresetGroup::Clean,
-        &["Clean Jazz", "Pop Clean", "Country Twang", "Acoustic Simulation", "Surf Rock", "Rockabilly Slapback", "Reggae Skank"],
+        &["Clean Jazz", "Pop Clean", "Country Twang", "Acoustic Simulation", "Surf Rock", "Rockabilly Slapback", "Reggae Skank", "Surf Tank", "Presence Carve"],
     ),
-    (PresetGroup::Funk, &["Funk Wah", "Funk Envelope"]),
+    (PresetGroup::Funk, &["Funk Wah", "Funk Envelope", "Touch Funk"]),
     (PresetGroup::Crunch, &["Blues Crunch", "Classic Rock Rhythm", "Rock Lead"]),
-    (PresetGroup::HighGain, &["Metal High Gain", "Metal Djent", "Doom Sludge"]),
-    (PresetGroup::Ambient, &["Ambient Pad Looper", "Ambient Ping-Pong", "Shoegaze Wall", "Lo-Fi Tape", "Synth Lead"]),
+    (PresetGroup::HighGain, &["Metal High Gain", "Metal Djent", "Doom Sludge", "Velvet Fuzz"]),
+    (PresetGroup::Ambient, &["Ambient Pad Looper", "Ambient Ping-Pong", "Shoegaze Wall", "Lo-Fi Tape", "Synth Lead", "Tidal Tremolo"]),
 ];
 
 impl PresetGroup {

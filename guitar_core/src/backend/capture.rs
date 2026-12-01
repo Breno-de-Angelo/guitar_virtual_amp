@@ -4,8 +4,8 @@
 //!
 //! This module bridges input and output audio callbacks with `crossbeam::channel::bounded`,
 //! sending one message *per sample* (48,000/sec at the configured sample rate) in each
-//! direction, and the output callback rebuilds the entire `PedalChain` from scratch whenever
-//! a chain-description update arrives on `pedal_rx`.
+//! direction. A layout change or a pedal not supporting a live parameter change
+//! uses a prebuilt replacement; the mono device callback never constructs it.
 //!
 //! On paper a "channel per sample" design sounds like a red flag for a realtime audio path:
 //! `crossbeam::bounded` uses a `Mutex`-guarded ring buffer internally, and its blocking
@@ -15,11 +15,10 @@
 //!
 //! - The output callback (`build_output_stream`) never calls blocking `send`/`recv`. It only
 //!   uses `pedal_rx.try_iter()` and `input_rx.try_recv()` (draining) and `audio_tx.try_send()`
-//!   (best-effort, drops on backpressure). All three return immediately regardless of channel
-//!   state — no lock-park/wait behavior reaches the realtime output thread. Rebuilding
-//!   `PedalChain::from_description` only happens when an update is actually pending in
-//!   `pedal_rx`, i.e. at most once per UI-driven edit, not per sample — its cost is a `Vec`
-//!   allocation plus each pedal's (cheap, fixed-size) constructor, not per-callback overhead.
+//!   (best-effort, drops on backpressure). All three return immediately. Bypass and single
+//!   in-place edits need no build; `LiveBoardUpdates` passes edits requiring boxes to a worker
+//!   on bounded channels, then swaps the prepared pedals and retires old boxes there too.
+//!   `OfflineOutput` makes the same update synchronously for deterministic renders.
 //! - The one blocking call found was `input_tx.send(sample)` in the *input* stream callback
 //!   (producer side). With input and output streams reading/writing at the same sample rate
 //!   and a 4096-sample bounded capacity (~85ms of headroom at 48kHz), this essentially never
@@ -66,7 +65,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 use crate::backend::controls::{AudioControls, RecordSource};
-use crate::backend::pedals::pedal::{MultiChannelPedalChain, PedalChain};
+use crate::backend::pedals::pedal::{LiveBoardUpdates, MultiChannelPedalChain, PedalChain};
 use crate::backend::recorder::{RecordTap, record_channel};
 use crate::backend::song_player::SongPlayer;
 use crate::backend::stream_fault::{FaultSink, MonitoredStream};
@@ -126,6 +125,8 @@ const OUTPUT_BLOCK_SAMPLES: usize = 4096;
 /// State the output callback owns: chain, metronome, scratch buffer.
 struct OutputRenderer {
     pedal_chain: PedalChain,
+    /// Offline renders apply the same edits synchronously and deterministically.
+    live_updates: Option<LiveBoardUpdates>,
     metronome_click: MetronomeClick,
     trimmer: BacklogTrimmer,
     block: Vec<i16>,
@@ -145,6 +146,7 @@ impl OutputRenderer {
     fn new(pedal_chain: PedalChain, metronome_click: MetronomeClick, controls: Arc<AudioControls>) -> Self {
         Self {
             pedal_chain,
+            live_updates: None,
             metronome_click,
             trimmer: BacklogTrimmer::default(),
             block: vec![0; OUTPUT_BLOCK_SAMPLES],
@@ -184,8 +186,12 @@ impl OutputRenderer {
         audio_tx: &Sender<i16>,
         mut write: impl FnMut(usize, i16, i16),
     ) {
-        for msg in pedal_rx.try_iter() {
-            self.pedal_chain.apply_description(msg);
+        if let Some(loader) = &mut self.live_updates {
+            loader.apply_pending(&mut self.pedal_chain, pedal_rx);
+        } else {
+            for msg in pedal_rx.try_iter() {
+                self.pedal_chain.apply_description(msg);
+            }
         }
 
         let queued = input_rx.len();
@@ -688,6 +694,7 @@ fn build_output_stream(
     let pedal_chain = PedalChain::from_description(initial_pedals);
     let metronome_click = MetronomeClick::new(metronome_running, metronome_bpm, controls.clone());
     let mut renderer = OutputRenderer::new(pedal_chain, metronome_click, controls.clone());
+    renderer.live_updates = Some(LiveBoardUpdates::new()?);
     let channels_usize = (channels as usize).max(1);
 
     // One callback body for both sample formats: `to_sample` converts the

@@ -205,8 +205,8 @@ impl MetronomePanel {
                 if ui
                     .button(trf!("Sync delays to {label}", "Sincronizar delays a {label}"))
                     .on_hover_text(trf!(
-                        "Delay time {:.0} ms, tremolo rate in the same note value",
-                        "Tempo do delay {:.0} ms, velocidade do tremolo na mesma figura",
+                        "Target: {:.0} ms. Delay time and tremolo rate stay within each pedal's range.",
+                        "Alvo: {:.0} ms. O tempo do delay e a velocidade do tremolo respeitam a faixa de cada pedal.",
                         quarter_ms * factor
                     ))
                     .clicked()
@@ -227,6 +227,14 @@ pub fn sync_pedals(pedal_chain: &mut [PedalInstance], bpm: f32, note: f32) -> bo
         match &mut instance.description {
             PedalDescription::Delay(params) => {
                 params.delay_ms = (60_000.0 / bpm * note).clamp(1.0, 2000.0);
+                updated = true;
+            }
+            PedalDescription::TapeEcho(params) => {
+                params.time_ms = (60_000.0 / bpm * note).clamp(35.0, 650.0);
+                updated = true;
+            }
+            PedalDescription::HarmonicTremolo(params) => {
+                params.rate_hz = (bpm / 60.0 / note).clamp(0.2, 12.0);
                 updated = true;
             }
             PedalDescription::Tremolo(params) => {
@@ -270,6 +278,20 @@ mod tests {
             egui::CentralPanel::default().show(ctx, |ui| panel.ui(ui, &mut [], &mut prefs));
         });
         assert_eq!(prefs.metronome_beats_per_bar, 12);
+    }
+
+    #[test]
+    fn syncs_tape_echo_and_harmonic_tremolo_within_their_physical_ranges() {
+        let mut chain = [
+            PedalInstance::new(PedalDescription::TapeEcho(Default::default())),
+            PedalInstance::new(PedalDescription::HarmonicTremolo(Default::default())),
+        ];
+        for (bpm, note, ms, hz) in [(120.0, 0.75, 375.0, 8.0 / 3.0), (30.0, 1.0, 650.0, 0.5), (300.0, 1.0 / 3.0, 200.0 / 3.0, 12.0)] {
+            assert!(sync_pedals(&mut chain, bpm, note));
+            let PedalDescription::TapeEcho(echo) = &chain[0].description else { unreachable!() };
+            let PedalDescription::HarmonicTremolo(trem) = &chain[1].description else { unreachable!() };
+            assert!((echo.time_ms - ms).abs() < 1e-3 && (trem.rate_hz - hz).abs() < 1e-4);
+        }
     }
 
     #[test]

@@ -1,0 +1,32 @@
+{
+  "name": "Touch Funk",
+  "author": "Factory",
+  "pedals": [
+    {
+      "enabled": true,
+      "EnvelopeFilter": {
+        "sensitivity": 0.82,
+        "base_hz": 230.0,
+        "resonance": 2.2,
+        "release_ms": 95.0,
+        "mix": 0.76
+      }
+    },
+    {
+      "enabled": true,
+      "Amp": {
+        "gain": 1.2,
+        "voicing": "Clean",
+        "bass": 0.0,
+        "mid": 1.5,
+        "treble": 0.5
+      }
+    }
+  ],
+  "tags": [
+    "funk",
+    "touch-wah"
+  ],
+  "song": null,
+  "artist": null
+}

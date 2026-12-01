@@ -3,6 +3,9 @@
 //! footswitch. `pedal_card` returns what the user did as a [`PedalAction`];
 //! the pedalboard (`frontend::ui::pedalboard`) applies it to the chain.
 
+mod analog;
+mod parametric;
+
 use eframe::egui::{self, Color32, Response, RichText, Sense, Ui, vec2};
 
 use crate::backend::pedals::{cabinet, nam};
@@ -212,6 +215,12 @@ fn reset_to_defaults(description: &mut PedalDescription) {
             p.max_loop_seconds = LooperParams::default().max_loop_seconds;
         }
         PedalDescription::Cabinet(p) => p.mix = CabinetParams::default().mix,
+        PedalDescription::EnvelopeFilter(p) => *p = Default::default(),
+        PedalDescription::TapeEcho(p) => *p = Default::default(),
+        PedalDescription::Fuzz(p) => *p = Default::default(),
+        PedalDescription::HarmonicTremolo(p) => *p = Default::default(),
+        PedalDescription::SpringReverb(p) => *p = Default::default(),
+        PedalDescription::ParametricEq(p) => *p = Default::default(),
         PedalDescription::Nam(p) => {
             let d = NamParams::default();
             p.input_gain_db = d.input_gain_db;
@@ -246,6 +255,12 @@ pub fn pedal_controls(
         PedalDescription::Octaver(params) => octaver_ui(ui, params, color),
         PedalDescription::PitchShift(params) => pitch_shifter_ui(ui, params, color),
         PedalDescription::Looper(params) => looper_ui(ui, params, color),
+        PedalDescription::EnvelopeFilter(p) => analog::envelope_filter(ui, p, color),
+        PedalDescription::TapeEcho(p) => analog::tape_echo(ui, p, color),
+        PedalDescription::Fuzz(p) => analog::fuzz(ui, p, color),
+        PedalDescription::HarmonicTremolo(p) => analog::harmonic_tremolo(ui, p, color),
+        PedalDescription::SpringReverb(p) => analog::spring_reverb(ui, p, color),
+        PedalDescription::ParametricEq(p) => parametric::controls(ui, p, color),
         PedalDescription::Cabinet(params) => {
             let (updated, cabinet_request) = cabinet_ui(ui, params, color);
             request = cabinet_request;
@@ -890,6 +905,21 @@ mod tests {
         let mut delay = PedalDescription::Delay(DelayParams { delay_ms: 10.0, ..Default::default() });
         reset_to_defaults(&mut delay);
         assert_eq!(delay, PedalDescription::Delay(DelayParams::default()));
+    }
+
+    #[test]
+    fn palette_cards_reset_all_knobs_to_their_factory_values() {
+        use crate::shared::pedals::{EnvelopeFilterParams, FuzzParams, HarmonicTremoloParams, TapeEchoParams};
+        for (mut edited, default) in [
+            (PedalDescription::Fuzz(FuzzParams { bias: -0.8, ..Default::default() }), PedalDescription::Fuzz(Default::default())),
+            (PedalDescription::EnvelopeFilter(EnvelopeFilterParams { base_hz: 800.0, ..Default::default() }), PedalDescription::EnvelopeFilter(Default::default())),
+            (PedalDescription::HarmonicTremolo(HarmonicTremoloParams { rate_hz: 11.0, ..Default::default() }), PedalDescription::HarmonicTremolo(Default::default())),
+            (PedalDescription::TapeEcho(TapeEchoParams { time_ms: 35.0, ..Default::default() }), PedalDescription::TapeEcho(Default::default())),
+            (PedalDescription::SpringReverb(crate::shared::pedals::SpringReverbParams { drip: 0.0, ..Default::default() }), PedalDescription::SpringReverb(Default::default())),
+        ] {
+            reset_to_defaults(&mut edited);
+            assert_eq!(edited, default);
+        }
     }
 
     #[test]

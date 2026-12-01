@@ -24,6 +24,12 @@ path = "src/transcribe.rs"
 name = "render_tones"
 path = "src/render_tones.rs"
 
+# Exercise the common dry fixture in the normal workspace test run too.
+[[example]]
+name = "render_pedal_palette"
+path = "examples/render_pedal_palette.rs"
+test = true
+
 [dependencies]
 guitar_core = { path = "../guitar_core" }
 eframe = "0.32.1"

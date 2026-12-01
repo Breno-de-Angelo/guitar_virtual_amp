@@ -4,6 +4,7 @@ use crate::{
         distortion::Distortion, eq::EqPedal, flanger::Flanger, looper::Looper, low_pass::LowPass,
         nam::NamPedal, noise_gate::NoiseGate, octaver::Octaver, phaser::Phaser, pitch_shifter::PitchShifter,
         reverb::Reverb, tremolo::Tremolo, wah_wah::WahWah,
+        envelope_filter::EnvelopeFilter, fuzz::Fuzz, harmonic_tremolo::HarmonicTremolo, tape_echo::TapeEcho,
     },
     shared::pedals::{PedalDescription, PedalInstance},
 };
@@ -41,8 +42,14 @@ pub trait Pedal: Send {
     }
 }
 
+mod live;
+pub(crate) use live::LiveBoardUpdates;
+
 pub struct PedalChain {
     pedals: Vec<PedalEntry>,
+    // The applied settings, not a second set of DSP instances. Keeping the
+    // incoming Vec lets a knob edit skip every unchanged pedal on the board.
+    description: Vec<PedalInstance>,
 }
 
 /// One live pedal in the chain: whether it's bypassed, the discriminant of
@@ -63,64 +70,50 @@ impl Default for PedalChain {
 
 impl PedalChain {
     pub fn new() -> Self {
-        PedalChain { pedals: Vec::new() }
+        PedalChain { pedals: Vec::new(), description: Vec::new() }
     }
 
     pub fn from_description(description: Vec<PedalInstance>) -> Self {
-        PedalChain {
-            pedals: description.into_iter().map(Self::build_entry).collect(),
-        }
-    }
-
-    fn build_entry(instance: PedalInstance) -> PedalEntry {
-        PedalEntry {
+        let pedals = description.iter().map(|instance| PedalEntry {
             enabled: instance.enabled,
             kind: std::mem::discriminant(&instance.description),
-            pedal: Self::build_pedal(instance.description),
+            pedal: Self::build_pedal(instance.description.clone()),
+        }).collect();
+        Self { pedals, description }
+    }
+
+    fn set_enabled(&mut self, next: &[PedalInstance]) {
+        for (entry, instance) in self.pedals.iter_mut().zip(next) {
+            entry.enabled = instance.enabled;
         }
     }
 
-    /// Applies an updated chain description to an already-running chain,
-    /// preferring in-place updates (see `Pedal::update_in_place`) over
-    /// reconstruction so pedals with meaningful session state (the `Looper`)
-    /// survive edits to *other* pedals in the chain, or to their own
-    /// transport/parameters. When another pedal is inserted, removed or moved,
-    /// keep file-backed effects by asset, and loopers in their original order
-    /// if their count is unchanged. Descriptions don't carry persistent IDs.
-    pub fn apply_description(&mut self, description: Vec<PedalInstance>) {
-        let topology_changed = description.len() != self.pedals.len() || self.pedals.iter().zip(&description)
-            .any(|(old, new)| old.kind != std::mem::discriminant(&new.description));
-        if topology_changed {
-            let mut previous = std::mem::take(&mut self.pedals);
-            let looper = std::mem::discriminant(&PedalDescription::Looper(Default::default()));
-            let keep_loops = previous.iter().filter(|p| p.kind == looper).count()
-                == description.iter().filter(|p| matches!(p.description, PedalDescription::Looper(_))).count();
-            self.pedals = description.into_iter().map(|instance| {
-                let kind = std::mem::discriminant(&instance.description);
-                let keep = matches!(&instance.description, PedalDescription::Cabinet(_) | PedalDescription::Nam(_))
-                    || (kind == looper && keep_loops);
-                if keep && let Some(index) = previous.iter_mut().position(|old| {
-                    old.kind == kind && old.pedal.update_in_place(&instance.description)
-                }) {
-                    // Consume each effect at most once; duplicates need independent DSP state.
-                    let mut entry = previous.remove(index);
-                    entry.enabled = instance.enabled;
-                    return entry;
-                }
-                Self::build_entry(instance)
-            }).collect();
-            return;
+    /// Bypass changes and a single pedal's knob/transport edits are the
+    /// common live path. Examine the whole edit before mutating anything.
+    /// Return the previous Vec on success so live output can retire it off-thread.
+    fn try_controls(&mut self, next: Vec<PedalInstance>) -> Result<Vec<PedalInstance>, Vec<PedalInstance>> {
+        if next.len() != self.pedals.len() {
+            return Err(next);
         }
-
-        for (entry, instance) in self.pedals.iter_mut().zip(description) {
-            entry.enabled = instance.enabled;
-            let new_kind = std::mem::discriminant(&instance.description);
-            let updated_in_place =
-                new_kind == entry.kind && entry.pedal.update_in_place(&instance.description);
-            if !updated_in_place {
-                entry.kind = new_kind;
-                entry.pedal = Self::build_pedal(instance.description);
+        let mut changed = self.description.iter().zip(&next).enumerate()
+            .filter(|(_, (a, b))| a.description != b.description);
+        if let Some((i, (_, new))) = changed.next() {
+            let slot = &mut self.pedals[i];
+            if changed.next().is_some() || slot.kind != std::mem::discriminant(&new.description)
+                || !slot.pedal.update_in_place(&new.description)
+            {
+                return Err(next);
             }
+        }
+        self.set_enabled(&next);
+        Ok(std::mem::replace(&mut self.description, next))
+    }
+
+    /// Synchronous path for offline rendering. Live output uses the same
+    /// decision and install logic, but prepares replacements off the callback.
+    pub fn apply_description(&mut self, description: Vec<PedalInstance>) {
+        if let Err(next) = self.try_controls(description) {
+            live::Prepared::new(std::mem::take(&mut self.description), next).install(self);
         }
     }
 
@@ -176,6 +169,12 @@ impl PedalChain {
                 Box::new(Cabinet::new(params)) as Box<dyn Pedal>
             }
             PedalDescription::Nam(params) => Box::new(NamPedal::new(params)) as Box<dyn Pedal>,
+            PedalDescription::EnvelopeFilter(params) => Box::new(EnvelopeFilter::new(params)),
+            PedalDescription::TapeEcho(params) => Box::new(TapeEcho::new(params)),
+            PedalDescription::Fuzz(params) => Box::new(Fuzz::new(params)),
+            PedalDescription::HarmonicTremolo(params) => Box::new(HarmonicTremolo::new(params)),
+            PedalDescription::SpringReverb(params) => Box::new(super::spring_reverb::SpringReverb::new(params)),
+            PedalDescription::ParametricEq(p) => Box::new(super::parametric_eq::ParametricEq::new(p)),
         }
     }
 
