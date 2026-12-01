@@ -20,6 +20,18 @@ pub(super) struct DueBeat {
     /// Ideal attack time on the input clock, including device latency.
     pub center: f64,
     pub tolerance: f64,
+    /// Input samples per score second around this beat (speed and sync included).
+    pub slope: f64,
+    /// The loop end (score seconds) when looping: audio past it is the next pass.
+    pub loop_end: Option<f64>,
+}
+
+impl DueBeat {
+    /// The input sample index at which score time `secs` was (or will be) played,
+    /// latency included: this beat's own position plus `slope` samples per score second.
+    pub(super) fn index_of(self, beat_secs: f64, secs: f64, slope: f64) -> f64 {
+        self.center + (secs - beat_secs) * slope
+    }
 }
 
 impl DueBeat {
@@ -47,6 +59,20 @@ pub(super) struct Clock {
     first_in_loop: Option<f64>,
     pending: VecDeque<Event>,
     finished: VecDeque<(u32, Option<f32>)>,
+    /// Score end of the latest wrap (also inferred ones, without a declared loop).
+    last_wrap_end: Option<f64>,
+}
+
+impl Clock {
+    /// The latest measured samples per score second (the first batch only guesses speed).
+    pub(super) fn current_slope(&self) -> Option<f64> {
+        self.projection.map(|p| p.2)
+    }
+
+    /// The end of the pass a not-yet-closed beat belongs to, once a wrap is queued after it.
+    pub(super) fn pending_wrap_end(&self) -> Option<f64> {
+        self.pending.iter().any(|e| matches!(e, Event::EndPass(_))).then_some(self.last_wrap_end).flatten()
+    }
 }
 
 impl Clock {
@@ -64,6 +90,7 @@ impl Clock {
         samples_per_score_sec: f64,
         tolerance: f64,
         exclusive: bool,
+        loop_end: Option<f64>,
     ) {
         while let Some(b) = beats.get(self.next) {
             let past_end = if exclusive {
@@ -79,6 +106,8 @@ impl Clock {
                 index: self.next,
                 center,
                 tolerance,
+                slope: samples_per_score_sec,
+                loop_end,
             }));
             self.next += 1;
         }
@@ -218,9 +247,12 @@ impl PracticeSession {
         } = self.settings;
         at += latency_secs * rate;
         let tolerance = tolerance_secs.max(0.0) * rate;
+        if let Some((l, _)) = wrap {
+            self.clock.last_wrap_end = Some(l.end);
+        }
         if let Some((l, n)) = wrap {
             for pass in l.passes - (n - 1)..=l.passes {
-                self.clock.span(&self.beats, (start, at), l.end, slope, tolerance, true);
+                self.clock.span(&self.beats, (start, at), l.end, slope, tolerance, true, Some(l.end));
                 self.clock.pending.push_back(Event::EndPass(pass));
                 at += (l.end - start) * slope;
                 start = l.start;
@@ -228,12 +260,13 @@ impl PracticeSession {
             }
         }
         self.clock
-            .span(&self.beats, (start, at), score, slope, tolerance, false);
+            .span(&self.beats, (start, at), score, slope, tolerance, false, looping.map(|l| l.end));
         self.clock.last_score = Some(score);
         self.clock.last_loop = looping;
 
         self.samples.extend(samples);
-        let drop = self.samples.len().saturating_sub((HISTORY_SECS * rate) as usize);
+        // Long bends and slides need their whole contour in the history.
+        let drop = self.samples.len().saturating_sub((HISTORY_SECS.max(self.techniques.history_secs) * rate) as usize);
         self.samples.drain(..drop);
         self.first_index += drop as u64;
         self.onsets.feed(&self.samples, self.first_index);
@@ -243,7 +276,7 @@ impl PracticeSession {
             let Some(&event) = self.clock.pending.front() else { break };
             match event {
                 Event::Beat(b) => {
-                    if b.center + b.tolerance + WINDOW as f64 > end {
+                    if self.ready_at(b) > end {
                         break;
                     }
                     self.clock.pending.pop_front();

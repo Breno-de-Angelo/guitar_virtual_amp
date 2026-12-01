@@ -239,6 +239,8 @@ impl OutputRenderer {
                 peak = peak.max(sample.saturating_abs()).max(raw_clip);
             }
             self.controls.record_input_peak(peak as f32 / i16::MAX as f32);
+            // Pre-pedal packets for the opt-in articulation coach (technique practice).
+            self.controls.practice_input.publish(block);
             // The setup wizard's round-trip probe listens to the input before the pedals.
             let dry_tap = self.controls.analysis_dry() || self.controls.probe_monitor();
             // The recorder's DI is independent of the tuner/visualizer selector.

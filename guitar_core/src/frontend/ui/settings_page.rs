@@ -394,13 +394,13 @@ impl SettingsPage {
                     .checkbox(
                         &mut settings.ui.analysis_dry,
                         tr(
-                            "Tuner, practice and analyzer listen to the guitar before the pedals",
-                            "Afinador, prática e analisador ouvem a guitarra antes dos pedais",
+                            "Tuner, analyzer and pitch-only practice listen before the pedals",
+                            "Afinador, analisador e prática sem técnicas ouvem antes dos pedais",
                         ),
                     )
                     .on_hover_text(tr(
-                        "Distortion, octavers and delays make pitch detection harder; the dry signal is cleaner",
-                        "Distorção, oitavadores e delays dificultam a detecção de notas; o sinal sem pedais é mais limpo",
+                        "Effects can obscure pitch. Technique practice always listens before the pedals; the sound you hear is unchanged.",
+                        "Efeitos podem mascarar a altura. A prática de técnicas sempre ouve antes dos pedais, sem mudar o som que você ouve.",
                     ))
                     .changed()
                 {

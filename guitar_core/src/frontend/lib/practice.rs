@@ -19,6 +19,7 @@
 use std::collections::{HashMap, VecDeque};
 
 use crate::shared::practice_timing::{NoteAttempt, TimingSummary, TimingTake};
+use super::practice_technique::{Grade, History, TechniquePractice};
 use crate::shared::tab::model::ScoreTrack;
 use crate::shared::tab::timeline::Timeline;
 
@@ -336,6 +337,8 @@ pub struct PracticeSession {
     pass_timing: TimingSummary,
     last_pass: Option<TimingSummary>,
     run: TimingTake,
+    /// Expressive techniques (bends, slides, vibrato...) graded on single notes.
+    pub(crate) techniques: TechniquePractice,
     pub settings: PracticeSettings,
 }
 impl PracticeSession {
@@ -363,6 +366,7 @@ impl PracticeSession {
             pass_timing: TimingSummary::default(),
             last_pass: None,
             run: TimingTake::default(),
+            techniques: TechniquePractice::default(),
             settings,
         }
     }
@@ -409,12 +413,14 @@ impl PracticeSession {
     /// Forgets the marks of the bars in `bars` (before another loop pass),
     /// keeping the statistics.
     pub fn clear_marks_in(&mut self, bars: std::ops::RangeInclusive<usize>) {
+        self.techniques.marked.retain(|key| !bars.contains(&key.bar));
         self.marks.retain(|key, _| !bars.contains(&key.bar));
         self.offsets.retain(|key, _| !bars.contains(&key.bar));
     }
 
     /// Clears results and statistics (keeps settings).
     pub fn reset(&mut self) {
+        self.techniques.reset();
         self.marks.clear();
         self.stats = PracticeStats::default();
         self.offsets.clear();
@@ -538,9 +544,44 @@ impl PracticeSession {
         true
     }
 
+    /// The input sample index by which `due` can be judged: a technique note waits
+    /// for its whole contour (release, arrival), an ordinary one for one window.
+    fn ready_at(&self, due: DueBeat) -> f64 {
+        let beat = &self.beats[due.index];
+        let ordinary = due.center + due.tolerance + WINDOW as f64;
+        if self.techniques.at(beat).is_none() {
+            return ordinary;
+        }
+        let tolerance = self.settings.tolerance_secs;
+        let score_due = self.techniques.due(beat, tolerance, WINDOW as f64 / self.sample_rate);
+        due.index_of(beat.secs, score_due, self.clock.current_slope().unwrap_or(due.slope)).max(ordinary)
+    }
+
+    /// Expressive grade of a single technique note on the input clock, if it has one.
+    fn technique_grade(&self, due: DueBeat) -> Option<(bool, Grade)> {
+        let beat = &self.beats[due.index];
+        let goal = self.techniques.at(beat)?;
+        // A loop ending before the slide/bend arrives never plays the target.
+        if due.loop_end.or_else(|| self.clock.pending_wrap_end()).is_some_and(|end| goal.cut_by(end)) {
+            return Some((true, Grade::pitches(vec![false])));
+        }
+        let end = self.first_index + self.samples.len() as u64;
+        let history = History { samples: &self.samples, first: self.first_index, min: self.first_index, end, rate: self.sample_rate };
+        let slope = self.clock.current_slope().unwrap_or(due.slope);
+        let grade = goal.judge(history, self.settings.tolerance_secs, |t| Some(due.index_of(beat.secs, t, slope)))?;
+        Some((false, grade))
+    }
+
     /// Score on the original deadline. If nothing matched in tolerance, keep
     /// the miss (and its run ordinal) for a short, advice-only second look.
     fn judge(&mut self, due: DueBeat) {
+        // The technique judge decides right/wrong for a technique note (a hammer-on or
+        // slide has no new pick to find); onsets still time it when there is an attack.
+        let technique = self.technique_grade(due);
+        if technique.as_ref().is_some_and(|(cut, _)| *cut) {
+            return; // not played in this pass: neither a hit nor a miss
+        }
+        let technique = technique.map(|(_, grade)| grade);
         let beat = &self.beats[due.index];
         let pitched: Vec<_> = beat.notes.iter().map(|n| n.1).filter(|&p| p < 128).collect();
         let mut verified = HashMap::new();
@@ -561,11 +602,16 @@ impl PracticeSession {
             picks.push(hit);
         }
         let mut misses = Vec::new();
-        let hits = picks.iter().flatten().count();
+        let credited: Vec<bool> = match (&technique, self.techniques.legato_target(beat)) {
+            (Some(grade), _) => grade.notes.clone(),
+            (None, Some(link)) => vec![link; beat.notes.len()],
+            (None, None) => picks.iter().map(Option::is_some).collect(),
+        };
+        let hits = credited.iter().filter(|&&h| h).count();
         for (i, (&(key, p), picked)) in beat.notes.iter().zip(picks).enumerate() {
             self.last_expected[p as usize] = Some(due.center);
             let offset_ms = picked.map(|at| self.offset_ms(at, due.center));
-            self.marks.insert(key, picked.is_some());
+            self.marks.insert(key, credited.get(i).copied().unwrap_or(false));
             if let Some((at, ms)) = picked.zip(offset_ms) {
                 self.comparison.observe(due.index, i, ms);
                 self.used[p as usize] = Some(at);
@@ -578,6 +624,14 @@ impl PracticeSession {
                 offset_ms, rhythm_only: p == RHYTHM_ONLY, ..Default::default() };
             self.pass_timing.record(&attempt);
             self.run.record(attempt);
+        }
+        if let Some(grade) = &technique {
+            let beat = self.beats[due.index].clone();
+            self.techniques.record(&beat, grade);
+        } else if !self.techniques.marked.is_empty() {
+            for (key, _) in &self.beats[due.index].notes {
+                self.techniques.marked.remove(key);
+            }
         }
         self.advice = (!misses.is_empty()).then_some(PendingAdvice { due, previous: self.previous_beat_center, misses });
         self.previous_beat_center = Some((due.center, due.tolerance));

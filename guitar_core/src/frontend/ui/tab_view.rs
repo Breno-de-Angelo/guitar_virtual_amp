@@ -518,6 +518,8 @@ pub struct TabOverlay<'a> {
     pub marks: Option<&'a NoteMarks>,
     /// Latest signed attack offsets for the same track/pass as `marks`.
     pub timing_marks: Option<&'a HashMap<NoteKey, i16>>,
+    /// Frets whose mark represents the articulation rather than pitch alone.
+    pub techniques: Option<&'a std::collections::HashSet<NoteKey>>,
     /// Practice accuracy per bar (0..1), drawn as a red-to-green tint.
     pub bar_heat: Option<&'a HashMap<usize, f32>>,
     /// First and last bar (0-based, inclusive) of the practice loop.
@@ -672,6 +674,7 @@ pub fn tab_view(
                             staff_height,
                             marks,
                             timing_marks: overlay.timing_marks,
+                            techniques: overlay.techniques,
                             // The notation shows the rhythm when both are on.
                             rhythm: layout.notation.is_none(),
                             tab_clef: layout.notation.is_some() && bar_layout.bar == range.start,
@@ -833,6 +836,7 @@ struct TabStaff<'a> {
     staff_height: f32,
     marks: Option<&'a NoteMarks>,
     timing_marks: Option<&'a HashMap<NoteKey, i16>>,
+    techniques: Option<&'a std::collections::HashSet<NoteKey>>,
     /// Rhythm stems under the staff.
     rhythm: bool,
     /// "TAB" in the lead room (at a row start under notation).
@@ -913,6 +917,9 @@ fn paint_tab_bar(staff: &TabStaff, hover: Option<Pos2>) -> Option<NoteKey> {
                 }
                 if mark.is_some() && let Some(ms) = staff.timing_marks.and_then(|m| m.get(&key)) {
                     timing_marker(painter, rect, *ms, palette.text);
+                }
+                if let Some(hit) = mark && staff.techniques.is_some_and(|set| set.contains(&key)) {
+                    super::practice_technique::badge(painter, pos2(rect.left() - 5.0, y - 3.5), hit, color, palette.note_bg);
                 }
                 painter.galley(rect.min + vec2(1.0, -1.0), galley, color);
                 if track.percussion {

@@ -23,6 +23,7 @@ mod file_tone;
 mod tab_editor;
 mod looper;
 mod onboarding;
+mod technique;
 
 use std::path::{Path, PathBuf};
 
@@ -842,6 +843,11 @@ fn main() {
         std::env::set_var("XDG_DATA_HOME", scratch.join("data"));
     }
 
+    if matches!(filter.as_str(), "technique" | "technique_dry" | "technique_vibrato" | "technique_release") {
+        technique::shots(&dir, &scratch, &filter);
+        let _ = std::fs::remove_dir_all(&scratch);
+        return;
+    }
     if let Some(needle) = onboarding::selection(&filter) {
         if let Err(e) = onboarding::render(&dir, needle) {
             eprintln!("{e}");

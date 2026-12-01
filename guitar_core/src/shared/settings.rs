@@ -60,11 +60,14 @@ pub struct PracticePrefs {
     pub tolerance_ms: f32,
     /// 0 = lenient, 1 = strict.
     pub strictness: f32,
+    /// Check the articulation of annotated single notes instead of just their frets.
+    #[serde(default)]
+    pub check_techniques: bool,
 }
 
 impl Default for PracticePrefs {
     fn default() -> Self {
-        Self { extra_latency_ms: 0.0, tolerance_ms: 120.0, strictness: 0.5 }
+        Self { extra_latency_ms: 0.0, tolerance_ms: 120.0, strictness: 0.5, check_techniques: false }
     }
 }
 
@@ -459,7 +462,7 @@ mod tests {
                     tempo_ratio: 1.01,
                 },
             )]),
-            practice: PracticePrefs { extra_latency_ms: 15.0, tolerance_ms: 80.0, strictness: 0.7 },
+            practice: PracticePrefs { extra_latency_ms: 15.0, tolerance_ms: 80.0, strictness: 0.7, check_techniques: true },
             ui: UiPrefs { theme: ThemePref::Light, zoom: 1.25, setlist: vec![PresetRef::Factory("Rock Lead".into())], ..Default::default() },
             practice_log: BTreeMap::from([("/tabs/song.gp5".to_string(), PracticeRecord { runs: 3, ..Default::default() })]),
             tab_library_dir: Some(PathBuf::from("/tabs")),

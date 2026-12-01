@@ -1111,7 +1111,8 @@ impl TabPlayerPanel {
             return;
         }
         let Some(tab) = &self.tab else { return };
-        let up_to_date = matches!(&self.practice, Some((path, track, _)) if *path == tab.path && *track == self.selected_track);
+        let up_to_date = matches!(&self.practice, Some((path, track, s)) if *path == tab.path
+            && *track == self.selected_track && s.techniques.enabled() == self.practice_prefs.check_techniques);
         if up_to_date {
             return;
         }
@@ -1120,19 +1121,27 @@ impl TabPlayerPanel {
             0 => GLOBAL_CONFIG.sample_rate as f64,
             rate => rate as f64,
         };
-        let beats = expected_beats(track, &tab.timeline);
-        let settings = self.practice_settings(0.0);
-        self.practice = Some((tab.path.clone(), self.selected_track, PracticeSession::new(beats, rate, settings)));
+        let session = PracticeSession::for_track(track, &tab.timeline, rate, self.practice_settings(0.0), self.practice_prefs.check_techniques);
+        self.practice = Some((tab.path.clone(), self.selected_track, session));
     }
 
-    /// Hands the guitar samples that arrived this frame to practice mode.
-    /// Call every frame, also while another page is shown.
+    pub(crate) fn checking_techniques(&self) -> bool {
+        self.practice_on && self.practice_prefs.check_techniques
+    }
+
+    /// Single analysis stream (e.g. for callers supplying their own DI).
     pub fn feed_input(&mut self, samples: &[f32], audio_latency_secs: f32) {
+        self.feed_practice_input(samples, samples, false, audio_latency_secs);
+    }
+
+    /// `analysis` follows the analyzer preference; `guitar` is always dry for
+    /// technique grading. A real capture gap re-anchors without grading it.
+    pub(crate) fn feed_practice_input(&mut self, analysis: &[f32], guitar: &[f32], gap: bool, audio_latency_secs: f32) {
         let rate = match self.player.status().output_rate() {
             0 => GLOBAL_CONFIG.sample_rate as u32,
             rate => rate,
         };
-        self.transcriber.feed_input(samples, rate);
+        self.transcriber.feed_input(analysis, rate);
         if !self.practice_on {
             // Loop passes count on every page, not just while Tabs is shown.
             self.on_loop_passes();
@@ -1148,7 +1157,8 @@ impl TabPlayerPanel {
         if let Some((_, _, session)) = &mut self.practice {
             session.settings = settings;
             session.set_transport(speed, looping);
-            session.feed(samples, score_secs, playing);
+            // `guitar` is the dry stream for technique grading; a capture gap re-anchors without grading.
+            session.feed(guitar, score_secs, playing && !gap);
         }
         // After feeding, so a pass is scored once its last notes are judged.
         self.on_loop_passes();
@@ -1774,15 +1784,15 @@ impl TabPlayerPanel {
         self.ensure_practice();
         let palette = Palette::of(ui.ctx());
         let Some((_, _, session)) = &mut self.practice else { return };
-        let mut prefs_changed = false;
+        let (mut prefs_changed, retry) = super::practice_technique::controls(ui, &mut self.practice_prefs.check_techniques, &session.techniques, self.practice_loop.range);
         let mut reset = false;
         ui.horizontal_wrapped(|ui| {
             if session.beat_count() == 0 {
                 ui.colored_label(
                     palette.warn,
                     tr(
-                        "This track has no notes to check (drums or empty).",
-                        "Esta faixa não tem notas para conferir (bateria ou vazia).",
+                        "No notes to check on this track with these settings.",
+                        "Não há notas para conferir nesta faixa com estas opções.",
                     ),
                 );
                 return;
@@ -1856,6 +1866,16 @@ impl TabPlayerPanel {
         if prefs_changed {
             settings.practice = self.practice_prefs.clone();
             save_settings(settings);
+        }
+        if let Some(start) = retry {
+            // This is an intentional seek, not a wrap: don't judge the old
+            // audio as a loop tail, and don't erase the session totals.
+            if let Some((_, _, session)) = &mut self.practice {
+                session.feed(&[], start, false);
+            }
+            self.player.pause();
+            self.player.seek(start);
+            self.toggle_play(settings);
         }
         self.practice_history_row(ui, settings);
     }
@@ -2293,6 +2313,7 @@ impl TabPlayerPanel {
         let overlay = TabOverlay {
             marks: session.map(PracticeSession::marks),
             timing_marks: session.map(PracticeSession::timing_marks),
+            techniques: session.map(|s| &s.techniques.marked),
             bar_heat: heat.as_ref(),
             loop_bars: self.practice_loop.on.then_some(self.practice_loop.bars),
             edit_cell: None,
