@@ -23,3 +23,4 @@ pub mod widgets;
 pub mod midi_settings;
 pub(crate) mod onboarding;
 mod practice_technique;
+pub(super) mod practice_inputs;

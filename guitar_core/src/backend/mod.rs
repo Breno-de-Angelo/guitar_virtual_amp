@@ -10,3 +10,4 @@ mod ring_buffer;
 pub mod audio_file;
 pub mod song_player;
 pub(crate) mod practice_input;
+pub(crate) mod practice_tap;

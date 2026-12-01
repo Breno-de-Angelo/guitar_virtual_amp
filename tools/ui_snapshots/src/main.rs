@@ -11,6 +11,7 @@
 //! `midi` exercises MIDI learn on the Settings page in both languages, themes and sizes.
 //! the download page's screenshots instead (`site_shots`). `onboarding` or
 //! `onboarding_<substring>` opts into the setup wizard matrix instead.
+//! `practice_inputs` renders played bass and drum studies and their settings, no tab file needed.
 //!
 //! The app runs without audio devices (`AudioSetup::without_audio`), and
 //! `XDG_CONFIG_HOME`/`XDG_DATA_HOME` point at a scratch folder so it never
@@ -24,6 +25,7 @@ mod tab_editor;
 mod looper;
 mod onboarding;
 mod technique;
+mod practice_inputs;
 
 use std::path::{Path, PathBuf};
 
@@ -843,6 +845,11 @@ fn main() {
         std::env::set_var("XDG_DATA_HOME", scratch.join("data"));
     }
 
+    if filter == "practice_inputs" {
+        practice_inputs::shots(&dir, &scratch);
+        let _ = std::fs::remove_dir_all(&scratch);
+        return;
+    }
     if matches!(filter.as_str(), "technique" | "technique_dry" | "technique_vibrato" | "technique_release") {
         technique::shots(&dir, &scratch, &filter);
         let _ = std::fs::remove_dir_all(&scratch);

@@ -898,9 +898,13 @@ impl OutputRenderer {
         tone_requested: bool,
         mut write: impl FnMut(usize, f32),
     ) -> usize {
+        // Snapshot the practice take before rendering this callback's song or mic.
+        let practice = shared.song_player.practice_tap.begin_callback();
         let mut mix = OutputMix::new(&shared.controls, &shared.record_tx);
         let probe_only = shared.controls.probe_monitor();
         let volume = shared.controls.effective_volume();
+        // Dry mic paired with the song actually mixed for the speakers (echo reduction).
+        let mut paired = practice.frames(volume);
         tone.begin_callback(tone_requested && !probe_only, if probe_only { 0.0 } else { volume });
         let (mut start, mut end) = (0, 0);
         let mut peak = 0.0_f32;
@@ -915,6 +919,7 @@ impl OutputRenderer {
                     shared.song_player.try_render(samples);
                 }
             }
+            paired.push(dry, song[i - start]);
             let mixed = mix.frame(dry, guitar, click, song[i - start], tone.next_sample());
             // Never feed a loopback cable/microphone back to the speakers while checking
             // the round trip: only the (capped) latency pulse plays. The wizard stops the
@@ -923,6 +928,7 @@ impl OutputRenderer {
             peak = peak.max(sample.abs());
             write(i, sample);
         });
+        paired.finish();
         shared.controls.record_output_peak(peak);
         missing
     }

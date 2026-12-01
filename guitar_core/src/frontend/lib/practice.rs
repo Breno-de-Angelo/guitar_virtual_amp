@@ -26,6 +26,10 @@ use crate::shared::tab::timeline::Timeline;
 mod onsets;
 mod pass_compare;
 mod transport;
+#[path = "practice_bass.rs"]
+pub mod bass;
+#[path = "practice_drums.rs"]
+pub mod drums;
 #[cfg(test)]
 mod boundaries;
 #[cfg(test)]
@@ -339,6 +343,12 @@ pub struct PracticeSession {
     run: TimingTake,
     /// Expressive techniques (bends, slides, vibrato...) graded on single notes.
     pub(crate) techniques: TechniquePractice,
+    /// Use pitch-dependent bass windows and reject played octave substitutes.
+    pub bass: bool,
+    /// Attack-only judging for a drum track, with its own clock and cursor.
+    drums: Option<Box<drums::DrumState>>,
+    /// The drum judge's next unscheduled hit.
+    drum_next: usize,
     pub settings: PracticeSettings,
 }
 impl PracticeSession {
@@ -367,9 +377,15 @@ impl PracticeSession {
             last_pass: None,
             run: TimingTake::default(),
             techniques: TechniquePractice::default(),
+            bass: false,
+            drums: None,
+            drum_next: 0,
             settings,
         }
     }
+
+    /// Sample clock used by the scorer (rebuild it if the output rate changes).
+    pub fn sample_rate(&self) -> f64 { self.sample_rate }
 
     pub fn beat_count(&self) -> usize {
         self.beats.len()
@@ -399,10 +415,12 @@ impl PracticeSession {
         self.stats
     }
 
-    /// `bar -> (notes hit, notes judged)` from the latest marks.
+    /// `bar -> (targets hit, targets judged)` from the latest marks. Drum
+    /// chords are one target, though every score note has its own mark.
     pub fn bar_results(&self) -> std::collections::BTreeMap<usize, (u32, u32)> {
         let mut results = std::collections::BTreeMap::new();
         for (key, &hit) in &self.marks {
+            if self.drums.as_ref().is_some_and(|d| !d.group_keys.contains(key)) { continue; }
             let entry = results.entry(key.bar).or_insert((0, 0));
             entry.0 += u32::from(hit);
             entry.1 += 1;
@@ -421,6 +439,7 @@ impl PracticeSession {
     /// Clears results and statistics (keeps settings).
     pub fn reset(&mut self) {
         self.techniques.reset();
+        if let Some(d) = &mut self.drums { d.reset(); }
         self.marks.clear();
         self.stats = PracticeStats::default();
         self.offsets.clear();
@@ -544,11 +563,33 @@ impl PracticeSession {
         true
     }
 
+    /// Marks and statistics for an attack-only (drum) result.
+    fn record(&mut self, beat: &ExpectedBeat, results: &[bool]) {
+        let hits = results.iter().filter(|h| **h).count();
+        for ((key, _), &hit) in beat.notes.iter().zip(results) {
+            self.marks.insert(*key, hit);
+        }
+        let stats = &mut self.stats;
+        stats.notes_judged += results.len() as u32;
+        stats.notes_hit += hits as u32;
+        stats.beats_judged += 1;
+        if beat_is_correct(hits, results.len()) {
+            stats.beats_hit += 1;
+            stats.streak += 1;
+            stats.best_streak = stats.best_streak.max(stats.streak);
+        } else {
+            stats.streak = 0;
+        }
+    }
+
     /// The input sample index by which `due` can be judged: a technique note waits
     /// for its whole contour (release, arrival), an ordinary one for one window.
     fn ready_at(&self, due: DueBeat) -> f64 {
         let beat = &self.beats[due.index];
         let ordinary = due.center + due.tolerance + WINDOW as f64;
+        if self.bass && let Some(ready) = bass::ready_at(self, due) {
+            return ready;
+        }
         if self.techniques.at(beat).is_none() {
             return ordinary;
         }
@@ -602,10 +643,12 @@ impl PracticeSession {
             picks.push(hit);
         }
         let mut misses = Vec::new();
-        let credited: Vec<bool> = match (&technique, self.techniques.legato_target(beat)) {
-            (Some(grade), _) => grade.notes.clone(),
-            (None, Some(link)) => vec![link; beat.notes.len()],
-            (None, None) => picks.iter().map(Option::is_some).collect(),
+        let bass = if self.bass && technique.is_none() { bass::judge(self, due) } else { None };
+        let credited: Vec<bool> = match (&technique, self.techniques.legato_target(beat), bass) {
+            (Some(grade), _, _) => grade.notes.clone(),
+            (None, Some(link), _) => vec![link; beat.notes.len()],
+            (None, None, Some(register)) => register,
+            (None, None, None) => picks.iter().map(Option::is_some).collect(),
         };
         let hits = credited.iter().filter(|&&h| h).count();
         for (i, (&(key, p), picked)) in beat.notes.iter().zip(picks).enumerate() {

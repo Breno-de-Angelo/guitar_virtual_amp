@@ -26,6 +26,7 @@ use std::sync::{Arc, Mutex};
 use rustysynth::{SoundFont, Synthesizer, SynthesizerSettings};
 
 use crate::backend::audio_file::DecodedAudio;
+use crate::backend::practice_tap::PracticeTap;
 use crate::shared::tab::timeline::{NoteEvent, PITCH_BEND_RANGE, SyncMap, Timeline};
 
 /// Frames rendered between event checks: note timing resolution is
@@ -418,6 +419,7 @@ impl PlayerEngine {
 pub struct SongPlayer {
     engine: Arc<Mutex<PlayerEngine>>,
     status: Arc<PlayerStatus>,
+    pub(crate) practice_tap: Arc<PracticeTap>,
 }
 
 impl Default for SongPlayer {
@@ -430,7 +432,11 @@ impl SongPlayer {
     pub fn new() -> Self {
         let status = Arc::new(PlayerStatus::default());
         status.output_rate.store(48_000, Ordering::Relaxed);
-        Self { engine: Arc::new(Mutex::new(PlayerEngine::new(status.clone()))), status }
+        Self {
+            engine: Arc::new(Mutex::new(PlayerEngine::new(status.clone()))),
+            status,
+            practice_tap: Arc::new(PracticeTap::default()),
+        }
     }
 
     pub fn status(&self) -> &PlayerStatus {
@@ -452,6 +458,7 @@ impl SongPlayer {
 
     /// Called whenever an output stream is (re)built for a device.
     pub fn set_output_rate(&self, rate: u32) {
+        self.practice_tap.stream_changed();
         let rate = rate.max(1);
         self.status.output_rate.store(rate, Ordering::Relaxed);
         let soundfont = self.with(|e| {

@@ -165,7 +165,8 @@ impl PracticeSession {
 
     /// A loop has wrapped but some of that pass's input has yet to arrive.
     pub fn settling(&self) -> bool {
-        self.clock.pending.iter().any(|e| matches!(e, Event::EndPass(_)))
+        self.drums.as_ref().is_some_and(|d| d.settling())
+            || self.clock.pending.iter().any(|e| matches!(e, Event::EndPass(_)))
     }
 
     /// Supply the transport's actual range/counter, so `feed` can tell a
@@ -182,6 +183,12 @@ impl PracticeSession {
     /// Feeds the analysis samples ending at `score`. With just a score
     /// clock, backwards jumps are treated as wraps, as in the original API.
     pub fn feed(&mut self, samples: &[f32], score: f64, playing: bool) {
+        // A drum track has its own attack clock (no pitch, no onset engine).
+        if let Some(mut drums) = self.drums.take() {
+            drums.feed(self, samples, score, playing);
+            self.drums = Some(drums);
+            return;
+        }
         let infer_wrap = self.transport.is_none();
         let (speed, looping) = self.transport.unwrap_or((1.0, None));
         if !playing || !score.is_finite() {
