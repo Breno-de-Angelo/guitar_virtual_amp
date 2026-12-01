@@ -588,10 +588,13 @@ fn split_vocals(
         .and_then(|path| crate::backend::audio_file::decode_file_stereo(&path))?;
     // The model's target is the lead vocal; the rest of the stem the backing.
     let split = LeadSplit::new(&stereo, lead).ok_or("lead/backing vocals: sample rates differ")?;
-    let (lead, backing) = (mid(&split.lead), mid(&split.rhythm));
+    Ok(keep_backing(mid(&split.lead), mid(&split.rhythm)))
+}
+
+fn keep_backing(lead: Mono, backing: Mono) -> Option<(Mono, Mono)> {
     let power = |x: &[f32]| x.iter().map(|v| (*v as f64).powi(2)).sum::<f64>();
     let share = power(&backing.samples) / (power(&lead.samples) + power(&backing.samples)).max(1e-12);
-    Ok((share >= MIN_BACKING_SHARE).then_some((lead, backing)))
+    (share >= MIN_BACKING_SHARE).then_some((lead, backing))
 }
 
 /// Mid signal `(left + right) / 2` of a stereo stem.
@@ -984,18 +987,22 @@ pub fn separate_tab_tracks(
     let source = meta.source.path.clone().filter(|p| p.is_file()).ok_or_else(|| {
         trf!("the recording isn't there anymore ({})", "a gravação não está mais lá ({})", meta.source.file_name)
     })?;
-    let separator = separation::find_separator()
-        .ok_or_else(|| tr("no source separator is installed", "nenhum separador de instrumentos está instalado").to_string())?;
+    let separator = separation::vocal_isolation::separator_for_rebuild(&meta)
+        .ok_or_else(|| tr("the source separator for this tab is not installed", "o separador de instrumentos desta tab não está instalado").to_string())?;
     let wants = |prefix: &str| meta.tracks.iter().any(|t| t.stem.starts_with(prefix));
     let (wants_lead, wants_pan) = (wants("guitar (base") || wants("guitar (solo)"), wants("guitar ("));
     let lead_model = wants_lead.then(separation::find_lead_rhythm).flatten();
-    let vocal_model = wants("vocals (").then(separation::find_backing_vocals).flatten();
+    let vocal_model = wants("vocals (").then(|| separation::karaoke::for_rebuild(&separator, &meta.separation)).transpose()?;
     let wants_rhythm_pan = wants("guitar (base ");
     let second = lead_model.is_some() as usize + vocal_model.is_some() as usize;
     let sep_share = 0.9 - 0.15 * second as f32;
     let work_dir = std::env::temp_dir().join(format!("gva_tracks_{}_{}", std::process::id(), meta.source.sha256.get(..12).unwrap_or("tab")));
     let result = (|| {
-        let stems = separation::separate(&separator, &source, &work_dir, &mut |p| progress(sep_share * p), cancel)?;
+        let stems = separation::vocal_isolation::separate_for_tracks(
+            &separator, &source, &work_dir, separation::vocal_isolation::requested_by(&meta),
+            &mut |p| progress(sep_share * p), cancel,
+        )?;
+        stems.check_vocal_rebuild(&meta, &separator)?;
         let guitar = crate::backend::audio_file::decode_file_stereo(&stems.path("guitar")).ok();
         let split = match (&lead_model, &guitar) {
             (Some(model), Some(st)) if !st.mono_source => {
@@ -1015,11 +1022,9 @@ pub fn separate_tab_tracks(
         let vocals = match &vocal_model {
             Some(model) => {
                 let start = 0.9 - 0.15 * vocal_model.is_some() as usize as f32;
-                split_vocals(model, &stems.path("vocals"), &work_dir, &mut |p| progress(start + 0.15 * p), cancel)
-                    .unwrap_or_else(|e| {
-                        log::warn!("{e}");
-                        None
-                    })
+                let (lead, backing, _) = model.split(&stems, &work_dir, &mut |p| progress(start + 0.15 * p), cancel)?
+                    .ok_or_else(|| tr("recorded vocal split did not pass the backing gate", "a divisão vocal gravada não atingiu o limiar de apoio"))?;
+                Some((lead, backing))
             }
             None => None,
         };
@@ -1064,6 +1069,7 @@ pub fn separate_tab_tracks(
             .iter()
             .map(|a| a.as_ref().map(|m| repository::TrackAudio { samples: &m.samples, sample_rate: m.rate }))
             .collect();
+        // Rebuilding audio does not change which models transcribed the notes.
         repository::write_track_audio(tab_path, &mut meta, &audio);
         repository::save_metadata(tab_path, &meta)?;
         progress(1.0);
@@ -1109,9 +1115,7 @@ pub fn run(
     let lead_model = (separator.is_some() && request.guitar && split_enabled())
         .then(separation::find_lead_rhythm)
         .flatten();
-    let vocal_model = (separator.is_some() && request.others)
-        .then(separation::find_backing_vocals)
-        .flatten();
+    let vocal_model = separator.as_ref().filter(|_| request.others).and_then(separation::karaoke::for_transcription);
     let (guitar_stem, guitar_stereo, lead_split, bass_stem, drums_audio, other_stems, separation_name) = match &separator {
         Some(separator) => {
             let (base, share) = Stage::Separating.span(true);
@@ -1121,10 +1125,11 @@ pub fn run(
             let second_stages = lead_model.is_some() as usize + vocal_model.is_some() as usize;
             let first = if second_stages > 0 { 0.8 } else { 1.0 };
             let stage_share = (1.0 - first) / second_stages.max(1) as f32;
-            let stems = separation::separate(
+            let stems = separation::vocal_isolation::separate_for_tracks(
                 separator,
                 &request.audio_path,
                 &work_dir,
+                request.others,
                 &mut |p| {
                     progress(Progress {
                         stage: Stage::Separating,
@@ -1202,12 +1207,12 @@ pub fn run(
             };
             // Lead and backing vocals, when the model is installed
             // (`MIN_BACKING_SHARE` decides whether there are backing vocals).
-            let mut vocals_split = false;
+            let mut vocal_recipe = None;
             if let Some(model) = &vocal_model
                 && let Some(k) = others.iter().position(|p| p.stem == others::OtherStem::Vocals)
             {
                 let start = first + stage_share * lead_model.is_some() as usize as f32;
-                let split = split_vocals(model, &stems.path("vocals"), &work_dir, &mut |p| {
+                let split = model.split(&stems, &work_dir, &mut |p| {
                     progress(Progress { stage: Stage::Separating, overall: base + share * (start + stage_share * p) })
                 }, cancel);
                 if cancel.load(Ordering::Relaxed) {
@@ -1215,10 +1220,10 @@ pub fn run(
                     return Err("cancelado".into());
                 }
                 match split {
-                    Ok(Some((lead, backing))) => {
+                    Ok(Some((lead, backing, recipe))) => {
                         others[k] = OtherPart { stem: others::OtherStem::Vocals, audio: lead, label: "vocals (lead)".into(), name: Some("Voz 1 (IA)".into()) };
                         others.insert(k + 1, OtherPart { stem: others::OtherStem::Vocals, audio: backing, label: "vocals (backing)".into(), name: Some("Voz 2 (IA)".into()) });
-                        vocals_split = true;
+                        vocal_recipe = Some(recipe);
                     }
                     Ok(None) => {}
                     Err(e) => log::warn!("lead/backing vocals split failed, keeping one vocal track: {e}"),
@@ -1229,8 +1234,9 @@ pub fn run(
                 (Some(_), Some(model)) => format!("{} + {}", separator.name(), model.name()),
                 _ => separator.name(),
             };
-            if let (true, Some(model)) = (vocals_split, &vocal_model) {
-                name = format!("{name} + {}", model.name());
+            stems.record_recipe(&mut name);
+            if let Some(recipe) = vocal_recipe {
+                name = format!("{name} + {recipe}");
             }
             (guitar, guitar_stereo, lead_split, bass, drums, others, name)
         }
