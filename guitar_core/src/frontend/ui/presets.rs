@@ -295,6 +295,12 @@ impl PresetPanel {
         self.confirm_overwrite = None;
         let Some(preset) = load_preset_ref(preset_ref) else { return };
         let kind = PresetKind::of(preset_ref, &preset);
+        self.prefill_save_form(&preset, kind);
+    }
+
+    /// A tone from a tab has song metadata but no preset file to overwrite.
+    pub(crate) fn prefill_save_form(&mut self, preset: &Preset, kind: PresetKind) {
+        self.confirm_overwrite = None;
         self.save_name = if kind == PresetKind::Estimated { own_copy_name(&preset.name) } else { preset.name.clone() };
         if kind == PresetKind::Factory {
             self.save_song.clear();

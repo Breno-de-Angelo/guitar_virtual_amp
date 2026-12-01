@@ -35,7 +35,7 @@ use crate::{
         },
         ui::settings_page::{SettingsPage, shortcuts_grid},
         ui::spotify::{SpotifyAction, SpotifyPanel},
-        ui::tab_player::TabPlayerPanel,
+        ui::tab_player::{TabPlayerPanel, TabToneChoice},
         ui::tone3000::{LoadedTone, Tone3000Panel, ToneTarget},
         ui::tuner::{TAB_TUNING, TunerPanel},
         ui::widgets::{MeterState, level_meter},
@@ -441,6 +441,20 @@ impl AudioApp {
             pedals: loaded.pedals,
             kind: loaded.kind,
         });
+    }
+
+    /// A file rig is an undoable live edit, never a preset to overwrite on Ctrl+S.
+    fn apply_tab_tone(&mut self, choice: TabToneChoice) {
+        match choice {
+            TabToneChoice::Preset(preset_ref) => self.load_preset_ref(preset_ref),
+            TabToneChoice::File(preset) => {
+                self.preset_panel.prefill_save_form(&preset, PresetKind::Own);
+                self.pedal_chain = preset.pedals;
+                self.current_preset = None;
+                self.settings.last_preset = None;
+                self.save_soon();
+            }
+        }
     }
 
     fn load_preset_ref(&mut self, preset_ref: PresetRef) {
@@ -1119,8 +1133,8 @@ impl AudioApp {
                 if let Some(notice) = self.tab_panel.take_notice() {
                     self.toast(notice, false);
                 }
-                if let Some((_, preset_ref)) = loaded {
-                    self.load_preset_ref(preset_ref);
+                if let Some(choice) = loaded {
+                    self.apply_tab_tone(choice);
                     chain_changed = true;
                 }
                 if self.tab_panel.take_tuner_request() {
@@ -1499,6 +1513,25 @@ mod tests {
         app.finish_frame(&start, false);
         assert!(app.devices.take_pending_chain().is_some(), "MIDI/keyboard toggles too");
         assert!(app.pedalboard.history.can_undo());
+    }
+
+    #[test]
+    fn rse_applies_to_the_live_chain_as_an_undoable_unsaved_edit() {
+        let mut app = app();
+        app.step_preset(1);
+        let before = app.pedal_chain.clone();
+        let pedals = vec![PedalInstance::new(PedalDescription::Amp(Default::default()))];
+        app.apply_tab_tone(TabToneChoice::File(preset::Preset {
+            name: "File clean".into(), song: Some("Soundcheck".into()), artist: None,
+            pedals: pedals.clone(), tags: vec![], author: None,
+        }));
+        app.finish_frame(&before, true);
+        assert_eq!(app.devices.take_pending_chain(), Some(pedals));
+        assert!(app.settings.last_preset.is_none() && app.current_preset.is_none());
+        app.save_current_preset();
+        assert_eq!(app.page, Page::Presets, "Save As, not overwrite");
+        assert!(app.pedalboard.undo(&mut app.pedal_chain));
+        assert_eq!(app.pedal_chain, before);
     }
 
     #[test]

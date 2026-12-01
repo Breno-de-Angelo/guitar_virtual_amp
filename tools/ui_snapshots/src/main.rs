@@ -14,6 +14,7 @@
 mod matrix;
 mod practice_timing;
 mod practice_focus;
+mod file_tone;
 
 use std::path::{Path, PathBuf};
 
@@ -592,7 +593,7 @@ fn main() {
         dense_tab_shots(&dir, &scratch);
         return;
     }
-    if filter == "matrix" {
+    if filter == "uiux_matrix" {
         // The everyday QA set: identical page states across both themes,
         // at both supported layouts. Language still comes from GVA_SNAPSHOT_LANG.
         for page in Page::ALL {
@@ -611,8 +612,11 @@ fn main() {
         }
         return;
     }
-    if filter == "site" {
-        site_shots(&dir, &scratch);
+    if filter == "file_tone" {
+        file_tone::shots(&dir, &scratch);
+        let _ = std::fs::remove_dir_all(&scratch);
+        return;
+    }
     if matches!(filter.as_str(), "matrix" | "batch-error" | "site") {
         if filter == "batch-error" {
             matrix::batch_error(&dir, &scratch);

@@ -2041,6 +2041,7 @@ dependencies = [
  "midir",
  "nam-rs",
  "num-complex",
+ "quick-xml 0.42.0",
  "rfd",
  "rustfft",
  "rustysynth",
@@ -2055,6 +2056,7 @@ dependencies = [
  "tract-onnx",
  "ureq",
  "webbrowser",
+ "zip",
 ]
 
 [[package]]

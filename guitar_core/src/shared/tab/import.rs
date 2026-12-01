@@ -78,17 +78,25 @@ pub fn load_score_bytes(data: &[u8], extension: Option<&str>) -> Result<Score, S
         TabFormat::Gp3 => song.read_gp3(data),
         TabFormat::Gp4 => song.read_gp4(data),
         TabFormat::Gp5 => song.read_gp5(data),
-        TabFormat::Gpx => song.read_gpx(data),
-        TabFormat::Gp => song.read_gp(data),
+        TabFormat::Gpx | TabFormat::Gp => {
+            use guitarpro::io::gpif_import::SongGpifOps;
+            // Unpack once: guitarpro reads the notes/sync, and the smaller
+            // RSE view reads the track sounds that its typed GPIF omits.
+            let contents = super::gpif_archive::read(data, format)?;
+            let g = quick_xml::de::from_str::<guitarpro::io::gpif::Gpif>(&contents.xml)
+                .map_err(|e| trf!("Error reading the Guitar Pro score: {e}", "Erro ao ler a partitura Guitar Pro: {e}"))?;
+            song.read_gpif(&g);
+            song.backing_track_audio = contents.backing_audio;
+            let extras = GpifExtras {
+                tunings: gpif_track_tunings(&g),
+                notes: gpif_notes(&g),
+                sounds: super::rse::track_sounds(&contents.xml, g.tracks.tracks.len()),
+            };
+            return Ok(score_from_song(song, Some(extras)));
+        }
     };
     result.map_err(|e| trf!("Error reading the Guitar Pro file: {e}", "Erro ao ler o arquivo Guitar Pro: {e}"))?;
-    let gpif = match format {
-        TabFormat::Gp => guitarpro::io::gpx::read_gp(data).ok(),
-        TabFormat::Gpx => guitarpro::io::gpx::read_gpx(data).ok(),
-        _ => None,
-    };
-    let gpif = gpif.map(|g| GpifExtras { tunings: gpif_track_tunings(&g), notes: gpif_notes(&g) });
-    Ok(score_from_song(song, gpif))
+    Ok(score_from_song(song, None))
 }
 
 /// What GPIF-based files (GPX/GP) say that guitarpro's `Song` loses.
@@ -96,6 +104,7 @@ struct GpifExtras {
     /// Each track's tuning as read from the XML (see [`gpif_track_tunings`]).
     tunings: Vec<Option<Vec<u8>>>,
     notes: HashMap<GpifNoteKey, GpifNote>,
+    sounds: Vec<super::rse::TrackSound>,
 }
 
 /// Per-track tunings (lowest string first) straight from the GPIF XML.
@@ -333,8 +342,9 @@ fn duration_ticks(d: &Duration) -> i64 {
 }
 
 /// `gpif` is `Some` for GPIF-based files (GPX/GP).
-fn score_from_song(mut song: Song, gpif: Option<GpifExtras>) -> Score {
+fn score_from_song(mut song: Song, mut gpif: Option<GpifExtras>) -> Score {
     let gpif_based = gpif.is_some();
+    let mut sounds = gpif.as_mut().map(|g| std::mem::take(&mut g.sounds)).unwrap_or_default().into_iter();
     let gpif_tunings = gpif.as_ref().map(|g| &g.tunings);
     let mut bars: Vec<MasterBar> = song
         .measure_headers
@@ -389,17 +399,18 @@ fn score_from_song(mut song: Song, gpif: Option<GpifExtras>) -> Score {
 
         // guitarpro 0.5.0 doesn't record which MIDI channel a GP3-5 track
         // uses (`channel_index` stays 0, and GP5 flags percussion by track
-        // number) and doesn't read GP7's <Sounds>, so the instrument is
-        // usually inferred from the track name/tuning, and drums from their
-        // all-zero tuning.
+        // number). For GPIF prefer the opening Sound's MIDI program, then
+        // track-level GeneralMidi. Guess from name/tuning only without one;
+        // the all-zero tuning also identifies drums.
         let zero_tuning = !tuning.is_empty() && tuning.iter().all(|p| *p == 0);
         let percussion = (track.percussion_track && gpif_based)
             || zero_tuning
             || (gpif_based && looks_like_drums(&track.name));
-        let program = match track.midi_program_gpif {
+        let sound = sounds.next().unwrap_or_default();
+        let program = sound.program.unwrap_or_else(|| match track.midi_program_gpif {
             Some(p) if gpif_based => p.clamp(0, 127) as u8,
             _ => guess_program(&track.name, &tuning),
-        };
+        });
         let volume = if gpif_based {
             channels
                 .get(track.channel_index)
@@ -498,6 +509,7 @@ fn score_from_song(mut song: Song, gpif: Option<GpifExtras>) -> Score {
             program,
             capo: track.offset.max(0),
             volume,
+            file_tone: sound.tone,
             bars: track_bars,
         });
     }
@@ -530,6 +542,22 @@ fn score_from_song(mut song: Song, gpif: Option<GpifExtras>) -> Score {
         sync_points,
         backing_audio: song.backing_track_audio.take(),
     }
+}
+
+/// Pre-RSE import route, for the optional same-file parity measurement only.
+/// This deliberately calls the original container readers twice, as the old
+/// code did for the Song and the tuning/note extras respectively.
+#[cfg(test)]
+pub(super) fn pre_rse_score(data: &[u8], extension: Option<&str>) -> Option<Score> {
+    let mut song = Song::default();
+    let g = match detect_format(data, extension)? {
+        TabFormat::Gp => { song.read_gp(data).ok()?; guitarpro::io::gpx::read_gp(data).ok()? }
+        TabFormat::Gpx => { song.read_gpx(data).ok()?; guitarpro::io::gpx::read_gpx(data).ok()? }
+        _ => return None,
+    };
+    Some(score_from_song(song, Some(GpifExtras {
+        tunings: gpif_track_tunings(&g), notes: gpif_notes(&g), sounds: Vec::new(),
+    })))
 }
 
 #[cfg(test)]

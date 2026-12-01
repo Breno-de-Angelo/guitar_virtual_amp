@@ -64,6 +64,8 @@ pub struct ScoreTrack {
     pub capo: i32,
     /// MIDI volume 0-127 from the file's mixer settings.
     pub volume: u8,
+    /// Opening amp/effect settings from a GPIF file, independent of synth playback.
+    pub file_tone: Option<super::rse::FileTone>,
     /// One entry per `Score::bars` element.
     pub bars: Vec<TrackBar>,
 }

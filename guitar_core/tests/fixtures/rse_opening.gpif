@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Original one-bar exercise. Shared by the import, audio and UI checks. -->
+<GPIF>
+  <GPVersion>8.1.0</GPVersion>
+  <Score><Title>Soundcheck</Title><Artist>Guitar Virtual Amp</Artist></Score>
+  <MasterTrack><Tracks>0 1</Tracks><Automations>
+    <Automation><Type>Tempo</Type><Bar>0</Bar><Position>0</Position><Value>96 2</Value></Automation>
+    <Automation><Type>SyncPoint</Type><Value><BarIndex>0</BarIndex><BarOccurrence>0</BarOccurrence><FrameOffset>4410</FrameOffset></Value></Automation>
+  </Automations></MasterTrack>
+  <Tracks>
+    <Track id="0"><Name>Guitar</Name>
+      <Staves><Staff><Properties><Property name="Tuning"><Pitches>40 45 50 55 59 64</Pitches></Property></Properties></Staff></Staves>
+      <Sounds>
+        <Sound><Path>Guitars</Path><Name>Clean</Name><Role>Factory</Role><MIDI><Program>27</Program></MIDI>
+          <RSE><EffectChain><Effect id="Fender Twin"/></EffectChain></RSE></Sound>
+        <Sound><Path>Guitars</Path><Name>Stage</Name><Label>Stage amp</Label><Role>User</Role><MIDI><Program>29</Program></MIDI>
+          <RSE><EffectChain>
+            <Effect id="E03_OverdriveScreamer"><Bypass/><Parameters>0.4 0.3 0.8</Parameters></Effect>
+            <Effect id="A07_StackRecti"><Parameters>1 0.55 0.5 0.5 0.5 0.4 1</Parameters></Effect>
+            <Effect id="Cabinet 4x12"/><Effect id="X99_CustomEcho"/>
+            <Effect id="M11_DelayTapeDelay"><Parameters>0.3 0.25 0.18 0.4</Parameters></Effect>
+          </EffectChain></RSE></Sound>
+      </Sounds>
+      <Automations><Automation><Type>Sound</Type><Bar>0</Bar><Position>0</Position><Value>Guitars;Stage;User</Value></Automation></Automations>
+    </Track>
+    <Track id="1"><Name>Rhythm</Name><Sounds><Sound><Path>Guitars</Path><Name>Clean</Name><Role>Factory</Role><MIDI><Program>27</Program></MIDI>
+      <RSE><EffectChain><Effect id="Fender Twin"><Bypass/></Effect></EffectChain></RSE>
+    </Sound></Sounds></Track>
+  </Tracks>
+  <MasterBars><MasterBar><Time>4/4</Time><Bars>0 1</Bars></MasterBar></MasterBars>
+  <Bars><Bar id="0"><Voices>0</Voices></Bar><Bar id="1"><Voices>0</Voices></Bar></Bars>
+  <Voices><Voice id="0"><Beats>0 1 2 3</Beats></Voice></Voices>
+  <Beats>
+    <Beat id="0"><Rhythm ref="0"/><Notes>0</Notes></Beat><Beat id="1"><Rhythm ref="0"/><Notes>1</Notes></Beat>
+    <Beat id="2"><Rhythm ref="0"/><Notes>2</Notes></Beat><Beat id="3"><Rhythm ref="0"/><Notes>3</Notes></Beat>
+  </Beats>
+  <Notes>
+    <Note id="0"><Properties><Property name="String"><String>0</String></Property><Property name="Fret"><Fret>0</Fret></Property></Properties></Note>
+    <Note id="1"><Properties><Property name="String"><String>0</String></Property><Property name="Fret"><Fret>3</Fret></Property></Properties></Note>
+    <Note id="2"><Properties><Property name="String"><String>0</String></Property><Property name="Fret"><Fret>5</Fret></Property></Properties></Note>
+    <Note id="3"><Properties><Property name="String"><String>0</String></Property><Property name="Fret"><Fret>7</Fret></Property></Properties></Note>
+  </Notes>
+  <Rhythms><Rhythm id="0"><NoteValue>Quarter</NoteValue></Rhythm></Rhythms>
+</GPIF>
