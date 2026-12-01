@@ -15,6 +15,7 @@ mod matrix;
 mod practice_timing;
 mod practice_focus;
 mod file_tone;
+mod tab_editor;
 
 use std::path::{Path, PathBuf};
 
@@ -662,6 +663,7 @@ fn main() {
     }
     practice_timing::shots(&dir, &scratch, &filter);
     practice_focus::shots(&dir, &scratch, &filter);
+    tab_editor::shots(&dir, &scratch, &filter);
     if let Ok(tab) = std::env::var("GVA_SNAPSHOT_TAB") {
         for (name, size, view) in [
             ("tabs_loaded", WIDE, StaffView::Tab),

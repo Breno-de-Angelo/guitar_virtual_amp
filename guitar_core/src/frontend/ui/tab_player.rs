@@ -27,6 +27,7 @@ use crate::frontend::lib::tunings::{Tuning, label as tuning_label};
 use crate::frontend::style::{self, Palette};
 use crate::frontend::ui::soundfont::{self, CardAction};
 use crate::frontend::ui::tab_start::{drop_zone, push_recent, TabStartPage};
+use crate::frontend::ui::tab_edit::{Outcome as EditOutcome, TabEditor};
 use crate::frontend::ui::tab_view::TabOverlay;
 
 use crate::backend::audio_file::{self, DecodedAudio, AUDIO_EXTENSIONS};
@@ -55,10 +56,18 @@ const SOUNDFONT_RECHECK: Duration = Duration::from_secs(4);
 /// How long a message that isn't an error stays in the info row.
 const MESSAGE_SECS: Duration = Duration::from_secs(8);
 
-struct LoadedTab {
+pub(super) struct LoadedTab {
     path: PathBuf,
     score: Arc<Score>,
     timeline: Arc<Timeline>,
+}
+
+impl LoadedTab {
+    pub(super) fn read(path: PathBuf) -> Result<Self, String> {
+        let score = load_score_file(&path)?;
+        let timeline = Timeline::build(&score);
+        Ok(Self { path, score: Arc::new(score), timeline: Arc::new(timeline) })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -186,6 +195,8 @@ fn tab_key(path: &Path) -> String {
 pub struct TabPlayerPanel {
     player: SongPlayer,
     tab: Option<LoadedTab>,
+    editor: Option<TabEditor>,
+    is_edited_copy: bool,
     loading_tab: Pending<LoadedTab>,
     loading_soundfont: Pending<(PathBuf, Arc<SoundFont>)>,
     /// Keep the requested source while decoding so incompatible stems stay silent.
@@ -352,6 +363,8 @@ impl TabPlayerPanel {
         let mut panel = Self {
             player: player.clone(),
             tab: None,
+            editor: None,
+            is_edited_copy: false,
             loading_tab: None,
             loading_soundfont: None,
             loading_backing: None,
@@ -616,11 +629,66 @@ impl TabPlayerPanel {
     }
 
     fn load_tab(&mut self, path: PathBuf) {
-        self.loading_tab = Some(spawn(move || {
-            let score = load_score_file(&path)?;
-            let timeline = Timeline::build(&score);
-            Ok(LoadedTab { path, score: Arc::new(score), timeline: Arc::new(timeline) })
-        }));
+        // Also covers requests from Spotify or a file drop. Never replace a
+        // draft (or let a stale save result replace a different open tab).
+        if let Some(editor) = &mut self.editor {
+            editor.refuse_open();
+            return;
+        }
+        self.loading_tab = Some(spawn(move || LoadedTab::read(path)));
+    }
+
+    pub(crate) fn editing(&self) -> bool { self.editor.is_some() }
+
+    pub(crate) fn guard_editor_close(&mut self) -> bool {
+        self.editor.as_mut().is_some_and(|e| e.guard_close(true))
+    }
+
+    fn enter_editor(&mut self, settings: &mut AppSettings) {
+        let Some(tab) = &self.tab else { return };
+        let status = self.player.status();
+        let near = tab.timeline.occurrence_at(status.score_secs()).map_or(0, |i| tab.timeline.occurrences[i].bar);
+        match TabEditor::prepare(&tab.path, tab.score.clone(), self.selected_track, near) {
+            Ok(editor) => {
+                self.player.pause();
+                if self.practice_on { self.set_practice(false, settings); }
+                self.was_playing = false;
+                self.editor = Some(editor);
+            }
+            Err(e) => self.set_message(e, true),
+        }
+    }
+
+    fn editor_page(&mut self, ui: &mut Ui, settings: &mut AppSettings) {
+        let Some(editor) = &mut self.editor else { return };
+        if ui.input(|i| !i.raw.dropped_files.is_empty()) { editor.refuse_open(); }
+        let repo = crate::frontend::ui::transcribe::repository_dir(settings);
+        match editor.ui(ui, repo.as_deref()) {
+            EditOutcome::Stay => (),
+            EditOutcome::Unsupported(e) => {
+                self.editor = None;
+                self.set_message(e, true);
+            }
+            EditOutcome::Close { quit } => {
+                self.editor = None;
+                if quit { ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close); }
+            }
+            EditOutcome::Saved(copy) => {
+                let cell = editor.cell;
+                self.editor = None;
+                if let Some(sync) = self.tab.as_ref().and_then(|t| settings.tab_sync.get(&tab_key(&t.path))).cloned() {
+                    settings.tab_sync.insert(tab_key(&copy.path), sync);
+                }
+                let bar_start = copy.timeline.nth_occurrence_start(cell.bar, 0).unwrap_or(0.0);
+                let file = copy.path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                self.on_tab_loaded(copy, settings);
+                self.selected_track = cell.track;
+                self.player.seek(bar_start);
+                let message = trf!("Opened edited copy: {file}", "Cópia editada aberta: {file}");
+                self.set_message(message.clone(), false);
+                self.notice = Some(message);
+            }
+        }
     }
 
     /// Loads a SoundFont; `auto` when the search found it (the user didn't pick it).
@@ -918,6 +986,7 @@ impl TabPlayerPanel {
         self.tempo_ratio = saved.tempo_ratio;
         // A transcribed tab knows its recording and where every bar starts.
         let meta = repository::load_metadata(&tab.path);
+        self.is_edited_copy = meta.as_ref().is_some_and(|m| m.origin == repository::EDITED_ORIGIN);
         self.sidecar_sync = meta.as_ref().and_then(|meta| {
             let audio = meta.source.path.clone().filter(|p| p.is_file())?;
             Some((audio, meta.sync_map(&tab.timeline)?))
@@ -1130,6 +1199,10 @@ impl TabPlayerPanel {
     /// a tone suggestion. A file rig is applied directly, not looked up as a preset.
     pub fn ui(&mut self, ui: &mut Ui, settings: &mut AppSettings) -> Option<TabToneChoice> {
         self.poll_background(settings);
+        if self.editing() {
+            self.editor_page(ui, settings);
+            return None;
+        }
         self.handle_dropped_files(ui.ctx());
         self.keep_looking_for_soundfont(ui.ctx());
 
@@ -1434,6 +1507,14 @@ impl TabPlayerPanel {
         }
         ui.horizontal_wrapped(|ui| {
             close = ui.button(tr("◀ Tabs", "◀ Tabs")).on_hover_text(close_hint).clicked();
+            let ready = self.loading_tab.is_none() && self.separating.is_none();
+            if ui.add_enabled(ready, egui::Button::new(tr("Edit tab", "Editar tab")))
+                .on_hover_text(tr("Correct notes and save a separate GP5 copy", "Corrija as notas e salve uma cópia GP5 separada")).clicked() {
+                self.enter_editor(settings);
+            }
+            if self.is_edited_copy && let Some(tab) = &self.tab {
+                style::badge(ui, &crate::shared::tab::edited_copy::edition_label(&tab.path), palette.accent);
+            }
             if self.loading_tab.is_some() {
                 ui.spinner();
             }
@@ -2214,6 +2295,7 @@ impl TabPlayerPanel {
             timing_marks: session.map(PracticeSession::timing_marks),
             bar_heat: heat.as_ref(),
             loop_bars: self.practice_loop.on.then_some(self.practice_loop.bars),
+            edit_cell: None,
         };
         let response = tab_view(ui, &tab_key(&tab.path), &tab.score, track, layout, cursor, follow, overlay);
         let shift = ui.input(|i| i.modifiers.shift);

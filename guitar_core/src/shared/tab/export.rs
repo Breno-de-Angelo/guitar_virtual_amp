@@ -122,6 +122,12 @@ fn bar_tempo(score: &Score, bar: usize) -> Option<i32> {
 }
 
 pub fn score_to_gp5(score: &Score) -> Result<Vec<u8>, String> {
+    gp5_song(score)?.write((5, 1, 0), None)
+        .map_err(|e| trf!("error writing the GP5 file: {e}", "erro ao gerar o arquivo GP5: {e}"))
+}
+
+/// The editor also needs the encoded measures, separately from the file header.
+pub(super) fn gp5_song(score: &Score) -> Result<Song, String> {
     if score.tracks.is_empty() || score.bars.is_empty() {
         return Err(tr("empty score", "partitura vazia").into());
     }
@@ -145,6 +151,10 @@ pub fn score_to_gp5(score: &Score) -> Result<Vec<u8>, String> {
                 -1
             },
             repeat_alternative: bar.alternatives,
+            marker: bar.marker.as_ref().map(|title| guitarpro::model::legacy::headers::Marker {
+                title: title.clone(),
+                ..Default::default()
+            }),
             time_signature: TimeSignature {
                 numerator: bar.numerator.clamp(1, 32) as i8,
                 denominator: Duration {
@@ -198,12 +208,11 @@ pub fn score_to_gp5(score: &Score) -> Result<Vec<u8>, String> {
         let mut header_start = TICKS_PER_QUARTER;
         for (bar_index, bar) in score.bars.iter().enumerate() {
             let source = track.bars.get(bar_index);
-            let main: &[TabBeat] = source
-                .and_then(|b| b.voices.first())
-                .map(Vec::as_slice)
-                .unwrap_or(&[]);
-            let mut beats: Vec<Beat> = main
-                .iter()
+            let voices = source.map_or(&[][..], |b| b.voices.as_slice());
+            if voices.iter().skip(2).any(|v| !v.is_empty()) {
+                return Err(tr("GP5 can keep only two voices per bar.", "O GP5 mantém apenas duas vozes por compasso.").into());
+            }
+            let encode_voice = |beats: &[TabBeat]| beats.iter()
                 .map(|beat| {
                     let notes: Vec<Note> = beat
                         .notes
@@ -251,16 +260,21 @@ pub fn score_to_gp5(score: &Score) -> Result<Vec<u8>, String> {
                     }
                     out
                 })
-                .collect();
-            if beats.is_empty() {
-                // A whole-bar rest (a whole note fits any bar GP accepts).
-                beats.push(rest(1));
+                .collect::<Vec<_>>();
+            let mut voices: Vec<Voice> = (0..2).map(|i| Voice {
+                beats: voices.get(i).map_or_else(Vec::new, |v| encode_voice(v)),
+                ..Voice::default()
+            }).collect();
+            // Only an entirely empty measure needs a rest. In particular,
+            // don't invent a first voice in a bar written in voice 2 alone.
+            if voices.iter().all(|v| v.beats.is_empty()) {
+                voices[0].beats.push(rest(1));
             }
-            // Tempo goes on the first track's first beat of each bar.
             if track_index == 0
                 && let Some(bpm) = bar_tempo(score, bar_index)
+                && let Some(beat) = voices.iter_mut().find_map(|v| v.beats.first_mut())
             {
-                beats[0].effect.mix_table_change = Some(MixTableChange {
+                beat.effect.mix_table_change = Some(MixTableChange {
                     tempo: Some(MixTableItem {
                         value: bpm.clamp(1, 255) as u8,
                         duration: 0,
@@ -276,13 +290,7 @@ pub fn score_to_gp5(score: &Score) -> Result<Vec<u8>, String> {
                 track_index,
                 header_index: bar_index,
                 time_signature,
-                voices: vec![
-                    Voice {
-                        beats,
-                        ..Voice::default()
-                    },
-                    Voice::default(),
-                ],
+                voices,
                 ..Measure::default()
             });
             header_start += bar.length_ticks();
@@ -300,8 +308,7 @@ pub fn score_to_gp5(score: &Score) -> Result<Vec<u8>, String> {
         });
     }
 
-    song.write((5, 1, 0), None)
-        .map_err(|e| trf!("error writing the GP5 file: {e}", "erro ao gerar o arquivo GP5: {e}"))
+    Ok(song)
 }
 
 #[cfg(test)]

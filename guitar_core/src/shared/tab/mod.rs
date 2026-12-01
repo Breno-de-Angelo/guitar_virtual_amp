@@ -2,6 +2,8 @@
 //! playback timeline shared by the tab view and the song player.
 
 pub mod chords;
+pub mod edit;
+pub mod edited_copy;
 pub mod export;
 mod gpif_archive;
 pub mod import;

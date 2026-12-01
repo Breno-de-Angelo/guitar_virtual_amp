@@ -82,7 +82,7 @@ pub struct TrackBar {
     pub voices: Vec<Vec<TabBeat>>,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct TabBeat {
     /// Offset from the start of the bar, in ticks.
     pub start: i64,
