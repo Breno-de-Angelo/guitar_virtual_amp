@@ -658,6 +658,41 @@ fn linked_gestures_require_the_target_and_legato_listens_for_a_new_pick() {
 }
 
 #[test]
+fn hammer_across_non_unit_backing_sync_uses_the_played_arrival() {
+    use crate::shared::tab::timeline::SyncMap;
+
+    let chart = score(vec![
+        beat(960, vec![TabNote { hammer: true, ..note(0) }]),
+        beat(1920, vec![note(3)]),
+    ]);
+    // Recording clock: the .5 -> 1.0 score-second link spans a sync point.
+    // Its physical start/join are .600/1.050 s, not .600/.900 s as a
+    // projection of the final slope from the source note would suggest.
+    let sync = SyncMap::Points(vec![(0.0, 0.0), (0.75, 0.9), (1.25, 1.2)]);
+    let mut results = Vec::new();
+    for semitones in [3.0, 1.0] {
+        let mut session = session(&chart, true);
+        session.settings.latency_secs = 0.040;
+        let mut pcm = vec![0.0; (0.640 * SR) as usize];
+        pcm.extend(tone(
+            0.85,
+            |t| semitones * 100.0 * ((t - 0.448) / 0.004).clamp(0.0, 1.0),
+            |_| 0.14,
+            true,
+        ));
+        let mut fed = 0;
+        for chunk in pcm.chunks(600) {
+            fed += chunk.len();
+            session.feed(chunk, sync.audio_to_score(fed as f64 / SR), true);
+        }
+        let pair = [0, 1].map(|i| session.marks().get(&key(i)).copied());
+        eprintln!("sync hammer +{semitones} frets: source/destination {pair:?}, technique {:?}", session.techniques.counts());
+        results.push((pair, session.techniques.counts()));
+    }
+    assert_eq!(results, [([Some(true); 2], (1, 1)), ([Some(false); 2], (0, 1))]);
+}
+
+#[test]
 fn ghost_requires_both_pitch_and_a_quieter_attack_than_its_neighbor() {
     let s = score(vec![
         beat(0, vec![note(3)]),

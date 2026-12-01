@@ -24,6 +24,8 @@ pub(super) struct DueBeat {
     pub slope: f64,
     /// The loop end (score seconds) when looping: audio past it is the next pass.
     pub loop_end: Option<f64>,
+    /// Identifies the played occurrence when a contour outlives a wrap.
+    pub pass: u64,
 }
 
 impl DueBeat {
@@ -48,8 +50,21 @@ enum Event {
     EndPass(u32),
 }
 
+/// A traversed piece of one pass, before adding input latency. Keep these only
+/// for expressive grading: releases, link arrivals and ghost references can
+/// be in a different sync segment from the attack.
+struct ContourSpan {
+    pass: u64,
+    start_score: f64,
+    end_score: f64,
+    end_sample: f64,
+    slope: f64,
+}
+
 #[derive(Default)]
 pub(super) struct Clock {
+    pass: u64,
+    contours: VecDeque<ContourSpan>,
     last_score: Option<f64>,
     last_loop: Option<LoopClock>,
     next: usize,
@@ -73,26 +88,49 @@ impl Clock {
     pub(super) fn pending_wrap_end(&self) -> Option<f64> {
         self.pending.iter().any(|e| matches!(e, Event::EndPass(_))).then_some(self.last_wrap_end).flatten()
     }
-}
-
-impl Clock {
     fn seek(&mut self, beats: &[ExpectedBeat], secs: f64) {
         self.next = beats.partition_point(|b| b.secs < secs - 1e-8);
     }
 
+    /// Interpolate within the requested pass. For a future deadline, project
+    /// from the *end* of its last observed span, never from the note's attack.
+    fn contour_frame(&self, pass: u64, secs: f64) -> Option<f64> {
+        let i = self.contours.partition_point(|s| (s.pass, s.end_score) < (pass, secs));
+        let span = match self.contours.get(i) {
+            Some(s) if s.pass == pass => s,
+            _ => self.contours.get(i.checked_sub(1)?)?,
+        };
+        (span.pass == pass && secs >= span.start_score - 1e-8)
+            .then(|| span.end_sample + (secs - span.end_score) * span.slope)
+    }
+}
+
+impl PracticeSession {
     /// Map every crossed beat, rather than waiting to reconstruct its score
     /// time later (when speed, backing sync or even loop pass may differ).
-    fn span(
+    fn queue_span(
         &mut self,
-        beats: &[ExpectedBeat],
         start: (f64, f64),
         until: f64,
-        samples_per_score_sec: f64,
-        tolerance: f64,
+        slope: f64,
         exclusive: bool,
         loop_end: Option<f64>,
     ) {
-        while let Some(b) = beats.get(self.next) {
+        let latency = self.settings.latency_secs * self.sample_rate;
+        let tolerance = self.settings.tolerance_secs.max(0.0) * self.sample_rate;
+        let clock = &mut self.clock;
+        if self.techniques.enabled() && until > start.0
+            && clock.contours.back().is_none_or(|s| s.pass != clock.pass || until > s.end_score)
+        {
+            clock.contours.push_back(ContourSpan {
+                pass: clock.pass,
+                start_score: start.0,
+                end_score: until,
+                end_sample: start.1 + (until - start.0) * slope,
+                slope,
+            });
+        }
+        while let Some(b) = self.beats.get(clock.next) {
             let past_end = if exclusive {
                 b.secs >= until - 1e-8
             } else {
@@ -101,18 +139,28 @@ impl Clock {
             if past_end {
                 break;
             }
-            let center = start.1 + (b.secs - start.0) * samples_per_score_sec;
-            self.pending.push_back(Event::Beat(DueBeat {
-                index: self.next,
+            let center = start.1 + latency + (b.secs - start.0) * slope;
+            clock.pending.push_back(Event::Beat(DueBeat {
+                index: clock.next,
                 center,
                 tolerance,
-                slope: samples_per_score_sec,
+                slope,
                 loop_end,
+                pass: clock.pass,
             }));
-            self.next += 1;
+            clock.next += 1;
         }
     }
 
+    /// Apply the measured interval to the original latency-compensated attack.
+    pub(super) fn contour_index(&self, due: DueBeat, secs: f64) -> Option<f64> {
+        let source = self.clock.contour_frame(due.pass, self.beats[due.index].secs)?;
+        let target = self.clock.contour_frame(due.pass, secs)?;
+        Some(due.center + (target - source))
+    }
+}
+
+impl Clock {
     /// Anticipate a neighboring beat whose *early* credit window can
     /// already be audible, even if its score time hasn't crossed a UI
     /// anchor yet (notably with a large negative latency correction).
@@ -252,22 +300,21 @@ impl PracticeSession {
             tolerance_secs,
             ..
         } = self.settings;
-        at += latency_secs * rate;
         let tolerance = tolerance_secs.max(0.0) * rate;
         if let Some((l, _)) = wrap {
             self.clock.last_wrap_end = Some(l.end);
         }
         if let Some((l, n)) = wrap {
             for pass in l.passes - (n - 1)..=l.passes {
-                self.clock.span(&self.beats, (start, at), l.end, slope, tolerance, true, Some(l.end));
+                self.queue_span((start, at), l.end, slope, true, Some(l.end));
                 self.clock.pending.push_back(Event::EndPass(pass));
+                self.clock.pass += 1;
                 at += (l.end - start) * slope;
                 start = l.start;
                 self.clock.seek(&self.beats, start);
             }
         }
-        self.clock
-            .span(&self.beats, (start, at), score, slope, tolerance, false, looping.map(|l| l.end));
+        self.queue_span((start, at), score, slope, false, looping.map(|l| l.end));
         self.clock.last_score = Some(score);
         self.clock.last_loop = looping;
 
@@ -276,6 +323,12 @@ impl PracticeSession {
         let drop = self.samples.len().saturating_sub((HISTORY_SECS.max(self.techniques.history_secs) * rate) as usize);
         self.samples.drain(..drop);
         self.first_index += drop as u64;
+        // Spans date playback before round-trip latency; retain them as long
+        // as the corresponding delayed audio can still be in the history.
+        let oldest = self.first_index as f64 - latency_secs.max(0.0) * rate;
+        while self.clock.contours.front().is_some_and(|s| s.end_sample < oldest) {
+            self.clock.contours.pop_front();
+        }
         self.onsets.feed(&self.samples, self.first_index);
         let end = (self.first_index + self.samples.len() as u64) as f64;
         self.clock.projection = Some((score, end + latency_secs * rate, slope, tolerance));

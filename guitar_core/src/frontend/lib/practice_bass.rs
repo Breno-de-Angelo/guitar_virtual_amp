@@ -319,7 +319,7 @@ mod tests {
         s.bass = true;
         // 2x speed: the compensated beat at score time .30 is at sample 7200
         // (24,000 input samples per score second).
-        let due = DueBeat { index: 0, center: 7200.0, tolerance: 0.0, slope: 24_000.0, loop_end: None };
+        let due = DueBeat { index: 0, center: 7200.0, tolerance: 0.0, slope: 24_000.0, loop_end: None, pass: 0 };
         let e = Window::new(&s, due).unwrap();
         assert_eq!((e.first, e.last), (7200, 7200));
         assert!((9300..9400).contains(&e.len), "open E1: {}", e.len);

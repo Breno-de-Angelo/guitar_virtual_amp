@@ -595,7 +595,7 @@ impl PracticeSession {
         }
         let tolerance = self.settings.tolerance_secs;
         let score_due = self.techniques.due(beat, tolerance, WINDOW as f64 / self.sample_rate);
-        due.index_of(beat.secs, score_due, self.clock.current_slope().unwrap_or(due.slope)).max(ordinary)
+        self.contour_index(due, score_due).unwrap_or(ordinary).max(ordinary)
     }
 
     /// Expressive grade of a single technique note on the input clock, if it has one.
@@ -608,8 +608,7 @@ impl PracticeSession {
         }
         let end = self.first_index + self.samples.len() as u64;
         let history = History { samples: &self.samples, first: self.first_index, min: self.first_index, end, rate: self.sample_rate };
-        let slope = self.clock.current_slope().unwrap_or(due.slope);
-        let grade = goal.judge(history, self.settings.tolerance_secs, |t| Some(due.index_of(beat.secs, t, slope)))?;
+        let grade = goal.judge(history, self.settings.tolerance_secs, |t| self.contour_index(due, t))?;
         Some((false, grade))
     }
 
