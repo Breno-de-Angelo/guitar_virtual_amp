@@ -12,6 +12,8 @@
 //! reads or writes your real settings and presets.
 
 mod matrix;
+mod practice_timing;
+mod practice_focus;
 
 use std::path::{Path, PathBuf};
 
@@ -654,6 +656,8 @@ fn main() {
     if "tabs_library_phone tabs_search presets_library".contains(&filter) || filter.starts_with("tabs_unavailable") || filter.is_empty() {
         library_shots(&dir, &scratch, &filter);
     }
+    practice_timing::shots(&dir, &scratch, &filter);
+    practice_focus::shots(&dir, &scratch, &filter);
     if let Ok(tab) = std::env::var("GVA_SNAPSHOT_TAB") {
         for (name, size, view) in [
             ("tabs_loaded", WIDE, StaffView::Tab),

@@ -7,3 +7,4 @@ pub mod pedals;
 pub mod preset;
 pub mod settings;
 pub mod tab;
+pub mod practice_timing;

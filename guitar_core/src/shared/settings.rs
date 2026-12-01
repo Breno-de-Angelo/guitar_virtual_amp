@@ -167,6 +167,9 @@ pub struct PracticeRecord {
     pub runs: u32,
     /// Unix seconds of the last run.
     pub last_run_unix: u64,
+    /// Recent per-track attempts; older runs still contribute to the best score.
+    #[serde(default, skip_serializing_if = "super::practice_timing::TimingHistory::is_empty")]
+    pub timing: super::practice_timing::TimingHistory,
 }
 
 // `serde(default)` keeps settings files written by older versions loadable
@@ -363,6 +366,24 @@ pub(crate) fn settings_warning() -> Option<SettingsWarning> {
     settings_file().warning.clone()
 }
 
+/// For an explicit result the user expects to keep (e.g. a practice take), the caller can report a
+/// failed save without losing the in-memory result.
+pub(crate) fn save_settings_checked(settings: &AppSettings) -> std::io::Result<()> {
+    if cfg!(test) { return Ok(()); } // Never write the user's real settings during tests.
+    let mut file = settings_file();
+    file.save(settings);
+    match &file.warning {
+        Some(SettingsWarning::Save(detail)) | Some(SettingsWarning::Load(detail)) => Err(io::Error::other(detail.clone())),
+        Some(SettingsWarning::NoConfigDir) => Err(io::Error::new(io::ErrorKind::NotFound, "settings directory unavailable")),
+        None => Ok(()),
+    }
+}
+
+#[cfg(test)]
+fn write_settings_to(settings: &AppSettings, path: &Path) -> io::Result<()> {
+    write_settings(path, settings, true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -412,6 +433,22 @@ mod tests {
         let json = serde_json::to_string(&settings).expect("serialize");
         let restored: AppSettings = serde_json::from_str(&json).expect("deserialize");
         assert_eq!(settings, restored);
+    }
+
+    #[test]
+    fn practice_timing_checked_save_writes_results_or_returns_an_error() {
+        let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("gva_timing_settings_{}_{unique}", std::process::id()));
+        let path = dir.join("settings.json");
+        let mut s = AppSettings::default();
+        s.practice_log.insert("tab".into(), PracticeRecord { runs: 3, ..Default::default() });
+        write_settings_to(&s, &path).unwrap();
+        // A regular file cannot be a parent directory. The previous save
+        // remains readable and the user can be told the new one failed.
+        assert!(write_settings_to(&s, &path.join("another.json")).is_err());
+        assert_eq!(serde_json::from_slice::<AppSettings>(&fs::read(&path).unwrap()).unwrap(), s);
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(dir).unwrap();
     }
 
     #[test]

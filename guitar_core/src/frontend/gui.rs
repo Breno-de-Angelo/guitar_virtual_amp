@@ -1382,6 +1382,7 @@ impl eframe::App for AudioApp {
             // The window is closing, so a toast would never be seen.
             eprintln!("{}", trf!("Recording failed: {error}", "Falha na gravação: {error}"));
         }
+        self.tab_panel.record_run(&mut self.settings); // The user may quit without pausing the tab.
         save_settings(&self.settings);
     }
 }
