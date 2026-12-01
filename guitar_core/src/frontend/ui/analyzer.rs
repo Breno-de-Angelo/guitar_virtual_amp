@@ -65,7 +65,6 @@ impl AnalyzerPage {
         const TIME_MENU_WIDTH: f32 = 160.0;
         const HOLD_GROUP_WIDTH: f32 = 320.0;
         let mut source_changed = false;
-        let narrow = ui.available_width() < crate::frontend::style::NARROW_WIDTH;
         ui.horizontal_wrapped(|ui| {
             ui.horizontal(|ui| {
                 ui.label(tr("Signal:", "Sinal:"));

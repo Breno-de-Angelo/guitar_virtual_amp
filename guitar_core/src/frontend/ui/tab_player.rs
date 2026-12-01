@@ -32,7 +32,7 @@ use crate::frontend::ui::tab_view::TabOverlay;
 
 use crate::backend::audio_file::{self, DecodedAudio, AUDIO_EXTENSIONS};
 use crate::backend::song_player::SongPlayer;
-use crate::frontend::lib::practice::{bass, drums, expected_beats, LoopClock, PracticeSession, PracticeSettings};
+use crate::frontend::lib::practice::{bass, drums, LoopClock, PracticeSession, PracticeSettings};
 use crate::frontend::ui::tab_view::{tab_view, CursorPos, TabLayout};
 use crate::frontend::ui::transcribe::TranscribePanel;
 use crate::shared::config::GLOBAL_CONFIG;

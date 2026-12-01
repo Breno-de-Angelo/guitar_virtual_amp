@@ -4,7 +4,7 @@
 
 use std::collections::VecDeque;
 
-use super::{ExpectedBeat, HISTORY_SECS, PracticeSession, PracticeSettings, SEEK_JUMP_SECS, TimingSummary, WINDOW};
+use super::{ExpectedBeat, HISTORY_SECS, PracticeSession, PracticeSettings, SEEK_JUMP_SECS, TimingSummary};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct LoopClock {

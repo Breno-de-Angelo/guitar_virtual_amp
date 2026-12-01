@@ -15,7 +15,7 @@ use super::midi_settings::MidiEditor;
 use crate::frontend::ui::recording_library::RecordingLibrary;
 use crate::shared::pedals::PedalInstance;
 use crate::shared::i18n::{LanguagePref, tr};
-use crate::shared::settings::{AppSettings, ThemePref};
+use crate::shared::settings::{AppSettings, SettingsWarning, ThemePref, settings_warning};
 use crate::shared::tab::library::words;
 use crate::trf;
 
@@ -294,6 +294,29 @@ impl SettingsPage {
         let mut out = SettingsOutput::default();
         let mut save = false;
         let narrow = ui.ctx().screen_rect().width() < style::NARROW_WIDTH;
+        // A settings file that couldn't be read or written: say so, never only in a log.
+        match settings_warning() {
+            Some(SettingsWarning::NoConfigDir) => {
+                ui.colored_label(palette.warn, tr(
+                    "No settings folder is available. Changes won't be saved. Check that the app can access your configuration folder, then restart.",
+                    "A pasta de ajustes está indisponível. As alterações não serão salvas. Verifique se o app tem acesso à pasta de configuração e reinicie o app.",
+                ));
+            }
+            Some(SettingsWarning::Load(detail)) => {
+                ui.colored_label(palette.warn, trf!(
+                    "Could not load all settings. Saving is paused to protect the original file. Repair it or move it aside, then restart.\n{detail}",
+                    "Não foi possível carregar todos os ajustes. O salvamento está suspenso para proteger o arquivo original. Corrija ou mova o arquivo e reinicie o app.\n{detail}",
+                ));
+            }
+            Some(SettingsWarning::Save(detail)) => {
+                ui.colored_label(palette.warn, trf!(
+                    "Settings weren't saved. Check the folder permissions and free space, then retry. If a new settings file appeared, restart to load it.\n{detail}",
+                    "Os ajustes não foram salvos. Verifique as permissões da pasta e o espaço livre e tente de novo. Se apareceu um novo arquivo de ajustes, reinicie o app para carregá-lo.\n{detail}",
+                ));
+                save = ui.button(tr("Retry save", "Tentar salvar de novo")).clicked();
+            }
+            None => {}
+        }
         if ui.button(tr("Sound check…", "Passagem de som…"))
             .on_hover_text(tr("Guided setup: devices, buffer, latency and a starter tone", "Configuração guiada: dispositivos, buffer, latência e um timbre inicial"))
             .clicked()

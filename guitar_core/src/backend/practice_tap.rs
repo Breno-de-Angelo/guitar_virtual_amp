@@ -103,6 +103,7 @@ pub(super) struct CallbackTap<'a> {
 impl<'a> CallbackTap<'a> {
     /// Bind the exact song slice and master/mute snapshot used by the speaker
     /// mixer. The renderer calls this once per gained block, before the pedals.
+    #[cfg(test)]
     pub(super) fn pair_with(self, song: &'a [f32], volume: f32) -> impl Fn(usize, &[i16]) + 'a {
         move |start, dry| {
             if self.generation & 1 == 0 {

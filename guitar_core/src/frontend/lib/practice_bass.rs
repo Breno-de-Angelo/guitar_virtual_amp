@@ -7,7 +7,6 @@ use super::{
     midi_to_hz,
 };
 use crate::shared::tab::model::ScoreTrack;
-use std::collections::VecDeque;
 
 /// Step of the window-start search inside the timing tolerance.
 const OFFSET_STEP_SECS: f64 = 0.02;

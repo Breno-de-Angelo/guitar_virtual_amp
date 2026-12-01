@@ -60,10 +60,6 @@ impl WriteOrder {
 }
 
 static ORDER: WriteOrder = WriteOrder(Mutex::new(0));
-pub(super) fn save_now(settings: &AppSettings) -> io::Result<()> {
-    ORDER.save(ticket(), || write_settings(settings))
-}
-
 struct Worker {
     send: mpsc::Sender<(u64, AppSettings)>,
     results: mpsc::Receiver<(u64, io::Result<()>)>,

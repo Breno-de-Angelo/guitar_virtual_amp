@@ -15,7 +15,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::fs::File;
-use std::io::{self, Read, Write};
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -188,25 +188,6 @@ pub fn save_metadata(tab_path: &Path, meta: &TabMetadata) -> Result<(), String> 
         prune_previous_audio(tab_path, &previous, meta);
     }
     Ok(())
-}
-
-/// Stage a replacement without ever opening an existing path for writing:
-/// an old `.part` could be a link to a protected copy (or another file).
-fn replace_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    for n in 0..=u64::MAX {
-        let temp = path.with_added_extension(if n == 0 { "part".into() } else { format!("part.{n}") });
-        let mut file = match File::create_new(&temp) {
-            Ok(file) => file,
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(e),
-        };
-        let written = file.write_all(bytes).and_then(|()| file.sync_all());
-        drop(file);
-        let result = written.and_then(|()| std::fs::rename(&temp, path));
-        if result.is_err() { let _ = std::fs::remove_file(temp); }
-        return result;
-    }
-    Err(io::ErrorKind::AlreadyExists.into())
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
