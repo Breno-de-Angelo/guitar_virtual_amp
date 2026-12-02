@@ -482,6 +482,7 @@ fn export(alias: &Path, stage: &Path, repo: &Path, engines: &Engines) -> Result<
         guitar_colour: None,
         guitar: true,
         bass: true,
+        drums: false,
         others: false,
         output_dir: stage.into(),
         spotify_track_id: None,

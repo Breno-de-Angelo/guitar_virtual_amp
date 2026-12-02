@@ -47,10 +47,17 @@ download. Everything else runs on your computer:
    right in 33% of them, against 57% without), and with `scripts/install_lead_backing_vocals.sh`
    the vocals become Voz 1 (lead) and Voz 2 (backing) when the backing vocals hold 6% of the
    vocal stem's power (right on 82-83% of 218 songs with vocals, held-out halves).
-   The separator's piano, other (strings, synths, organ) and vocals stems become tracks too
-   when they hold a part (1% of the mix's power and 20 notes, Basic Pitch notes; notes the
-   guitar or bass already has are bleed; the vocal line one note at a time); untick
-   **Teclados, cordas e voz** or pass `--no-others` to leave them out.
+   There is no option for which instruments to transcribe: each separated stem (guitar,
+   bass, drums, vocals, piano, other) becomes tracks when it plays within 15 dB of the mix
+   in 2% of the song (piano and other: 18 dB in 15%, since they collect everyone's bleed),
+   at least 2 s (`transcribe/presence.rs`; right in 207-222 of 222 MoisesDB windows per
+   instrument, against the isolated tracks). Piano, other and vocals then need 20 Basic
+   Pitch notes (notes the guitar or bass already has are bleed; the vocal line one note
+   at a time). The drum stem becomes "Bateria (IA)": kick, snare and hi-hat by NMF with
+   templates learned on isolated drum tracks (`transcribe/drums.rs`; F1 0.80, 0.78 and
+   0.59 on 111 held-out MoisesDB songs). Without separation, guitar and bass come from
+   the mix. The CLI's `--no-guitar`, `--no-bass`, `--no-drums` and `--no-others` skip
+   instruments to save time.
 4. Guitar notes come from the guitar transcription model of
    [Riley et al. (GAPS, ISMIR 2024)](https://arxiv.org/abs/2408.08653) (MIT), bass notes (and
    guitar notes when that model isn't installed) from

@@ -13,7 +13,7 @@ pub(super) fn batch_error(dir: &Path, scratch: &Path) {
     let request = Request {
         audio_path: PathBuf::new(), title: String::new(), artist: String::new(), separate: false,
         guitar_model: Default::default(), fingering: Default::default(), tone: false, guitar_colour: None,
-        guitar: true, bass: false, others: false, output_dir: scratch.join("batch"),
+        guitar: true, bass: false, drums: false, others: false, output_dir: scratch.join("batch"),
         spotify_track_id: None, youtube_video_id: None,
     };
     let item = BatchItem { title: "Pilot Light".into(), artist: "Guitar Virtual Amp".into(), spotify_track_id: None, duration_secs: None };

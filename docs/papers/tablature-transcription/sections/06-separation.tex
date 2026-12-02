@@ -108,7 +108,10 @@ near one position extracts what was panned there.
   stem is within \code{LEAD_GATE_DB} (12\dB) of the rhythm stem (elsewhere it
   holds bleed), and its notes must not agree with the rhythm part's (note F1
   below 0.5). The tracks are named ``Guitarra solo (IA)'' and ``Guitarra base
-  (IA)''. The tone stage (Section~\ref{sec:app}) estimates the solo's tone on
+  (IA)''. When the lead stem does not hold a part, the one guitar track is
+  transcribed from the whole guitar stem, not the rhythm stem: what the model
+  moved to the lead stem (often the same guitarist's fills) would otherwise be
+  in no track. The tone stage (Section~\ref{sec:app}) estimates the solo's tone on
   the lead stem. \code{GVA_LEAD_RHYTHM=0} turns the split off; a failed split
   only logs a warning and falls back to the pan split.
 \item \textbf{Pan split} (\file{transcribe/stereo.rs}): the fallback when the
@@ -142,19 +145,40 @@ near one position extracts what was panned there.
 \subsection{Other instruments}
 \label{sec:other-stems}
 
-\begin{inapp}[: piano, strings/synth and vocal tracks \done]
-\file{transcribe/others.rs} turns the separator's \code{piano}, \code{other}
-and \code{vocals} stems into the tracks ``Piano (IA)'', ``Cordas/synth (IA)''
-and ``Voz (IA)'' (``Teclados, cordas e voz'' in the Transcribe form, on by
-default; \cmd{--no-others} in the CLI; it needs separation). A separator always
-writes every stem, so a stem becomes a track only when its mean power is at
-least \code{MIN_ENERGY_SHARE} (1\%, $-20$\dB) of the mix's and at least
+\begin{inapp}[: which instruments, drums, piano, strings/synth and vocal tracks \done]
+\textbf{Which instruments.} The Transcribe form has no instrument options. A
+separator always writes every stem, so \file{transcribe/presence.rs} decides
+which ones the song has from their level over the song: a stem is present when
+it is within 15\dB{} of the mix in at least 2\% of the sounding 0.5\,s frames
+and at least 2\,s (guitar, bass, drums, vocals), or within 18\dB{} in 15\%
+(piano and ``other'', which collect everyone's bleed). Against the isolated
+tracks of the 222 MoisesDB windows (truth: within 15\dB{} of the mix in 10\% of
+the frames), the rule is right in 222 windows for guitar, 221 for bass, drums
+and vocals, 214 for piano (the old rule, 1\% of the mix's mean power: 215) and
+207 for ``other'' (old rule: 200) \measured. The windows were picked for their
+guitar, so nearly all have guitar, bass, drums and vocals: for those four the
+test measures missed instruments, hardly false ones. Without separation the app
+transcribes guitar and bass from the mix.
+
+\textbf{Drums.} \file{transcribe/drums.rs} turns a present drum stem into
+``Bateria (IA)'': kick, snare and hi-hat by NMF with fixed templates (Dittmar
+and Gärtner's NMF drum transcription) learned on MoisesDB's isolated close-mic
+tracks, hits at the peaks of each activation's rise, written as a GP
+percussion track (the GM key as the fret). Against onsets of the isolated
+kick, snare and hi-hat tracks, on SW drum stems of the 111 held-out windows,
+F1 at 50\ms{} is 0.795, 0.784 and 0.587 \measured; letting the templates
+adapt to each song was worse (0.741, 0.586, 0.583). Toms and cymbals go to
+whichever template they resemble.
+
+\textbf{Piano, strings/synth, vocals.} \file{transcribe/others.rs} turns the
+present \code{piano}, \code{other} and \code{vocals} stems into the tracks
+``Piano (IA)'', ``Cordas/synth (IA)'' and ``Voz (IA)'' when at least
 \code{MIN_NOTES} (20) notes remain after bleed removal. Notes come from Basic
 Pitch, which was trained on many instruments, with per-stem thresholds
 (\code{OtherStem::note_params}). \code{drop_bleed} removes notes the guitar or
 bass tracks already have (same pitch, onsets within 50\ms), and the vocal line
 goes through \code{monophonic}, one note at a time. These tracks are written
-with fixed string layouts and placed without a hand model. They are
+with fixed string layouts and placed without a hand model. Their notes are
 unmeasured: there are no labelled data for them (\file{ROADMAP.md}).
 \end{inapp}
 

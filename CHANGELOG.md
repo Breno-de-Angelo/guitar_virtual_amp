@@ -48,7 +48,17 @@ What changed in each release of Guitar Virtual Amp, newest first. The format fol
   grant the new library permission without losing queue and recent-track access.
 - Transcription: an optional vocal model mix and a direct lead-vocal model give cleaner
   lead/backing vocal tracks when those local models are installed.
+- Transcription: a drum track, "Bateria (IA)", with kick, snare and hi-hat from the
+  separated drum stem (F1 0.80, 0.78 and 0.59 on 111 MoisesDB songs). It plays on the
+  synth's drum kit and its isolated audio can be heard as "original".
 ### Changed
+- Transcription no longer asks which instruments to transcribe. With a separator, each
+  instrument (guitar, bass, drums, vocals, piano, other) gets tracks when it plays close
+  to the mix's level for long enough in the song; piano and "other" need a longer part,
+  so bleed no longer becomes a strings/synth track (right in 207 of 222 MoisesDB songs,
+  against 200 before). Without a separator, guitar and bass come from the mix as before.
+  The CLI's `--no-guitar`, `--no-bass`, `--no-drums` and `--no-others` only skip
+  instruments.
 - Pedal values are visible without hovering, knobs can be adjusted with the keyboard, and
   bypass and tuning state are written out in words. Higher-contrast themes, larger touch
   targets for playback and preset controls, and a search box on the Settings page.
@@ -66,6 +76,9 @@ What changed in each release of Guitar Virtual Amp, newest first. The format fol
   so far and shows which side failed, with a Retry button.
 - MIDI tap tempo uses the time the footswitch was pressed, not the time the UI read it.
 - Multi-tap delays with long times (up to 2 s) no longer go silent.
+- Transcription: when the lead/rhythm split finds no separate solo, the guitar track is
+  transcribed from the whole guitar stem, so the fills the split had moved out of the
+  rhythm part are no longer missing from the tab.
 - Practice judging of hammer-ons, pull-offs and legato slides stays in time when the
   backing track's sync changes tempo inside the gesture.
 

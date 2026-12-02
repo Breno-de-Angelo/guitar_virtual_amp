@@ -22,10 +22,13 @@
 //!                     "My guitar") unless --guitar-di is given
 //!   --guitar-di FILE  a DI recording of your guitar (the signal before any
 //!                     pedal, 15 s or more): the tone is fitted for that guitar
-//!   --no-bass / --no-guitar
-//!   --no-others       no piano, strings/synth or vocal tracks (by default the
-//!                     separator's piano, other and vocals stems become tracks
-//!                     when they hold a part)
+//!   --no-bass / --no-guitar / --no-drums
+//!   --no-others       no piano, strings/synth or vocal tracks. By default
+//!                     every instrument the song has gets tracks: with a
+//!                     separator, each stem (guitar, bass, drums, vocals,
+//!                     piano, other) counts when it is loud enough for long
+//!                     enough (guitar_core::transcribe::presence); these flags
+//!                     only skip instruments, to save time in benchmarks
 //!   --force           redo files already in the repository (same audio hash)
 //!   --artist A --title T   only with a single file/video; otherwise taken from
 //!                     "Artist - Title" file names (or the parent folder as artist)
@@ -75,6 +78,7 @@ fn main() {
     let mut inputs = Vec::new();
     let (mut repo, mut separate, mut guitar, mut bass, mut force) = (None, true, true, true, false);
     let mut others = true;
+    let mut drums = true;
     let (mut artist, mut title) = (None, None);
     let mut youtube_queries: Vec<String> = Vec::new();
     let mut guitar_model = GuitarModel::Gaps;
@@ -87,6 +91,7 @@ fn main() {
             "--no-separation" => separate = false,
             "--no-bass" => bass = false,
             "--no-others" => others = false,
+            "--no-drums" => drums = false,
             "--no-guitar" => guitar = false,
             "--force" => force = true,
             "--tone" => tone = true,
@@ -223,6 +228,7 @@ fn main() {
             guitar_colour: guitar_colour.clone(),
             guitar,
             bass,
+            drums,
             others,
             output_dir: repo.clone(),
             spotify_track_id: None,
@@ -328,6 +334,7 @@ fn main() {
                 guitar_colour: guitar_colour.clone(),
                 guitar,
                 bass,
+                drums,
                 others,
                 output_dir: repo.clone(),
                 spotify_track_id: None,

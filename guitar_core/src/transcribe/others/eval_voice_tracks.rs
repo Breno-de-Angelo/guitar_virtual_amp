@@ -16,7 +16,7 @@ use std::sync::atomic::AtomicBool;
 use serde::Deserialize;
 use serde_json::json;
 
-use super::{MIN_ENERGY_SHARE, MIN_NOTES, OtherStem, energy_share, monophonic};
+use super::{MIN_NOTES, OtherStem, energy_share, monophonic};
 use crate::backend::audio_file::{DecodedStereo, decode_file_stereo};
 use crate::transcribe::{
     Engine, MIN_BACKING_SHARE, Mono, NoteEstimate, SAME_PART_F1, Stage, agreement, agreement_at,
@@ -53,8 +53,11 @@ fn note_f50(reference: &[NoteEstimate], estimate: &[NoteEstimate]) -> Option<f64
     (!reference.is_empty()).then(|| agreement_at(reference, estimate, 0.0))
 }
 
-fn keep_two(mix_share: f64, back_share: f64, lead_n: usize, back_n: usize, same: f64) -> bool {
-    mix_share >= MIN_ENERGY_SHARE
+/// The app's decision: the vocal stem is an instrument of the song
+/// (`presence`), the backing half holds `MIN_BACKING_SHARE`, both have
+/// notes and they don't sing the same line.
+fn keep_two(present: bool, back_share: f64, lead_n: usize, back_n: usize, same: f64) -> bool {
+    present
         && back_share >= MIN_BACKING_SHARE
         && lead_n >= MIN_NOTES
         && back_n >= MIN_NOTES
@@ -185,10 +188,12 @@ fn eval_voice_tracks() {
                         .map(|(l, b)| l + b)
                         .collect();
                     let mix_share = energy_share(&total, &mix.samples);
+                    let total = crate::transcribe::Mono { samples: total, rate: lead.rate };
+                    let present = crate::transcribe::stem_present("vocals", &total, &mix);
                     let (nl, nb) = (vocal_notes(&lead), vocal_notes(&back));
                     let same = agreement(&nl, &nb).max(agreement(&nb, &nl));
                     json!({"song":song, "row":row, "has_backing":has_back,
-                        "gate":share >= MIN_BACKING_SHARE, "two_tracks":keep_two(mix_share, share, nl.len(), nb.len(), same),
+                        "gate":share >= MIN_BACKING_SHARE, "two_tracks":keep_two(present, share, nl.len(), nb.len(), same),
                         "mix_share":mix_share, "backing_share":share, "agreement":same,
                         "lead_notes":nl.len(), "backing_notes":nb.len(), "lead_f50":note_f50(rl, &nl),
                         "backing_f50":note_f50(rb, &nb)})
@@ -208,10 +213,10 @@ fn eval_voice_tracks() {
 
 #[test]
 fn track_check_requires_two_distinct_singable_parts() {
-    assert!(keep_two(0.01, 0.06, 20, 20, 0.49));
-    assert!(!keep_two(0.009, 0.3, 80, 80, 0.0));
-    assert!(!keep_two(0.8, 0.059, 80, 80, 0.0));
-    assert!(!keep_two(0.3, 0.4, 19, 20, 0.0));
-    assert!(!keep_two(0.3, 0.4, 20, 19, 0.0));
-    assert!(!keep_two(0.3, 0.4, 20, 20, 0.5));
+    assert!(keep_two(true, 0.06, 20, 20, 0.49));
+    assert!(!keep_two(false, 0.3, 80, 80, 0.0));
+    assert!(!keep_two(true, 0.059, 80, 80, 0.0));
+    assert!(!keep_two(true, 0.4, 19, 20, 0.0));
+    assert!(!keep_two(true, 0.4, 20, 19, 0.0));
+    assert!(!keep_two(true, 0.4, 20, 20, 0.5));
 }

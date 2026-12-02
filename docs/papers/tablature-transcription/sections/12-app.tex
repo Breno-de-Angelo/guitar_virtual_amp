@@ -59,7 +59,9 @@ Separation & BS-RoFormer SW (MSST, Python) & \file{transcribe/separation.rs} & D
 Lead/rhythm split & listra92's Mel-Band RoFormer (\code{install_lead_rhythm.sh}) & \file{transcribe/separation.rs}, \file{transcribe/mod.rs} & pan split \\
 Guitar parts & rhythm stem as one part, plus the lead stem when it holds a part & \file{transcribe/mod.rs} (\code{transcribe_guitars}), \file{transcribe/stereo.rs} & pan split; one guitar track with mono input or no separation \\
 Lead/backing vocals & aufr33/viperx karaoke Mel-Band RoFormer (\code{install_lead_backing_vocals.sh}); backing kept at 6\% of the vocal power & \file{transcribe/mod.rs} (\code{split_vocals}), \file{transcribe/separation.rs} & one vocal track \\
-Other instruments & piano, strings/synth and vocal tracks (Basic Pitch) & \file{transcribe/others.rs} & none with \cmd{--no-others} or without separation \\
+Which instruments & stems present by level over the song & \file{transcribe/presence.rs} & guitar and bass from the mix without separation \\
+Drums & kick/snare/hi-hat, NMF with learned templates & \file{transcribe/drums.rs} & none without separation \\
+Other instruments & piano, strings/synth and vocal tracks (Basic Pitch) & \file{transcribe/others.rs} & none without separation \\
 Beats and bars & Beat This! final0 (small0) & \file{transcribe/beat_net.rs} & DSP tracker, 4/4 only (\file{beats.rs}) \\
 Guitar notes & GAPS CRNN; v2 if chosen & \file{transcribe/guitar_crnn.rs} & Basic Pitch \\
 Bass notes & Basic Pitch & \file{transcribe/basic_pitch.rs} & -- \\
@@ -78,10 +80,10 @@ Tone & off (``Estimar o timbre'', \cmd{--tone}) & \file{tone/} & -- \\
 \item \textbf{Tabs page}, button ``Transcrever áudio'', and the Spotify page
   for a track without a tab (\file{frontend/ui/transcribe.rs}). The form lets
   the user pick a file or search YouTube, choose the guitar model and the
-  fingering engine, and tick the optional stages: ``Teclados, cordas e voz''
-  (piano, strings/synth and vocal tracks, on by default) and ``Estimar o timbre
-  (experimental)''. There is no option for the number of tracks: the pipeline
-  decides per song how many guitar and vocal parts there are
+  fingering engine, and tick ``Estimar o timbre (experimental)''. There is no
+  option for which instruments or how many tracks: the pipeline detects the
+  song's instruments from each stem's level (Section~\ref{sec:other-stems}) and
+  decides how many guitar and vocal parts there are
   (Section~\ref{sec:lead-rhythm}). With tone estimation on, the ``My guitar'' row records
   about a minute of the player's guitar, or takes a DI file, so tone estimates
   are fitted for that guitar (\file{frontend/ui/guitar_calibration.rs}).
@@ -92,7 +94,8 @@ cargo run --release -p guitar_desktop --bin transcribe -- <paths>
 \end{verbatim}
   Options: \cmd{--youtube <query>}, \cmd{--guitar-model gaps|electric},
   \cmd{--fingering learned|viterbi}, \cmd{--no-separation},
-  \cmd{--no-guitar}, \cmd{--no-bass}, \cmd{--no-others},
+  \cmd{--no-guitar}, \cmd{--no-bass}, \cmd{--no-drums}, \cmd{--no-others}
+  (they only skip instruments),
   \cmd{--tone},
   \cmd{--guitar-di <wav>} (the player's guitar for the tone estimate; else the
   app's saved calibration), \cmd{--artist}, \cmd{--title}, \cmd{--repo}.

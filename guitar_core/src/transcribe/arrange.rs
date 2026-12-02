@@ -137,6 +137,22 @@ pub fn voice_spec() -> InstrumentSpec {
     }
 }
 
+/// A drum kit: GP percussion tracks write the General MIDI key as the
+/// "fret" on six strings tuned to 0 (the all-zero tuning is how the tab
+/// import recognises drums in GP5). Place hits with [`fret_unfretted`]
+/// and set the built track's `percussion`.
+pub fn drum_spec() -> InstrumentSpec {
+    InstrumentSpec {
+        name: "Bateria (IA)".into(),
+        tuning: vec![0; 6],
+        tuning_name: "Bateria".into(),
+        max_fret: 127,
+        max_notes: 6,
+        program: 0,
+        fingering_prior: false,
+    }
+}
+
 /// Strings and frets for parts nobody fingers on a neck ([`keys_spec`],
 /// [`voice_spec`]): from the highest pitch down, every note goes on the
 /// highest free string that reaches it (lowest fret). Pitches reachable

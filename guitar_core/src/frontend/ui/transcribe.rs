@@ -104,10 +104,6 @@ pub struct TranscribePanel {
     title: String,
     artist: String,
     separate: bool,
-    guitar: bool,
-    bass: bool,
-    /// Piano, strings/synth and vocal tracks (with separation).
-    others: bool,
     spotify_track_id: Option<String>,
     /// Expected song length (e.g. from Spotify), to pick the right video.
     duration_hint: Option<f64>,
@@ -198,6 +194,37 @@ fn engines_summary(
         format!("Separação: {separation} · notas: {notes} · tempos: {beats} · dedilhado: {fingering}")
     } else {
         format!("Separation: {separation} · notes: {notes} · beats: {beats} · fingering: {fingering}")
+    }
+}
+
+/// What the transcription will make, and the hover explaining how: with
+/// separation the song's instruments are detected from each stem's level
+/// (`transcribe::presence`); without it only guitar and bass, from the mix.
+fn instruments_text(language: Language, separating: bool) -> (&'static str, &'static str) {
+    let pt = language == Language::Portuguese;
+    match (separating, pt) {
+        (true, false) => (
+            "Instruments: detected in the song (guitar, bass, drums, vocals, piano, other)",
+            "Each separated instrument gets tracks when it plays loud enough for long enough in \
+             the song. One or more guitars (rhythm and solo) and one or two vocal parts are told \
+             apart the same way.",
+        ),
+        (true, true) => (
+            "Instrumentos: detectados na música (guitarra, baixo, bateria, voz, piano, outros)",
+            "Cada instrumento separado ganha faixas quando toca alto o bastante por tempo \
+             suficiente na música. Uma ou mais guitarras (base e solo) e uma ou duas vozes são \
+             identificadas do mesmo jeito.",
+        ),
+        (false, false) => (
+            "Instruments: guitar and bass, from the whole mix (no separation)",
+            "Without separation the app can't tell which instruments the song has: it transcribes \
+             guitar and bass from the mix.",
+        ),
+        (false, true) => (
+            "Instrumentos: guitarra e baixo, da mixagem inteira (sem separação)",
+            "Sem separação o app não sabe quais instrumentos a música tem: transcreve guitarra e \
+             baixo da mixagem.",
+        ),
     }
 }
 
@@ -318,9 +345,6 @@ impl TranscribePanel {
             title: String::new(),
             artist: String::new(),
             separate: true,
-            guitar: true,
-            bass: true,
-            others: true,
             spotify_track_id: None,
             duration_hint: None,
             separator: None,
@@ -373,9 +397,6 @@ impl TranscribePanel {
         let output_dir = repository_dir(settings)
             .ok_or(tr("No folder for the tab repository.", "Sem pasta para o repositório de tabs."))?;
         let separating = self.separate && separation::find_separator().is_some();
-        if !(self.guitar || self.bass || (self.others && separating)) {
-            return Err(tr("Choose at least one instrument in the transcription options.", "Escolha pelo menos um instrumento nas opções de transcrição.").into());
-        }
         let template = Request {
             audio_path: PathBuf::new(),
             title: String::new(),
@@ -385,9 +406,11 @@ impl TranscribePanel {
             fingering: settings.transcription_fingering,
             tone: settings.transcription_tone && separating,
             guitar_colour: settings.tone_guitar.as_ref().map(|g| g.colour.clone()),
-            guitar: self.guitar,
-            bass: self.bass,
-            others: self.others && separating,
+            // The song's instruments are detected (`transcribe::presence`).
+            guitar: true,
+            bass: true,
+            drums: true,
+            others: true,
             output_dir,
             spotify_track_id: None,
             youtube_video_id: None,
@@ -742,12 +765,10 @@ impl TranscribePanel {
     }
 
     fn ready(&self) -> bool {
-        let source_ok = match self.source {
+        match self.source {
             Source::File => self.audio_path.is_some(),
             Source::YouTube => self.ytdlp.is_some() && self.selected.is_some(),
-        };
-        let separating = self.separate && self.separator.is_some();
-        source_ok && (self.guitar || self.bass || (self.others && separating))
+        }
     }
 
     fn start(&mut self, settings: &AppSettings) {
@@ -786,9 +807,11 @@ impl TranscribePanel {
             fingering: settings.transcription_fingering,
             tone: settings.transcription_tone && self.separate && self.separator.is_some(),
             guitar_colour: settings.tone_guitar.as_ref().map(|g| g.colour.clone()),
-            guitar: self.guitar,
-            bass: self.bass,
-            others: self.others && self.separate && self.separator.is_some(),
+            // The song's instruments are detected (`transcribe::presence`).
+            guitar: true,
+            bass: true,
+            drums: true,
+            others: true,
             output_dir,
             spotify_track_id: self.spotify_track_id.clone(),
             youtube_video_id: None,
@@ -996,22 +1019,17 @@ impl TranscribePanel {
     /// the collapsed options; `true` when something isn't installed.
     fn options_summary(&self, settings: &AppSettings) -> (String, bool) {
         let separating = self.separate && self.separator.is_some();
-        let mut parts: Vec<&str> = Vec::new();
-        if self.guitar {
-            parts.push(tr("guitar", "guitarra"));
+        let mut summary = if separating {
+            tr("instruments detected in the song", "instrumentos detectados na música")
+        } else {
+            tr("guitar and bass from the mix", "guitarra e baixo da mixagem")
         }
-        if self.bass {
-            parts.push(tr("bass", "baixo"));
-        }
-        if self.others && separating {
-            parts.push(tr("keys/vocals", "teclados/voz"));
-        }
-        let mut summary = parts.join(", ");
+        .to_string();
         match (&self.separator, separating) {
             (Some(separator), true) => summary.push_str(&trf!(" · separation {}", " · separação {}", separator.label())),
             _ => summary.push_str(tr(" · no separation", " · sem separação")),
         }
-        if settings.transcription_tone && self.guitar && separating {
+        if settings.transcription_tone && separating {
             summary.push_str(tr(" · estimated tone", " · timbre estimado"));
         }
         let missing = self.separator.is_none() || !self.models.complete();
@@ -1024,17 +1042,11 @@ impl TranscribePanel {
     /// The transcription options: what to transcribe, separation, models,
     /// tone estimate and where the tab is saved.
     fn options_ui(&mut self, ui: &mut Ui, settings: &mut AppSettings) {
+        let (instruments, instruments_hover) =
+            instruments_text(i18n::language(), self.separate && self.separator.is_some());
+        ui.label(RichText::new(instruments).small()).on_hover_text(instruments_hover);
         ui.horizontal_wrapped(|ui| {
-            ui.checkbox(&mut self.guitar, tr("Guitar", "Guitarra"));
-            ui.checkbox(&mut self.bass, tr("Bass", "Baixo"));
-            ui.add_enabled(self.separate && self.separator.is_some(),
-                egui::Checkbox::new(&mut self.others, tr("Keys, strings and vocals", "Teclados, cordas e voz")))
-                .on_hover_text(tr(
-                    "Tracks for the separated piano, other instruments and vocal melody, when the song has them. With scripts/install_lead_backing_vocals.sh, backing vocals get a track of their own when the song has them. Needs separation.",
-                    "Faixas para o piano, outros instrumentos e a melodia da voz separados, quando a música tem. Com scripts/install_lead_backing_vocals.sh, as vozes de apoio ganham uma faixa própria quando a música tem. Precisa da separação.",
-                ));
             let narrow = ui.ctx().screen_rect().width() < style::NARROW_WIDTH;
-            if narrow { ui.end_row(); } else { ui.separator(); }
             let label = match &self.separator {
                 Some(separator) => trf!("Separate instruments ({})", "Separar instrumentos ({})", separator.label()),
                 None => tr("Separate instruments", "Separar instrumentos").to_string(),
@@ -1125,7 +1137,7 @@ impl TranscribePanel {
             });
         }
         ui.horizontal(|ui| {
-            let can = self.guitar && self.separate && self.separator.is_some();
+            let can = self.separate && self.separator.is_some();
             let mut tone = settings.transcription_tone;
             ui.add_enabled(can, egui::Checkbox::new(&mut tone, tr("Estimate the tone (experimental)", "Estimar o timbre (experimental)")))
                 .on_hover_text(tr(
@@ -1965,10 +1977,15 @@ mod tests {
         let mut panel = new_panel();
         panel.separator = None;
         let (summary, missing) = panel.options_summary(&AppSettings::default());
-        assert!(summary.starts_with("guitar, bass · no separation"), "{summary}");
+        assert!(summary.starts_with("guitar and bass from the mix"), "{summary}");
+        assert!(summary.contains(" · no separation"), "{summary}");
         assert!(missing);
-        panel.bass = false;
-        let (summary, _) = panel.options_summary(&AppSettings::default());
-        assert!(summary.starts_with("guitar · "), "{summary}");
+    }
+
+    #[test]
+    fn instruments_are_detected_with_separation_in_both_languages() {
+        assert!(instruments_text(Language::English, true).0.contains("detected"));
+        assert!(instruments_text(Language::Portuguese, true).0.contains("bateria"));
+        assert!(instruments_text(Language::Portuguese, false).0.contains("sem separação"));
     }
 }
